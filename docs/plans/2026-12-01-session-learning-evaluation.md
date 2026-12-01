@@ -56,6 +56,7 @@ Initial ledger:
 | ID | Piece | Initial state | Dependency / disposition |
 | --- | --- | --- | --- |
 | E00 | Durable benchmark and result contract | queued | Prerequisite for performance decisions |
+| E00-a | Clone-location-invariant tool-path scoring | approved / queued | Separately reviewed correctness repair exposed by E00; recollect baseline afterward |
 | D01 | Aggregate diagnostic-detail omissions | queued | Reliability, not a speed claim |
 | D02 | Concurrent writer / rotation / project-isolation regressions | queued | Protect current guarantees |
 | C01 | Catalog reproducibility, missing/invalid/stale health | queued | Keep ignored; source untouched |
@@ -66,6 +67,7 @@ Initial ledger:
 | R01 | Applicability labels and held-out retrieval cases | queued | Before claiming recall improvement |
 | R02 | Small deterministic recall remedies | queued | R01; no policy change by stealth |
 | R03 | Optional semantic feasibility decision | deferred | Only after R02 and explicit dependency approval |
+| U01 | General cross-project home-directory lesson store | queued for later | User-confirmed intent; origin-project provenance must not silo retrieval |
 | F01 | Combined validation, reflection/docs, release decision | queued | Only accepted experiments combined |
 
 Refinements discovered during work get a new child ID (for example `P01-a`) and a bounded proposal: observation, hypothesized cause, test, estimated value, scope, and decision gate. Directly relevant, low-risk refinements may be incorporated into the current experiment if they preserve its hypothesis, authorization, invariants, and interpretable measurements; record the change and restart affected baseline/candidate comparisons rather than silently mixing variants. Otherwise defer them as a later experiment. Do not reject a promising discovery merely because it was not anticipated by this plan.
@@ -165,6 +167,14 @@ uv run python plugins/mullans-productivity/skills/session-learning/scripts/sessi
 ```
 
 Expected outcomes: full current suite green; new tests first fail for the intended missing runner/validation behavior, then pass; benchmark reports real samples and isolation coverage. The benchmark CLI should be kept minimal; choose explicit options in its test contract, not a large framework.
+
+### Task E00-a: Repair path normalization exposed by baseline collection
+
+The original E00 paired run was rejected because different absolute fixture-root tokens changed production lesson scores despite identical catalogs. The user approved fixing the underlying skill while deferring user-store redesign. This is a correctness change, not an output-preserving speed optimization. Preserve the original source baseline and invalid-run evidence; publish no gain claim from incomparable outputs.
+
+Files: engine tool-input preparation/path extraction/scoring, focused new regression tests outside the skill, and ledger/results. Prepare a consistent scoring view once per invocation: recognized in-project path values become project-relative, ordinary descriptive text remains meaningful, external paths are not misrepresented as project files, and raw tool requests remain unchanged. Reuse path conversion with real containment checks; account for event working directory without assuming process CWD. Do not broadly rewrite arbitrary commands/source/prose or add per-lesson filesystem work. Both current authorities consume the same normalized event view; do not change store selection, precedence, delivery policy, or other planned optimizations.
+
+Use TDD to demonstrate clone-location independence and absolute/relative equivalence, test nested invocation directories, external paths, similarly named siblings, missing files, unchanged inputs, and direct-score compatibility. Review symlink/native-path behavior and document limits rather than claiming untested cross-platform support. Sequential specification and quality reviews precede retaining the repair. Then rerun E00 on fresh fixtures against the exact current implementation. Keep P01's later event-preparation performance hypothesis distinct from this necessary repair.
 
 ### Task D01: Disclose omitted candidate details in summaries
 
@@ -269,6 +279,12 @@ No embedding runtime in the distributable skill at this stage.
 3. Only if approved: use a pinned local encoder, no external processing, compare exact vector search with the development cases and deterministic delivery rules; select/lock the candidate before opening fresh semantic confirmation cases reserved under R01. Report exposed-case comparisons as exploratory and fresh-case confirmation separately. Record cold/warm latency, memory, disk, rebuild cost, stale-index/deletion handling, precision and context cost.
 4. Do not infer benefit from lesson count or storage arithmetic. No ANN service, persistent worker, background canonical learning, or automatic hook integration without a separate architecture decision.
 5. Record reject/defer/advance and explicit reconsideration conditions. Shipping semantic retrieval is a later decision, not an automatic consequence of an encouraging offline result.
+
+### Task U01: Correct the home-directory lesson store model (later)
+
+User-confirmed intent: general lessons live in a shared user-level home store and are available across projects; project-specific lessons live in the corresponding project store. A lesson may record its origin project as provenance without being restricted to it. Existing path-hashed personal project silos are not the intended long-term model. Do not add an unnecessary permanent private-project tier.
+
+This is deliberately separate from E00-a. Before implementation, inventory old personal partitions and design a stable general store, authoring/routing rules, retrieval from general and project stores, precedence/equivalence/conflict handling, catalog lifecycle, schema compatibility, and bounded diagnostics. Migration must not silently globalize old project-specific lessons: classify/reconcile with explicit acceptance, preserve evidence/provenance/conflict history, retain rollback, and keep private guidance out of repository projections. Tests must cover cross-project availability of general lessons, isolation of project-only lessons, clone-location independence, migration/idempotence/failure handling, and unchanged hook privacy and cost bounds. Record decisions in the ledger and request input on consequential migration choices before acting.
 
 ### Task F01: Combine only accepted changes and preserve learning
 
