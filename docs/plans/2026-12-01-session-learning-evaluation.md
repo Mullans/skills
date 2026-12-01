@@ -222,6 +222,8 @@ Files: `references/configuration-and-activity.md`, relevant setup/installation d
 
 Files: engine `_lesson_score`, caller in `_handle_hook_event_unlocked`, relevant existing retrieval tests, benchmark tool/results.
 
+Execution finding: accepted E00-a already shares event text and operation tokens outside the lesson loop. Reassess this task against corrected runtime `b131659` before experimenting; do not repeat completed preparation work or claim its gain from the rejected pre-repair baseline. Only independently justified residual work should proceed.
+
 1. Characterize exact normalization and scoring for prompt/tool events, Unicode/case, empty inputs, multiple triggers, path matching, and score ties. Preserve existing supported direct-call surface where tests/scripts rely on it.
 2. Add the test that fails for the intended new preparation behavior (for example bounded normalization calls per event rather than per lesson), alongside public output-equivalence tests; do not overfit incidental helper structure.
 3. Move repeated event-only preparation into the event workflow. Avoid persistent caches, new runtime dependencies, or extra top-level wrappers without independent purpose.
