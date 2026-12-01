@@ -22,6 +22,14 @@ Run `activity --root <project>` for emission counts, dispositions, backlog, live
 
 Auditing defaults on independently of retrieval/drafting and stores counts and authority-qualified IDs only. Emissions do not prove host receipt, application, or helpfulness; characters are not tokens. Missing hosts/boundaries, interrupted sessions, or write failures mean unknown coverage, not zero activity. Live counts are provisional. Use evidence-backed [reflection.md](reflection.md), not counts alone, to assess guidance.
 
+## Tool-path scoring contract
+
+For prompt/tool scoring, hooks prepare one shared view for both project and local lessons; the host payload is never changed. In structured tool input, the case-insensitive field names `path`, `paths`, `file_path`, `file_paths`, `filepath`, `filename`, `filenames`, `file_name`, and `file_names` identify path strings or lists (including nested lists). Dictionaries anywhere in the input are traversed by their own field names, not by inherited path status. Thus `edits: [{file_path: ...}]` works, but `paths: {body: ...}` does not classify body text as a path. Unknown fields, `file_content`, bodies, source, descriptions, prompts, and shell commands retain their ordinary text semantics; hooks do not parse shell paths or rewrite embedded paths in prose.
+
+Recognized relative paths resolve against the **event cwd**, then resolved targets contained in the project root become project-relative with the existing slash normalization. The same values feed scope matching, trigger text, safe-path token matching, and title/statement overlap. Missing targets are allowed. Symlinks follow resolved targets consistently: aliases into the project normalize; escapes do not enter scope matching. External or unresolvable paths keep their original lexical text and supply no project scope path. They can still match triggers/tokens under existing additive scoring; a lesson's path scope is not a mandatory gate. Containment is component-based, not a string-prefix test.
+
+Relative backslash spellings remain supported. On POSIX, Windows drive/UNC strings stay lexical-only, not fake relative paths. Native Windows drive, UNC, junction, and casing behavior uses native `pathlib` semantics but requires native-host validation; Linux tests do not establish Windows acceptance. This does not change store routing: the current local store remains project-hashed.
+
 ## Inspect local retrieval decisions
 
 `retrieval-diagnostics --root <project> [--data-dir <host-data>] [--limit 0..100]` is read-only. The default returns the latest 20 observed event details plus counts over bounded retained tails; `--limit 0` returns only the compact summary also included in `activity`. Use the same host data directory as the hooks; the default resolves host environment data, then personal staging. This is historical collection, **not** a rerun of old prompts against today's catalog.

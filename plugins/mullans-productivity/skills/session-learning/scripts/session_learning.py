@@ -2909,21 +2909,49 @@ def _string_values(value: Any) -> list[str]:
     return []
 
 
-def _relative_event_paths(root: Path, tool_input: Any) -> list[str]:
+def _event_scoring_view(
+    root: Path, cwd: Path, tool_input: Any, text: str | None,
+) -> tuple[str, set[str], set[str], list[str]]:
+    """Prepare shared lexical/path inputs without changing the host request.
+
+    None text means a tool event; prompt prose otherwise remains verbatim.
+    Only named structured path fields (including nested lists) are paths.
+    External/unresolvable paths retain their original lexical meaning.
+    """
+    root = root.resolve()
+    cwd = cwd.resolve()
     paths: list[str] = []
-    if not isinstance(tool_input, dict):
-        return paths
-    for key, value in tool_input.items():
-        if "path" not in str(key).casefold() and "file" not in str(key).casefold():
-            continue
-        for item in _string_values(value):
-            candidate = Path(item)
-            try:
-                relative = candidate.resolve().relative_to(root) if candidate.is_absolute() else candidate
-            except (OSError, ValueError):
-                continue
-            paths.append(_normalized_relative(str(relative)))
-    return paths
+    path_fields = {
+        "path", "paths", "file_path", "file_paths", "filepath",
+        "filename", "filenames", "file_name", "file_names",
+    }
+
+    def strings(value: Any, *, path_field: bool = False) -> list[str]:
+        if isinstance(value, dict):
+            return [item for key, nested in value.items()
+                    for item in strings(nested, path_field=str(key).casefold() in path_fields)]
+        if isinstance(value, list):
+            return [item for nested in value for item in strings(nested, path_field=path_field)]
+        if not isinstance(value, str):
+            return []
+        if path_field and value.strip():
+            # Foreign Windows drive/UNC paths are not relative POSIX paths.
+            foreign_windows = os.name != "nt" and (re.match(r"^[A-Za-z]:", value) or value.startswith("\\\\"))
+            if not foreign_windows:
+                candidate = Path(value.replace("\\", "/"))
+                try:
+                    resolved = (candidate if candidate.is_absolute() else cwd / candidate).resolve()
+                    relative = _normalized_relative(str(resolved.relative_to(root)))
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                else:
+                    paths.append(relative)
+                    return [relative]
+        return [value]
+
+    operation_text = _normalize_text(" ".join(strings(tool_input)))
+    normalized_text = operation_text if text is None else _normalize_text(text)
+    return normalized_text, _tokens(normalized_text), _tokens(operation_text), paths
 
 
 def _load_retrieval_catalog(
@@ -3050,8 +3078,16 @@ def _path_matches(pattern: str, value: str) -> bool:
 
 
 def _lesson_score(
-    lesson: dict[str, Any], *, text: str, event_paths: list[str], tool_input: Any
+    lesson: dict[str, Any], *, text: str, event_paths: list[str], tool_input: Any,
+    scoring_view: tuple[str, set[str], set[str], list[str]] | None = None,
 ) -> int:
+    if scoring_view is None:
+        # Preserve direct callers which have no event root/cwd to normalize against.
+        normalized_text = _normalize_text(text)
+        text_tokens = _tokens(normalized_text)
+        operation_tokens = _tokens(_normalize_text(" ".join(_string_values(tool_input))))
+    else:
+        normalized_text, text_tokens, operation_tokens, event_paths = scoring_view
     score = 0
     scope = lesson.get("scope")
     scope_paths = scope.get("paths", []) if isinstance(scope, dict) else []
@@ -3061,18 +3097,16 @@ def _lesson_score(
         for event_path in event_paths
     ):
         score += 100
-    normalized_text = _normalize_text(text)
     for trigger in lesson.get("triggers", []) if isinstance(lesson.get("triggers"), list) else []:
         normalized_trigger = _normalize_text(str(trigger))
         if normalized_trigger and normalized_trigger in normalized_text:
             score += 50
-    operation_text = _normalize_text(" ".join(_string_values(tool_input)))
     operation_terms = _normalize_text(" ".join(str(item) for item in lesson.get("safe_path", [])))
-    if operation_text and len(_tokens(operation_text) & _tokens(operation_terms)) >= 2:
+    if len(operation_tokens & _tokens(operation_terms)) >= 2:
         score += 25
     if score:
         statement_tokens = _tokens(lesson.get("statement", "")) | _tokens(lesson.get("title", ""))
-        score += len(_tokens(normalized_text) & statement_tokens)
+        score += len(text_tokens & statement_tokens)
     return score
 
 
@@ -3248,15 +3282,18 @@ def _handle_hook_event_unlocked(
     bypass_cooldown = event_name == "SessionStart" and source in {"compact", "resume"}
     text = ""
     event_paths: list[str] = []
+    scoring_view = None
     if bypass_cooldown:
         pass
     elif event_name in {"UserPromptSubmit", "PreToolUse"}:
         if event_name == "UserPromptSubmit":
             state["prompt_sequence"] += 1
             text = str(payload.get("prompt", ""))
-        else:
-            text = " ".join(_string_values(payload.get("tool_input")))
-        event_paths = _relative_event_paths(root, payload.get("tool_input"))
+        scoring_view = _event_scoring_view(
+            root, Path(cwd_value), payload.get("tool_input"),
+            text if event_name == "UserPromptSubmit" else None,
+        )
+        text, _, _, event_paths = scoring_view
     active: list[dict[str, Any]] = []
     for authority in ("project", "local"):
         store = store_path(root, authority=authority, home_dir=home)
@@ -3316,7 +3353,8 @@ def _handle_hook_event_unlocked(
                 decision["reason"] = "static_visible"
                 continue
             score = _lesson_score(
-                lesson, text=text, event_paths=event_paths, tool_input=payload.get("tool_input")
+                lesson, text=text, event_paths=event_paths, tool_input=payload.get("tool_input"),
+                scoring_view=scoring_view,
             )
             decision["score"] = score
             if score < 25:
