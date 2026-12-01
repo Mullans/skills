@@ -112,7 +112,7 @@ def configuration(e, root, home=None):
         issues.append({"path": str(paths[-1]), "error": "drafting_enabled must be boolean"})
     values["drafting_enabled"] = consent
     sources["drafting_enabled"] = str(paths[-1]) if consent else "disabled"
-    for key in ("retrieval_enabled", "activity_audit_enabled"):
+    for key in ("retrieval_enabled", "activity_audit_enabled", "retrieval_diagnostics_enabled"):
         if not isinstance(values[key], bool):
             issues.append({"path": sources[key], "error": f"{key} must be boolean"})
             values[key] = e.DEFAULT_CONFIG[key]
@@ -155,11 +155,11 @@ def exclude_private(root):
         raise ValueError("personal project configuration is not excluded from Git")
 
 
-def configure(e, root, *, home=None, scope="project", drafting=None, audit=None):
+def configure(e, root, *, home=None, scope="project", drafting=None, audit=None, diagnostics=None):
     root, home = Path(root).resolve(), home_path(home)
     if scope == "user" and drafting is not None:
         raise ValueError("drafting consent requires individual project configuration")
-    if drafting is None and audit is None:
+    if drafting is None and audit is None and diagnostics is None:
         return configuration(e, root, home)
     path = (home / ".agents/session-learning/config.json" if scope == "user"
             else e.store_path(root) / "config.local.json")
@@ -177,6 +177,8 @@ def configure(e, root, *, home=None, scope="project", drafting=None, audit=None)
             value["drafting_enabled"] = drafting
         if audit is not None:
             value["activity_audit_enabled"] = audit
+        if diagnostics is not None:
+            value["retrieval_diagnostics_enabled"] = diagnostics
         e._atomic_write_bytes(path, e._json_bytes(value))
     report = configuration(e, root, home)
     report["changed_file"] = str(path)
@@ -187,6 +189,137 @@ def data_path(e, root, home=None, data_dir=None):
     # Explicit host data directory wins. CLI uses host environment when present.
     selected = data_dir or os.environ.get("PLUGIN_DATA") or os.environ.get("CLAUDE_PLUGIN_DATA")
     return Path(selected).expanduser().resolve() if selected else staging(e, root, home) / "activity"
+
+
+# Two fixed-size files per project, not a file per event/session/day. Inspection
+# reads bounded tails; collection never retains input text or hashes of queries.
+MAX_DIAGNOSTIC_FILE_BYTES = 1_000_000
+MAX_DIAGNOSTIC_EVENT_BYTES = 8192
+MAX_DIAGNOSTIC_TAIL_BYTES = 262144
+MAX_DIAGNOSTIC_DECISIONS = 20
+DIAGNOSTIC_RETENTION_DAYS = 30
+DIAGNOSTIC_REASONS = {"emitted", "cooldown", "static_visible", "equivalence", "threshold", "budget"}
+
+
+def record_retrieval_diagnostics(e, root, *, home, data_dir, host, event, mode, config, active, decisions):
+    """Best-effort metadata only; callers also isolate this from hook errors."""
+    try:
+        counts = Counter(item["reason"] for item in decisions)
+        # Preserve emitted identities before suppressed detail when catalogs grow.
+        ordered = sorted(decisions, key=lambda item: (item["reason"] != "emitted", item["reason"] == "threshold", -item["score"]))
+        details = [{"identity": item["identity"], "reason": item["reason"], "score": item["score"]}
+                   for item in ordered if safe_lessons(e, {item["identity"]: 1})][:MAX_DIAGNOSTIC_DECISIONS]
+        settings = {key: config[key] for key in ("retrieval_enabled", "cooldown_user_prompts",
+                    "max_lessons_per_event", "max_context_characters")}
+        settings["score_threshold"] = 25
+        value = {"schema_version": 1, "algorithm_version": 1, "skill_version": e.SKILL_VERSION,
+                 "created_at": now(), "host": host, "event": event, "selection_mode": mode,
+                 "configuration": settings, "configuration_fingerprint": fingerprint(settings),
+                 "catalog_fingerprint": fingerprint(active), "catalog_entries": len(active),
+                 "counts": dict(sorted(counts.items())), "decisions": details,
+                 "decisions_omitted": len(decisions) - len(details)}
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
+        if len(raw) > MAX_DIAGNOSTIC_EVENT_BYTES:
+            return
+        data = data_path(e, root, home, data_dir)
+        path = data / f"retrieval-{e.project_key(root)}.jsonl"
+        previous = path.with_name(path.stem + "-previous.jsonl")
+        cutoff = datetime.now(timezone.utc).timestamp() - DIAGNOSTIC_RETENTION_DAYS * 86400
+        with e._state_lock(path, timeout_seconds=0.05):
+            for candidate in (path, previous):
+                if not candidate.exists():
+                    continue
+                expired = candidate.stat().st_mtime < cutoff
+                if not expired and candidate.stat().st_size <= MAX_DIAGNOSTIC_FILE_BYTES:
+                    try:
+                        with candidate.open("rb") as stream:
+                            first = json.loads(stream.readline(MAX_DIAGNOSTIC_EVENT_BYTES + 1))
+                        expired = datetime.fromisoformat(first["created_at"]).timestamp() < cutoff
+                    except (ValueError, TypeError, KeyError):
+                        expired = True
+                if expired or candidate.stat().st_size > MAX_DIAGNOSTIC_FILE_BYTES:
+                    candidate.unlink()
+            if path.exists() and path.stat().st_size + len(raw) > MAX_DIAGNOSTIC_FILE_BYTES:
+                os.chmod(path, 0o600)
+                os.replace(path, previous)
+            descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            try:
+                os.chmod(path, 0o600)
+                os.write(descriptor, raw)
+            finally:
+                os.close(descriptor)
+    except Exception:
+        pass  # No hook-error recursion or context changes for measurement failures.
+
+
+def retrieval_diagnostics(e, root, *, home=None, data_dir=None, limit=20):
+    """Read-only inspection of recent bounded tails, never replay against today's catalog."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= 100:
+        raise ValueError("diagnostic event limit must be 0..100")
+    data = data_path(e, root, home, data_dir)
+    path = data / f"retrieval-{e.project_key(root)}.jsonl"
+    cutoff = datetime.now(timezone.utc) - timedelta(days=DIAGNOSTIC_RETENTION_DAYS)
+    events, counts = [], Counter()
+    bytes_read, invalid, tail_truncated = 0, 0, False
+    for candidate in (path.with_name(path.stem + "-previous.jsonl"), path):
+        try:
+            with candidate.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                if os.fstat(stream.fileno()).st_mtime < cutoff.timestamp():
+                    continue
+                start = max(0, size - MAX_DIAGNOSTIC_TAIL_BYTES)
+                stream.seek(start)
+                raw = stream.read(MAX_DIAGNOSTIC_TAIL_BYTES)
+            bytes_read += len(raw)
+            tail_truncated |= start > 0
+            lines = raw.splitlines()
+            if start:
+                lines = lines[1:]  # The first line might be incomplete.
+            for line in lines:
+                try:
+                    if len(line) > MAX_DIAGNOSTIC_EVENT_BYTES:
+                        raise ValueError("oversized event")
+                    value = json.loads(line)
+                    # Only our bounded schema is returned. Unknown/corrupt records
+                    # are coverage gaps, not data to echo into reflection context.
+                    if (set(value) != {"schema_version", "algorithm_version", "skill_version", "created_at", "host", "event",
+                            "selection_mode", "configuration", "configuration_fingerprint", "catalog_fingerprint", "catalog_entries",
+                            "counts", "decisions", "decisions_omitted"}
+                        or value["schema_version"] != 1 or value["algorithm_version"] != 1
+                        or not e.SKILL_VERSION_PATTERN.fullmatch(value["skill_version"])
+                        or value["host"] not in {"codex", "claude"}
+                        or value["event"] not in {"UserPromptSubmit", "PreToolUse", "SessionStart"}
+                        or value["selection_mode"] not in {"scored", "replay"}
+                        or not all(re.fullmatch(r"[a-f0-9]{64}", value[key]) for key in ("catalog_fingerprint", "configuration_fingerprint"))
+                        or set(value["configuration"]) != {"retrieval_enabled", "cooldown_user_prompts", "max_lessons_per_event", "max_context_characters", "score_threshold"}
+                        or any(not isinstance(v, (int, bool)) or v < 0 for v in value["configuration"].values())
+                        or any(k not in DIAGNOSTIC_REASONS or type(v) is not int or v < 0 for k, v in value["counts"].items())
+                        or len(value["decisions"]) > MAX_DIAGNOSTIC_DECISIONS
+                        or any(set(v) != {"identity", "reason", "score"} or not safe_lessons(e, {v["identity"]: 1})
+                               or v["reason"] not in DIAGNOSTIC_REASONS or type(v["score"]) is not int or v["score"] < 0 for v in value["decisions"])
+                        or any(type(value[key]) is not int or value[key] < 0 for key in ("catalog_entries", "decisions_omitted"))
+                        or sum(value["counts"].values()) != len(value["decisions"]) + value["decisions_omitted"]):
+                        raise ValueError("invalid event")
+                    stamp = datetime.fromisoformat(value["created_at"])
+                    if stamp < cutoff or stamp > datetime.now(timezone.utc):
+                        continue
+                    events.append(value)
+                    counts.update(value["counts"])
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    invalid += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            invalid += 1
+    events.sort(key=lambda value: value["created_at"], reverse=True)
+    report = {"observed_events": len(events), "decision_counts": dict(sorted(counts.items())),
+              "retention_days": DIAGNOSTIC_RETENTION_DAYS, "bytes_read": bytes_read,
+              "tail_truncated": tail_truncated, "invalid_records_or_files": invalid,
+              "event_details_omitted": max(0, len(events) - limit),
+              "coverage": "historical engine decisions in retained tails, not current-catalog replay; missing hosts, failed writes, receipt, application, and effectiveness are unknown"}
+    if limit:
+        report["events"] = events[:limit]
+    return report
 
 
 def activity_file(e, root, data, date=None):
@@ -886,12 +1019,13 @@ def activity(e, root, *, home=None, data_dir=None, lesson_page=1):
             "draft_review_reasons": dict(Counter(v["review_reason"] for v in records if v["review_reason"])),
             "reviewable_drafts": sum(v["disposition"] in REVIEWABLE for v in records),
             "retention_days": 90, "live_sessions": live, "issues": issues + draft_issues,
+            "retrieval_diagnostics": retrieval_diagnostics(e, root, home=home, data_dir=data_dir, limit=0),
             "coverage": "observed engine emissions only; concurrent live counters are provisional; unobserved hosts, missing sessions, application, and helpfulness are unknown"}
 
 
 def add_parsers(subparsers):
     for name in ("configure", "draft-context", "save-draft", "pending-drafts", "read-draft", "review-draft", "accept-draft",
-                 "recover-acceptance", "cancel-acceptance", "activity", "reflection-context"):
+                 "recover-acceptance", "cancel-acceptance", "activity", "reflection-context", "retrieval-diagnostics"):
         parser = subparsers.add_parser(name)
         parser.add_argument("--root")
         parser.add_argument("--home-dir")
@@ -900,6 +1034,9 @@ def add_parsers(subparsers):
             parser.add_argument("--scope", choices=("project", "user"), default="project")
             parser.add_argument("--drafting", choices=("on", "off"))
             parser.add_argument("--audit", choices=("on", "off"))
+            parser.add_argument("--diagnostics", choices=("on", "off"))
+        if name == "retrieval-diagnostics":
+            parser.add_argument("--limit", type=int, default=20, help="Recent event details, 0..100; 0 gives summary only")
         if name in {"save-draft", "accept-draft"}:
             parser.add_argument("input", help="JSON file or - for standard input")
         if name in {"save-draft", "accept-draft", "review-draft"}:
@@ -925,7 +1062,7 @@ def add_parsers(subparsers):
             parser.add_argument("--query", default="")
             parser.add_argument("--expect-revisions", help="JSON object from the first page")
     return {"configure", "draft-context", "save-draft", "pending-drafts", "read-draft", "review-draft", "accept-draft",
-            "recover-acceptance", "cancel-acceptance", "activity", "reflection-context"}
+            "recover-acceptance", "cancel-acceptance", "activity", "reflection-context", "retrieval-diagnostics"}
 
 
 def dispatch(e, args, root):
@@ -933,7 +1070,10 @@ def dispatch(e, args, root):
     if args.command == "configure":
         return configure(e, root, home=args.home_dir, scope=args.scope,
                          drafting=None if args.drafting is None else args.drafting == "on",
-                         audit=None if args.audit is None else args.audit == "on")
+                         audit=None if args.audit is None else args.audit == "on",
+                         diagnostics=None if args.diagnostics is None else args.diagnostics == "on")
+    if args.command == "retrieval-diagnostics":
+        return retrieval_diagnostics(e, root, limit=args.limit, **shared)
     if args.command == "pending-drafts":
         return pending(e, root, home=args.home_dir, page=args.page, summary=args.summary)
     if args.command == "read-draft":

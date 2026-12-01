@@ -63,6 +63,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retrieval_enabled": True,
     "drafting_enabled": False,
     "activity_audit_enabled": True,
+    "retrieval_diagnostics_enabled": True,
     "cooldown_user_prompts": 5,
     "max_lessons_per_event": 3,
     "max_context_characters": 4000,
@@ -3295,27 +3296,36 @@ def _handle_hook_event_unlocked(
         f"{item.get('authority')}:{item.get('id')}": item for item in active
     }
 
+    decisions: list[dict[str, Any]] = []
     selected: list[dict[str, Any]] = []
     if bypass_cooldown:
         selected = [by_identity[item] for item in state["relevant"] if item in by_identity]
+        decisions = [{"identity": f"{item.get('authority')}:{item.get('id')}", "score": 0, "reason": "budget"}
+                     for item in selected]
     elif event_name in {"UserPromptSubmit", "PreToolUse"}:
         scored: list[tuple[int, dict[str, Any]]] = []
         cwd = Path(cwd_value)
         visibility: dict[str, Any] = {"cache": {}, "bytes": 0}
         for lesson in active:
+            identity = f"{lesson.get('authority')}:{lesson.get('id')}"
+            decision = {"identity": identity, "score": 0, "reason": "budget"}
+            decisions.append(decision)
             if lesson.get("authority") == "project" and _static_visible(
                 lesson, root, cwd, host, visibility
             ):
+                decision["reason"] = "static_visible"
                 continue
             score = _lesson_score(
                 lesson, text=text, event_paths=event_paths, tool_input=payload.get("tool_input")
             )
+            decision["score"] = score
             if score < 25:
+                decision["reason"] = "threshold"
                 continue
-            identity = f"{lesson.get('authority')}:{lesson.get('id')}"
             last = state["delivered"].get(identity)
             cooldown = int(config["cooldown_user_prompts"])
             if isinstance(last, int) and state["prompt_sequence"] - last < cooldown:
+                decision["reason"] = "cooldown"
                 continue
             scored.append((score, lesson))
         scored.sort(
@@ -3339,12 +3349,20 @@ def _handle_hook_event_unlocked(
             )
         ]
 
+        selected_ids = {f"{item.get('authority')}:{item.get('id')}" for item in selected}
+        for decision in decisions:
+            if decision["reason"] == "budget" and decision["identity"] not in selected_ids:
+                decision["reason"] = "equivalence"
+
     maximum = int(config["max_lessons_per_event"])
     result = _hook_context(
         event_name, selected, int(config["max_context_characters"]), maximum
     )
+    emitted = set(result.pop("_emitted", []))
+    for decision in decisions:
+        if decision["identity"] in emitted:
+            decision["reason"] = "emitted"
     if result:
-        emitted = set(result.pop("_emitted", []))
         state["event_lesson_emissions"] = sorted(emitted)
         selected = [
             lesson for lesson in selected
@@ -3370,6 +3388,15 @@ def _handle_hook_event_unlocked(
                 state["relevant"].append(identity)
     result = _extensions().finish_hook(_extension_engine(), root, home, data_path, state, result, payload, host=host)
     _save_state(state_path, state)
+    if config["retrieval_diagnostics_enabled"] and (bypass_cooldown or event_name in {"UserPromptSubmit", "PreToolUse"}):
+        try:
+            _extensions().record_retrieval_diagnostics(
+                _extension_engine(), root, home=home, data_dir=data_path, host=host,
+                event=event_name, mode="replay" if bypass_cooldown else "scored", config=config,
+                active=active, decisions=decisions,
+            )
+        except Exception:
+            pass  # Diagnostic failure must never suppress output or recursively report itself.
     return result
 
 
@@ -4546,7 +4573,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.command in {"configure", "draft-context", "save-draft", "pending-drafts", "read-draft", "review-draft", "accept-draft",
-                        "recover-acceptance", "cancel-acceptance", "activity", "reflection-context"}:
+                        "recover-acceptance", "cancel-acceptance", "activity", "reflection-context", "retrieval-diagnostics"}:
         try:
             result = _extensions().dispatch(_extension_engine(), args, root)
         except Exception as exc:

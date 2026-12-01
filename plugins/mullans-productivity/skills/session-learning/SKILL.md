@@ -13,7 +13,7 @@ Use Python 3.10+: `python <skill-root>/scripts/session_learning.py <command> --r
 
 - Fresh-session learning: follow the retrospective below.
 - Review existing guidance: follow [references/reflection.md](references/reflection.md).
-- Inspect or change configuration/activity: read [references/configuration-and-activity.md](references/configuration-and-activity.md).
+- Inspect or change configuration/activity, including local retrieval diagnostics: read [references/configuration-and-activity.md](references/configuration-and-activity.md).
 - Inspect prior sessions: read [references/history-mining.md](references/history-mining.md) before historical mining or recovery-pair authoring. Mine only when requested or explicitly included in the retrospective.
 
 ## Retrospective
