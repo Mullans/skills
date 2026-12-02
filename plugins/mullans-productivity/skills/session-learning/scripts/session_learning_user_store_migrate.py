@@ -19,9 +19,10 @@ import sys
 
 import session_learning as engine
 
-PLAN_VERSION = 4
+PLAN_VERSION = 5
 LINK_VERSION = 2
 PROJECT_LINK_VERSION = 3
+CURRENT_LINK_VERSION = 4
 _OMITTED = object()
 COMPLETION_NAMESPACE = 'session-learning-import-completion-v1'
 PARTITION = re.compile(r'[0-9a-f]{16}')
@@ -426,7 +427,7 @@ def _source_project_roots(mapping):
     return result
 
 
-def _completed_handoff(item, draft, handoffs, home, root):
+def _completed_handoff(item, draft, handoffs, home, root, *, current=False):
     """Pure completed-old recipe recognition, never a patch/preimage validator.
 
     The append handler accepts an object; current lesson provenance validation
@@ -440,7 +441,12 @@ def _completed_handoff(item, draft, handoffs, home, root):
     if path not in handoffs:
         return None, {}, []
     handoff_item, prepared = handoffs[path]
-    _shape(prepared, {'manifest', 'draft_id', 'draft_sha256', 'authority', 'reason'}, 'legacy completed handoff')
+    if current:
+        engine._extensions().validate_prepared_binding(engine, root, prepared, home)
+        if prepared['project_key'] != partition:
+            raise ValueError('current source partition mismatch')
+    else:
+        _shape(prepared, {'manifest', 'draft_id', 'draft_sha256', 'authority', 'reason'}, 'legacy completed handoff')
     if (prepared['draft_id'] != draft['id'] or prepared['authority'] != authority
             or prepared['reason'] != draft['review_reason']
             or not isinstance(prepared['draft_sha256'], str)
@@ -458,10 +464,14 @@ def _completed_handoff(item, draft, handoffs, home, root):
             or not isinstance(manifest.get('changes'), list) or not manifest['changes']
             or (authority == 'project' and len(manifest['changes']) > 2000)):
         raise ValueError('unsupported historical handoff manifest')
-    if 'expected_store_revision' in manifest and (
-            not isinstance(manifest['expected_store_revision'], str)
-            or not re.fullmatch(r'[0-9a-f]{64}', manifest['expected_store_revision'])):
-        raise ValueError('unsupported historical handoff revision')
+    if 'expected_store_revision' in manifest:
+        if current:
+            guard = engine._extensions().validate_revision_guard(manifest['expected_store_revision'])
+            if guard['context_id'] != hashlib.sha256(engine.normalized_project_root(root).encode()).hexdigest():
+                raise ValueError('current historical guard source context mismatch')
+        elif (not isinstance(manifest['expected_store_revision'], str)
+              or not re.fullmatch(r'[0-9a-f]{64}', manifest['expected_store_revision'])):
+            raise ValueError('unsupported historical handoff revision')
     results, references = {}, []
     for change in manifest['changes']:
         if not isinstance(change, dict) or set(change) not in ({'path', 'json'}, {'path', 'lesson_patch'}):
@@ -502,9 +512,123 @@ def _completed_handoff(item, draft, handoffs, home, root):
             references.append(value)
     if sorted(results) != sorted(accepted['resulting_ids']):
         raise ValueError('historical result IDs mismatch')
-    return ({'path': path, 'sha256': handoff_item['sha256'],
-             'protocol': 'legacy-completed-confirmation-v1' if references else 'legacy-completed-acceptance-v1',
+    protocol = (('current-completed-confirmation-v1' if references else 'current-completed-creation-v1') if current
+                else ('legacy-completed-confirmation-v1' if references else 'legacy-completed-acceptance-v1'))
+    return ({'path': path, 'sha256': handoff_item['sha256'], 'protocol': protocol,
              'original': prepared}, results, references)
+
+
+def _current_link(item, draft, handoffs, home, origins):
+    """Associate completed current metadata with retained canonical endpoints.
+
+    No old record preimage is asserted. Guard revisions are historical protocol
+    data, while raw endpoint bytes and directory identities pin today's truth.
+    """
+    partition = item['path'].split('/')[0]
+    if partition not in origins:
+        raise ValueError('current completed association requires verified source root')
+    root = Path(origins[partition])
+    accepted = draft['accepted']
+    authority, ids = accepted['authority'], accepted['resulting_ids']
+    if (authority not in {'local', 'project'} or not ids or len(ids) > 2000
+            or len(ids) != len(set(ids)) or draft['disposition'] != 'accepted'
+            or draft['review_reason'] not in {'useful_new', 'useful_refinement', 'confirmation'}
+            or not re.fullmatch(r'accept\.[0-9a-f]{24}', accepted['operation_id'])):
+        raise ValueError('invalid current accepted metadata')
+    origin_ids, staging_ids, canonical_ids = {}, {}, {}
+    reads = []
+
+    def read(base, relative, identities):
+        if (Path(relative).is_absolute() or '..' in Path(relative).parts
+                or not relative or '.' in Path(relative).parts):
+            raise ValueError('unconfined current association path')
+        observed = {}
+        raw = _origin_read(base, relative, identities=observed)
+        if any(name in identities and identities[name] != value for name, value in observed.items()):
+            raise ValueError('current association directory changed during read')
+        identities.update(observed)
+        reads.append((base, relative, raw, identities))
+        return raw
+
+    _origin_read(root, identities=origin_ids)
+    staging_root = home / '.agents/learning/projects' / partition
+    raw = read(staging_root, 'staging/drafts/' + draft['id'] + '.json', staging_ids)
+    if hashlib.sha256(raw).hexdigest() != item['sha256']:
+        raise ValueError('current draft snapshot changed')
+    path = partition + '/staging/acceptance/' + accepted['operation_id'] + '.json'
+    handoff_item, prepared = handoffs[path]
+    raw = read(staging_root, 'staging/acceptance/' + accepted['operation_id'] + '.json', staging_ids)
+    if hashlib.sha256(raw).hexdigest() != handoff_item['sha256']:
+        raise ValueError('current handoff snapshot changed')
+    handoff, kinds, references = _completed_handoff(item, draft, handoffs, home, root, current=True)
+    store = _absolute(engine.store_path(root, authority=authority, home_dir=home))
+    domain = {'authority': authority, 'store': str(store), 'canonical_binding': prepared['canonical_binding']}
+    if authority == 'local':
+        marker = _json(read(store, engine.USER_STORE_MARKER, canonical_ids))
+        if marker != engine.USER_STORE_READY or type(marker.get('schema_version')) is not int:
+            raise ValueError('invalid retained user readiness')
+
+    receipt_path = 'receipts/' + accepted['operation_id'] + '.json'
+    raw = read(store, receipt_path, canonical_ids)
+    receipt = _receipt(raw, Path(receipt_path).name)
+    if (receipt['resulting_ids'] != ids or receipt['manifest_fingerprint'] != _hash(
+            {key: value for key, value in prepared['manifest'].items() if key != 'operation_id'})):
+        raise ValueError('current normal receipt mismatch')
+    receipt_binding = {'path': receipt_path, 'sha256': hashlib.sha256(raw).hexdigest()}
+
+    def endpoint(kind, identifier):
+        matches = []
+        for folder, candidate in CANONICAL.items():
+            relative = folder + '/' + identifier + '.json'
+            try:
+                raw = read(store, relative, canonical_ids)
+            except FileNotFoundError:
+                continue
+            record = _normalize(_json(raw), candidate, authority)
+            if (candidate != kind or record.get('id') != identifier
+                    or record.get('authority', authority) != authority
+                    or _record_errors(record, Path(relative), root, home)):
+                raise ValueError('invalid retained current endpoint role')
+            matches.append(({'canonical_domain': domain, 'type': kind, 'id': identifier,
+                             'path': relative, 'sha256': hashlib.sha256(raw).hexdigest()}, record))
+        if len(matches) != 1:
+            raise ValueError('unresolved current endpoint')
+        return matches[0]
+
+    sources = [endpoint(kinds[identifier], identifier)[0] for identifier in ids]
+    reference_sources = []
+    for reference in references:
+        source, record = endpoint('evidence', reference['evidence_id'])
+        if record['signal'] != reference['signal']:
+            raise ValueError('current reference signal mismatch')
+        if source not in reference_sources:
+            reference_sources.append(source)
+    # Catch mixed snapshots even when a previously-read directory is renamed
+    # before the next role is opened. Final reads do not add new source pins.
+    for base, relative, raw, identities in reads:
+        observed = {}
+        if _origin_read(base, relative, identities=observed) != raw or any(
+                identities.get(name) != value for name, value in observed.items()):
+            raise ValueError('current association snapshot changed')
+    final_origin = {}
+    _origin_read(root, identities=final_origin)
+    if origin_ids != final_origin:
+        raise ValueError('current source checkout identity changed')
+    return {'link_schema_version': CURRENT_LINK_VERSION,
+            'association': 'retained-user-v1' if authority == 'local' else 'retained-project-v1',
+            'canonical_domain': domain,
+            'canonical_directories': [canonical_ids[name] for name in sorted(canonical_ids)],
+            'origin': {'partition': partition, 'root': str(root),
+                       'directory_identities': [origin_ids[name] for name in sorted(origin_ids)]},
+            'staging_binding': {'root': str(staging_root),
+                                'directory_identities': [staging_ids[name] for name in sorted(staging_ids)]},
+            'draft': {'partition': partition, 'id': draft['id'], 'path': item['path'],
+                      'sha256': item['sha256'], 'original': draft},
+            'handoff': handoff,
+            'receipt_identity': {'canonical_domain': domain, 'operation_id': receipt['operation_id'],
+                                 'manifest_fingerprint': receipt['manifest_fingerprint']},
+            'receipt_binding': receipt_binding, 'result_sources': sources, 'reference_sources': reference_sources,
+            'review': {'disposition': 'UNREVIEWED', 'reason': '', 'outcomes': None}}
 
 
 def _project_source(root, partition, kind, identifier, home, identities):
@@ -591,6 +715,13 @@ def _historical_links(drafts, handoffs, receipts, records, home, origins):
         partition = item['path'].split('/')[0]
         accepted = draft['accepted']
         try:
+            path = partition + '/staging/acceptance/' + accepted['operation_id'] + '.json'
+            if path in handoffs and isinstance(handoffs[path][1], dict) and set(handoffs[path][1]) & {
+                    'prepared_schema_version', 'project_key', 'canonical_binding'}:
+                link = _current_link(item, draft, handoffs, home, origins)
+                links.append(link)
+                resolved.add(path)
+                continue
             if accepted['authority'] == 'project':
                 link = _project_link(item, draft, handoffs, home, origins)
                 links.append(link)
@@ -757,6 +888,16 @@ def build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED):
             if _key(reference['source']) not in identities:
                 blockers.append('missing partition-qualified source reference')
     links, link_errors = _historical_links(accepted_drafts, handoffs, receipts, records, home, origins)
+    # Destination journal policy already exists (including the backend's exact
+    # owned-transaction check). Do not erase immutable association pins merely
+    # because that destination transaction is presently validating its outputs.
+    # A retained source outside all declared destinations has no such ownership.
+    destination_stores = {d['store'] for d in destinations.values()}
+    for store in sorted({link['canonical_domain']['store'] for link in links
+                         if link['link_schema_version'] == CURRENT_LINK_VERSION} - destination_stores):
+        journal, _, journal_errors = _tree(Path(store) / '.transactions')
+        if journal_errors or any(entry['path'] != '.' for entry in journal) or journal[0]['kind'] not in {'absent', 'directory'}:
+            blockers.append('pending current source journal requires reviewed maintenance')
     blockers.extend(link_errors)
     collisions = []
     operations = {}
@@ -987,6 +1128,16 @@ def validate_plan(plan, *, home_dir):
         review = link['review']
         _shape(review, {'disposition', 'reason', 'outcomes'}, 'historical link review')
         disposition = review['disposition']
+        if original['link_schema_version'] == CURRENT_LINK_VERSION:
+            expected = 'retained-user' if original['association'] == 'retained-user-v1' else 'retained-project'
+            if not isinstance(disposition, str) or disposition not in {'UNREVIEWED', expected}:
+                raise ValueError('invalid current retained association disposition')
+            outcomes = {'association': original['association'], 'result_sources': original['result_sources'],
+                        'reference_sources': original['reference_sources'], 'publication': 'none'}
+            if (disposition != expected or not isinstance(review['reason'], str) or not review['reason'].strip()
+                    or _hash(review['outcomes']) != _hash(outcomes)):
+                errors.append('current metadata requires explicit retained-only association review without publication')
+            continue
         if original['link_schema_version'] == PROJECT_LINK_VERSION:
             if not isinstance(disposition, str) or disposition not in {'UNREVIEWED', 'retained-project', 'held-private'}:
                 raise ValueError('invalid project association disposition')

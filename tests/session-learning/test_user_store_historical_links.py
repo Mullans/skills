@@ -95,7 +95,7 @@ print(json.dumps(cli('accept-draft',manifest_input,'--draft-id',saved['id'],'--e
         before = self.snapshot()
         directories = sorted(str(p) for p in self.base.rglob('*') if p.is_dir())
         plan = self.build()
-        self.assertEqual(4, plan['plan_schema_version'])
+        self.assertEqual(5, plan['plan_schema_version'])
         self.assertFalse(plan['blockers'], plan['blockers'])
         self.assertEqual(1, len(plan['historical_links']))
         link = plan['historical_links'][0]
