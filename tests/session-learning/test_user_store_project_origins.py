@@ -91,6 +91,7 @@ print(json.dumps({'result':result,'partition':e.project_key(root)}))
                           'reason': 'Keep this specific project metadata private; no publication',
                           'outcomes': {'association': link['association'],
                                        'result_sources': copy.deepcopy(link['result_sources']),
+                                       'reference_sources': copy.deepcopy(link['reference_sources']),
                                        'publication': 'none'}}
         return plan
 
@@ -109,12 +110,12 @@ print(json.dumps({'result':result,'partition':e.project_key(root)}))
         unknown = self.build(False)
         self.assert_complete(unknown, False)
         plan = self.build()
-        self.assertEqual(3, plan['plan_schema_version'])
+        self.assertEqual(4, plan['plan_schema_version'])
         self.assertEqual({self.partition: str(self.root)}, plan['source_project_roots'])
         self.assertEqual({}, plan['project_roots'])
         self.assertEqual([], plan['records']); self.assertEqual([], plan['receipts'])
         link = plan['historical_links'][0]
-        self.assertEqual(2, link['link_schema_version'])
+        self.assertEqual(3, link['link_schema_version'])
         self.assertEqual('retained-project-v1', link['association'])
         self.assertEqual(str(self.root), link['origin']['root'])
         self.assertEqual('.session-learning/receipts/' + link['receipt_identity']['operation_id'] + '.json',

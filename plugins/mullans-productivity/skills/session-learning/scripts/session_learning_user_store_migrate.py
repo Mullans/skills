@@ -19,9 +19,9 @@ import sys
 
 import session_learning as engine
 
-PLAN_VERSION = 3
-LINK_VERSION = 1
-PROJECT_LINK_VERSION = 2
+PLAN_VERSION = 4
+LINK_VERSION = 2
+PROJECT_LINK_VERSION = 3
 _OMITTED = object()
 COMPLETION_NAMESPACE = 'session-learning-import-completion-v1'
 PARTITION = re.compile(r'[0-9a-f]{16}')
@@ -426,22 +426,28 @@ def _source_project_roots(mapping):
     return result
 
 
-def _project_handoff(item, draft, handoffs, home, root):
-    """Validate only completed legacy JSON creations, even for private holds."""
+def _completed_handoff(item, draft, handoffs, home, root):
+    """Pure completed-old recipe recognition, never a patch/preimage validator.
+
+    The append handler accepts an object; current lesson provenance validation
+    requires string evidence_id and supported signal. Exact keys and canonical
+    ID/role closure are enforced here without applying to a fabricated record.
+    """
     accepted = draft['accepted']
+    authority = accepted['authority']
     partition = item['path'].split('/')[0]
     path = partition + '/staging/acceptance/' + accepted['operation_id'] + '.json'
     if path not in handoffs:
-        return None
+        return None, {}, []
     handoff_item, prepared = handoffs[path]
     _shape(prepared, {'manifest', 'draft_id', 'draft_sha256', 'authority', 'reason'}, 'legacy completed handoff')
-    if (prepared['draft_id'] != draft['id'] or prepared['authority'] != 'project'
+    if (prepared['draft_id'] != draft['id'] or prepared['authority'] != authority
             or prepared['reason'] != draft['review_reason']
             or not isinstance(prepared['draft_sha256'], str)
             or not re.fullmatch(r'[0-9a-f]{64}', prepared['draft_sha256'])
             or accepted['operation_id'] != 'accept.' + hashlib.sha256(
                 (draft['id'] + prepared['draft_sha256']).encode()).hexdigest()[:24]):
-        raise ValueError('invalid project historical handoff association')
+        raise ValueError('invalid historical handoff association')
     manifest = prepared['manifest']
     if (not isinstance(manifest, dict)
             or set(manifest) - {'manifest_schema_version', 'origin', 'changes', 'operation_id', 'expected_store_revision'}
@@ -450,29 +456,72 @@ def _project_handoff(item, draft, handoffs, home, root):
             or manifest.get('operation_id') != accepted['operation_id']
             or manifest.get('origin') != 'current_session'
             or not isinstance(manifest.get('changes'), list) or not manifest['changes']
-            or len(manifest['changes']) > 2000):
-        raise ValueError('unsupported project historical handoff manifest')
+            or (authority == 'project' and len(manifest['changes']) > 2000)):
+        raise ValueError('unsupported historical handoff manifest')
     if 'expected_store_revision' in manifest and (
             not isinstance(manifest['expected_store_revision'], str)
             or not re.fullmatch(r'[0-9a-f]{64}', manifest['expected_store_revision'])):
-        raise ValueError('unsupported project historical handoff revision')
-    results = []
+        raise ValueError('unsupported historical handoff revision')
+    results, references = {}, []
     for change in manifest['changes']:
-        _shape(change, {'path', 'json'}, 'historical project creation')
+        if not isinstance(change, dict) or set(change) not in ({'path', 'json'}, {'path', 'lesson_patch'}):
+            raise ValueError('unsupported historical change')
         path_value = change['path']
         if not isinstance(path_value, str) or not re.fullmatch(
                 r'\.session-learning/(lessons|evidence|cases)/[a-z0-9][a-z0-9._-]*\.json', path_value):
-            raise ValueError('invalid project historical canonical path')
-        kind = CANONICAL[path_value.split('/')[1]]
-        record = _normalize(change['json'], kind, 'project')
-        if (record.get('authority', 'project') != 'project'
-                or _record_errors(record, Path(path_value), root, home)):
-            raise ValueError('invalid project historical canonical payload')
-        results.append(Path(path_value).stem)
-    if len(results) != len(set(results)) or sorted(results) != sorted(accepted['resulting_ids']):
-        raise ValueError('project historical result IDs mismatch')
-    return {'path': path, 'sha256': handoff_item['sha256'],
-            'protocol': 'legacy-completed-acceptance-v1', 'original': prepared}
+            raise ValueError('invalid historical canonical path')
+        kind, identifier = CANONICAL[path_value.split('/')[1]], Path(path_value).stem
+        if identifier in results:
+            raise ValueError('duplicate historical result ID or path')
+        results[identifier] = kind
+        if 'json' in change:
+            record = _normalize(change['json'], kind, authority)
+            if (record.get('id') != identifier or record.get('authority', authority) != authority
+                    or _record_errors(record, Path(path_value), root, home)):
+                raise ValueError('invalid historical canonical payload')
+            continue
+        if kind != 'lesson':
+            raise ValueError('confirmation requires lesson path')
+        patch = change['lesson_patch']
+        _shape(patch, {'expected_sha256', 'intent', 'operations'}, 'historical confirmation')
+        if (not isinstance(patch['expected_sha256'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', patch['expected_sha256'])
+                or patch['intent'] != 'confirm'
+                or not isinstance(patch['operations'], list) or len(patch['operations']) != 1):
+            raise ValueError('unsupported historical confirmation')
+        operation = patch['operations'][0]
+        _shape(operation, {'op', 'value'}, 'historical confirmation operation')
+        if operation['op'] != 'append_provenance':
+            raise ValueError('unsupported historical confirmation operation')
+        value = operation['value']
+        _shape(value, {'evidence_id', 'signal'}, 'historical confirmation provenance')
+        if (not isinstance(value['evidence_id'], str) or not engine.ID_PATTERN.fullmatch(value['evidence_id'])
+                or not isinstance(value['signal'], str) or value['signal'] not in engine.SIGNALS):
+            raise ValueError('invalid historical confirmation provenance')
+        if value not in references:
+            references.append(value)
+    if sorted(results) != sorted(accepted['resulting_ids']):
+        raise ValueError('historical result IDs mismatch')
+    return ({'path': path, 'sha256': handoff_item['sha256'],
+             'protocol': 'legacy-completed-confirmation-v1' if references else 'legacy-completed-acceptance-v1',
+             'original': prepared}, results, references)
+
+
+def _project_source(root, partition, kind, identifier, home, identities):
+    """Read a typed current endpoint and merge common-root directory pins."""
+    folder = next(folder for folder, value in CANONICAL.items() if value == kind)
+    path = '.session-learning/' + folder + '/' + identifier + '.json'
+    current = {}
+    raw = _origin_read(root, path, identities=current)
+    record = _normalize(_json(raw), kind, 'project')
+    if (record.get('id') != identifier or record.get('authority', 'project') != 'project'
+            or _record_errors(record, Path(path), root, home)):
+        raise ValueError('invalid surviving project endpoint')
+    if any(name in identities and identities[name] != identity for name, identity in current.items()):
+        raise ValueError('source origin directory changed during referenced reads')
+    identities.update(current)
+    return ({**_source(partition, kind, identifier), 'path': path,
+             'sha256': hashlib.sha256(raw).hexdigest()}, record)
 
 
 def _project_link(item, draft, handoffs, home, origins):
@@ -484,9 +533,9 @@ def _project_link(item, draft, handoffs, home, origins):
             or not re.fullmatch(r'accept\.[0-9a-f]{24}', accepted['operation_id'])):
         raise ValueError('invalid project accepted metadata')
     root = Path(origins[partition]) if partition in origins else None
-    handoff = _project_handoff(item, draft, handoffs, home, root or home)
+    handoff, result_kinds, references = _completed_handoff(item, draft, handoffs, home, root or home)
     receipt_identity, receipt_binding, origin = None, None, None
-    sources = []
+    sources, reference_sources = [], []
     if root is not None:
         identities = {}
         path = '.session-learning/receipts/' + accepted['operation_id'] + '.json'
@@ -502,26 +551,23 @@ def _project_link(item, draft, handoffs, home, origins):
         receipt_binding = {'path': path, 'sha256': hashlib.sha256(raw).hexdigest()}
         for identifier in ids:
             matches = []
-            for folder, kind in CANONICAL.items():
-                path = '.session-learning/' + folder + '/' + identifier + '.json'
-                candidate_identities = {}
+            for kind in CANONICAL.values():
                 try:
-                    raw = _origin_read(root, path, identities=candidate_identities)
+                    source, _ = _project_source(root, partition, kind, identifier, home, identities)
                 except FileNotFoundError:
                     continue
-                record = _normalize(_json(raw), kind, 'project')
-                if (record.get('id') != identifier or record.get('authority', 'project') != 'project'
-                        or _record_errors(record, Path(path), root, home)):
-                    raise ValueError('invalid surviving project result')
-                if any(name in identities and identities[name] != identity
-                       for name, identity in candidate_identities.items()):
-                    raise ValueError('source origin directory changed during referenced reads')
-                identities.update(candidate_identities)
-                matches.append({**_source(partition, kind, identifier), 'path': path,
-                                'sha256': hashlib.sha256(raw).hexdigest()})
-            if len(matches) != 1:
+                matches.append(source)
+            if len(matches) != 1 or (identifier in result_kinds and matches[0]['type'] != result_kinds[identifier]):
                 raise ValueError('project historical resulting ID unresolved or ambiguous')
             sources.append(matches[0])
+        for reference in references:
+            source, record = _project_source(root, partition, 'evidence', reference['evidence_id'], home, identities)
+            if record['signal'] != reference['signal']:
+                raise ValueError('historical confirmation evidence signal mismatch')
+            if any(s['id'] == source['id'] and s != source for s in sources):
+                raise ValueError('historical endpoint changed during referenced reads')
+            if source not in reference_sources:
+                reference_sources.append(source)
         origin = {'partition': partition, 'root': str(root),
                   'directory_identities': [identities[name] for name in sorted(identities)]}
     return {'link_schema_version': PROJECT_LINK_VERSION,
@@ -529,7 +575,7 @@ def _project_link(item, draft, handoffs, home, origins):
             'draft': {'partition': partition, 'id': draft['id'], 'path': item['path'],
                       'sha256': item['sha256'], 'original': draft},
             'origin': origin, 'receipt_identity': receipt_identity, 'receipt_binding': receipt_binding,
-            'result_sources': sources, 'handoff': handoff,
+            'result_sources': sources, 'reference_sources': reference_sources, 'handoff': handoff,
             'review': {'disposition': 'UNREVIEWED', 'reason': '', 'outcomes': None}}
 
 
@@ -570,58 +616,28 @@ def _historical_links(drafts, handoffs, receipts, records, home, origins):
                 if len(results) != 1:
                     raise ValueError('accepted draft historical resulting ID unresolved')
                 sources.append(results[0])
-            handoff_path = partition + '/staging/acceptance/' + accepted['operation_id'] + '.json'
-            handoff = None
-            if handoff_path in handoffs:
-                handoff_item, prepared = handoffs[handoff_path]
-                _shape(prepared, {'manifest', 'draft_id', 'draft_sha256', 'authority', 'reason'}, 'legacy completed handoff')
-                manifest = prepared['manifest']
-                if (prepared['draft_id'] != draft['id'] or prepared['authority'] != accepted['authority']
-                        or prepared['reason'] != draft['review_reason']
-                        or not isinstance(prepared['draft_sha256'], str)
-                        or not re.fullmatch(r'[0-9a-f]{64}', prepared['draft_sha256'])
-                        or accepted['operation_id'] != 'accept.' + hashlib.sha256(
-                            (draft['id'] + prepared['draft_sha256']).encode()).hexdigest()[:24]):
-                    raise ValueError('invalid accepted draft historical handoff association')
-                if (not isinstance(manifest, dict)
-                        or set(manifest) - {'manifest_schema_version', 'origin', 'changes', 'operation_id', 'expected_store_revision'}
-                        or type(manifest.get('manifest_schema_version')) is not int
-                        or manifest['manifest_schema_version'] != 3
-                        or manifest.get('operation_id') != accepted['operation_id']
-                        or manifest.get('origin') != 'current_session'
-                        or not isinstance(manifest.get('changes'), list) or not manifest['changes']):
-                    raise ValueError('unsupported historical handoff manifest')
-                if 'expected_store_revision' in manifest and (
-                        not isinstance(manifest['expected_store_revision'], str)
-                        or not re.fullmatch(r'[0-9a-f]{64}', manifest['expected_store_revision'])):
-                    raise ValueError('unsupported historical handoff revision')
-                resulting = []
-                for change in manifest['changes']:
-                    # Narrow supported historical creation protocol. Patches and
-                    # other historical protocols require separate recovery review.
-                    _shape(change, {'path', 'json'}, 'historical canonical creation')
-                    path = change['path']
-                    if not isinstance(path, str) or not re.fullmatch(
-                            r'\.session-learning/(lessons|evidence|cases)/[a-z0-9][a-z0-9._-]*\.json', path):
-                        raise ValueError('invalid historical canonical path')
-                    kind = CANONICAL[path.split('/')[1]]
-                    record = _normalize(change['json'], kind)
-                    if record.get('authority', 'local') != 'local' or _record_errors(record, Path(path), home, home):
-                        raise ValueError('invalid historical canonical payload')
-                    resulting.append(Path(path).stem)
-                if (len(resulting) != len(set(resulting)) or sorted(resulting) != sorted(ids)
-                        or _hash({k: v for k, v in manifest.items() if k != 'operation_id'})
+            handoff, result_kinds, references = _completed_handoff(item, draft, handoffs, home, home)
+            reference_sources = []
+            if any(s['id'] in result_kinds and s['type'] != result_kinds[s['id']] for s in sources):
+                raise ValueError('historical result role mismatch')
+            for reference in references:
+                matches = [r for r in records if r['source']['partition'] == partition
+                           and r['source']['type'] == 'evidence' and r['source']['id'] == reference['evidence_id']]
+                if len(matches) != 1 or matches[0]['record']['signal'] != reference['signal']:
+                    raise ValueError('historical confirmation evidence unresolved or signal mismatch')
+                if matches[0]['source'] not in reference_sources:
+                    reference_sources.append(matches[0]['source'])
+            if handoff is not None:
+                if (_hash({k: v for k, v in handoff['original']['manifest'].items() if k != 'operation_id'})
                         != receipt['identity']['manifest_fingerprint']):
-                    raise ValueError('accepted draft historical receipt fingerprint or results mismatch')
-                handoff = {'path': handoff_path, 'sha256': handoff_item['sha256'],
-                           'protocol': 'legacy-completed-acceptance-v1', 'original': prepared}
-                resolved.add(handoff_path)
+                    raise ValueError('accepted draft historical receipt fingerprint mismatch')
+                resolved.add(handoff['path'])
             links.append({'link_schema_version': LINK_VERSION,
                           'draft': {'partition': partition, 'id': draft['id'], 'path': item['path'],
                                     'sha256': item['sha256'], 'original': draft},
                           'receipt_identity': receipt['identity'],
                           'receipt_binding': {'path': receipt['path'], 'sha256': receipt['sha256']},
-                          'result_sources': sources, 'handoff': handoff,
+                          'result_sources': sources, 'reference_sources': reference_sources, 'handoff': handoff,
                           'review': {'disposition': 'UNREVIEWED', 'reason': '', 'outcomes': None}})
         except (ValueError, KeyError, TypeError, AttributeError, OSError):
             errors.append('accepted draft historical linkage unresolved; preserve and review origin, metadata, receipt and handoff')
@@ -976,7 +992,8 @@ def validate_plan(plan, *, home_dir):
                 raise ValueError('invalid project association disposition')
             expected = 'retained-project' if original['association'] == 'retained-project-v1' else 'held-private'
             outcomes = {'association': original['association'],
-                        'result_sources': original['result_sources'], 'publication': 'none'}
+                        'result_sources': original['result_sources'],
+                        'reference_sources': original['reference_sources'], 'publication': 'none'}
             if (disposition != expected or not isinstance(review['reason'], str) or not review['reason'].strip()
                     or _hash(review['outcomes']) != _hash(outcomes)):
                 errors.append('project metadata requires specific private retained/held association review without publication')
