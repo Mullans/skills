@@ -736,7 +736,9 @@ class ExtensionTests(unittest.TestCase):
         self.seed(authority="local")
         context = x.reflection_context(e, self.root, home=self.home)
         (self.root / "AGENTS.md").write_text("Different always-visible project convention.")
-        self.assertNotEqual(context["revisions"]["local"], x.store_revision(e, self.root, "local", self.home))
+        after = x.store_revision(e, self.root, "local", self.home)
+        self.assertEqual(context["revisions"]["local"]["canonical_sha256"], after["canonical_sha256"])
+        self.assertNotEqual(context["revisions"]["local"]["context_sha256"], after["context_sha256"])
 
 
 if __name__ == "__main__":

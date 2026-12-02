@@ -962,17 +962,36 @@ def _atomic_write_bytes(target: Path, content: bytes) -> None:
         raise
 
 
+def canonical_lock_target(
+    root: str | os.PathLike[str], *, authority: str,
+    canonical_target: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Select lock ownership, retaining project-root routing until U01-c.
+
+    Explicit targets must already exist. U01-c will pass the resolved canonical
+    directory from transaction/read/migration and acceptance cancellation callers;
+    operational configuration and acceptance-directory locks remain independent.
+    """
+    if authority not in AUTHORITIES:
+        raise ValueError("authority must be project or local")
+    return Path(root if canonical_target is None else canonical_target).expanduser().resolve()
+
+
 @contextmanager
 def writer_lock(
     root: str | os.PathLike[str],
     *,
     authority: str,
     timeout_seconds: float = WRITER_LOCK_TIMEOUT_SECONDS,
+    canonical_target: str | os.PathLike[str] | None = None,
 ) -> Iterable[None]:
     """Serialize writers with an OS-owned handle; no persistent lock file is used."""
     if authority not in AUTHORITIES:
         raise ValueError("authority must be project or local")
-    root_path = Path(root).expanduser().resolve()
+    root_path = canonical_lock_target(root, authority=authority, canonical_target=canonical_target)
+    # A lock must never initialize a missing canonical or operational directory.
+    if not root_path.is_dir():
+        raise FileNotFoundError(root_path)
     deadline = time.monotonic() + timeout_seconds
     if os.name == "nt":
         import ctypes
@@ -2101,12 +2120,30 @@ def read_record(
                 "record": record if fields is None else {field: record[field] for field in fields}}
 
 
+_OMITTED_STORE_REVISION: Any = object()
+
+
+def _validate_manifest_guard_protocol(manifest: Any) -> None:
+    """Check known input metadata without reading state or preparing changes."""
+    if not isinstance(manifest, dict):
+        return  # The transaction engine retains general manifest validation.
+    if "expected_store_revision" in manifest:
+        _extensions().validate_revision_guard(manifest["expected_store_revision"])
+    elif manifest.get("manifest_schema_version") == 3 and manifest.get("origin") == "maintenance":
+        raise ValueError("schema 3 maintenance requires expected_store_revision guard; re-review and reprepare")
+
+
 def update_lesson(
     root: str | os.PathLike[str], lesson_id: str, patch: dict[str, Any], *,
-    origin: str = "current_session", expected_store_revision: str | None = None,
+    origin: str = "current_session", expected_store_revision: dict[str, Any] | None = _OMITTED_STORE_REVISION,
     authority: str = "project", home_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Wrap a single typed patch; only provenance-only confirmation can omit its hash."""
+    metadata: dict[str, Any] = {"manifest_schema_version": MANIFEST_SCHEMA_VERSION, "origin": origin}
+    if expected_store_revision is not _OMITTED_STORE_REVISION:
+        metadata["expected_store_revision"] = expected_store_revision
+    _validate_manifest_guard_protocol(metadata)
+
     def prepare() -> dict[str, Any]:
         if not isinstance(patch, dict):
             raise ValueError("lesson patch must be a JSON object")
@@ -2120,11 +2157,7 @@ def update_lesson(
                 raise ValueError("expected_sha256 from read is required except for pure confirm")
             guarded["expected_sha256"] = canonical_record_sha256(
                 _read_canonical_record(target, lesson_id, "lesson", authority))
-        manifest = {"manifest_schema_version": MANIFEST_SCHEMA_VERSION, "origin": origin,
-                    "changes": [{"path": logical, "lesson_patch": guarded}]}
-        if expected_store_revision is not None:
-            manifest["expected_store_revision"] = expected_store_revision
-        return manifest
+        return {**metadata, "changes": [{"path": logical, "lesson_patch": guarded}]}
 
     return _apply_manifest_transaction(root, prepare, authority=authority, home_dir=home_dir)
 
@@ -2218,6 +2251,7 @@ def apply_manifest(
     home_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Apply one authority-scoped, typed authoring manifest transactionally."""
+    _validate_manifest_guard_protocol(manifest)
     return _apply_manifest_transaction(root, lambda: manifest, authority=authority, home_dir=home_dir)
 
 
@@ -2247,6 +2281,8 @@ def _apply_manifest_transaction(
         if not isinstance(entries, list):
             raise ValueError("manifest changes must be a list")
         extras, engine = _extensions(), _extension_engine()
+        expected_revision = manifest.get("expected_store_revision")
+        _validate_manifest_guard_protocol(manifest)
         operation_id = manifest.get("operation_id")
         receipt = None
         fingerprint = extras.manifest_fingerprint(engine, manifest)
@@ -2260,11 +2296,8 @@ def _apply_manifest_transaction(
                         "validation": "passed", "actionable_deferrals": [], "files": [],
                         "operation_id": operation_id, "replayed": True,
                         "resulting_ids": previous["resulting_ids"]}
-        expected_revision = manifest.get("expected_store_revision")
-        if manifest.get("manifest_schema_version") == 3 and origin == "maintenance" and expected_revision is None:
-            raise ValueError("schema 3 maintenance requires expected_store_revision")
         if expected_revision is not None and expected_revision != extras.store_revision(engine, project_root, authority, home_dir):
-            raise ValueError("reflection coverage invalidated: stale authority revision")
+            raise ValueError("reflection coverage invalidated: stale authority revision or project context")
         if not entries:
             if operation_id is not None:
                 raise ValueError("operation receipts require canonical changes")
@@ -3554,7 +3587,7 @@ def _validate_delivery(
             errors.append(f"{label}: active {kind} lesson requires delivery mode {expected}")
 
     marker = f"session-learning:{lesson_id}"
-    if check_projections and status != "active":
+    if check_projections and authority == "project" and status != "active":
         for instruction in (root / "AGENTS.md", root / "CLAUDE.md"):
             try:
                 content = instruction.read_text(encoding="utf-8")
@@ -4509,7 +4542,7 @@ def _build_parser() -> argparse.ArgumentParser:
     update.add_argument("lesson_id")
     update.add_argument("patch", help="Typed lesson_patch JSON file, or - for stdin")
     update.add_argument("--origin", choices=sorted(MANIFEST_ORIGINS), default="current_session")
-    update.add_argument("--expected-store-revision", help="Required for maintenance; obtain from reflection-context")
+    update.add_argument("--expected-store-revision", help="JSON v1 guard object required for maintenance; obtain from reflection-context")
     for command in (read, submit, update, create):
         command.add_argument("--root", help="Project root (defaults to Git root or CWD)")
         command.add_argument("--authority", choices=("project", "local"), default="project")
@@ -4649,8 +4682,15 @@ def main(argv: list[str] | None = None) -> int:
                                          evidence=_read_json_input(args.evidence) if args.evidence is not None else None,
                                          evidence_id=args.evidence_id, **shared)
             else:
+                try:
+                    guard = json.loads(args.expected_store_revision) if args.expected_store_revision is not None else None
+                except json.JSONDecodeError as exc:
+                    raise ValueError("revision guard must be a JSON v1 object; re-review and reprepare") from exc
+                if args.expected_store_revision is not None:
+                    _extensions().validate_revision_guard(guard)
                 result = update_lesson(root, args.lesson_id, _read_json_input(args.patch), origin=args.origin,
-                                       expected_store_revision=args.expected_store_revision, **shared)
+                                       **({"expected_store_revision": guard} if args.expected_store_revision is not None else {}),
+                                       **shared)
         except (OSError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1

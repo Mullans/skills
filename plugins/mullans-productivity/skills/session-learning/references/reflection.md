@@ -13,7 +13,7 @@ Use only for requested review/maintenance of existing guidance; structural `audi
 
 ## Apply maintenance
 
-Read [patch-authoring.md](patch-authoring.md) before writing and [authority-routing.md](authority-routing.md) before routing changes. Use `origin: maintenance`, manifest schema 3, and `expected_store_revision` from the reviewed authority. Each patch also needs its record hash. `update-lesson` supports the same guards for a single lesson. After changing an authority, take a fresh snapshot before further changes.
+Read [patch-authoring.md](patch-authoring.md) before writing and [authority-routing.md](authority-routing.md) before routing changes. Use `origin: maintenance`, manifest schema 3, and copy the complete guard object from `revisions.<authority>` into `expected_store_revision`. The revision guard protocol is version 1: exactly `version: 1`, `canonical_sha256`, `context_sha256`, and `context_id` (three lowercase SHA-256 strings). The canonical hash covers canonical record names/bytes only; the context hash binds the invoking project identity and its applicable instruction/skill surfaces. Instructions can invalidate review without changing canonical records. Each patch also needs its separate record hash. `update-lesson --expected-store-revision '<JSON guard object>'` supports the same guard for a single lesson. After changing canonical guidance or relevant project context, take a fresh snapshot before further changes. Bare legacy revision strings and malformed/unknown guard versions require re-review and reprepare; they are not upgraded automatically.
 
 For consolidation, use one same-authority manifest:
 

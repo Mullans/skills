@@ -343,9 +343,9 @@ class CommandTests(unittest.TestCase):
         self.assertIn("expected_store_revision", self.cli("update-lesson", self.lesson["id"], "-", "--origin", "maintenance", payload=patch, ok=False).stderr)
         context = json.loads(self.cli("reflection-context", "--authority", "project").stdout)
         self.cli("update-lesson", self.lesson["id"], "-", "--origin", "maintenance", "--expected-store-revision",
-                 context["revisions"]["project"], payload=patch)
+                 json.dumps(context["revisions"]["project"]), payload=patch)
         self.cli("update-lesson", self.lesson["id"], "-", "--origin", "maintenance", "--expected-store-revision",
-                 context["revisions"]["project"], payload=patch, ok=False)
+                 json.dumps(context["revisions"]["project"]), payload=patch, ok=False)
 
     def test_read_and_submission_confine_symlink_targets(self):
         outside = Path(self.temp.name) / "outside.json"

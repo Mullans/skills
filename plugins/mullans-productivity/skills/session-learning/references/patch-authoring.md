@@ -152,7 +152,7 @@ If evidence is not saved yet, include it in the same manifest as `{"path": ".ses
 
 ## Advanced update contracts
 
-- For grounded maintenance/consolidation, read [reflection.md](reflection.md) before authoring. Maintenance requires schema 3, `origin: maintenance`, and reviewed `expected_store_revision`. Individual patches also retain their record hashes. Schema 2 manifests cannot carry revision/receipt fields.
+- For grounded maintenance/consolidation, read [reflection.md](reflection.md) before authoring. Maintenance requires schema 3, `origin: maintenance`, and the complete reviewed version-1 `expected_store_revision` object from `reflection-context` (see [reflection.md](reflection.md)), not a bare hash. Pass that object as JSON to `update-lesson --expected-store-revision`. Individual patches also retain their record hashes. Schema 2 manifests cannot carry revision/receipt fields.
 - Optional `operation_id` makes identical manifest replay return committed IDs; changed content under the same ID fails.
 - Operations are unique and applied in canonical order. Arbitrary JSON paths, required-field deletion, and cross-authority references are invalid.
 - `narrow`/`extend` require provable literal set containment or the supported repository transition. Use `revise_scope` for paths/subsystem changes or unprovable glob containment.

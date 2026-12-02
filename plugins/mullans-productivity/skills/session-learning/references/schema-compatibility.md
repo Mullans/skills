@@ -10,6 +10,8 @@ Project state belongs in `<project>/.session-learning`. If `<project>/.agents/le
 
 The runtime currently writes lesson schema 4 and evidence schema 2. Manifest schema 3 is current; schema 2 remains supported without revision/receipt fields. The installed runtime owns supported upgrades.
 
+Revision guards have their own protocol version, independent of manifest/lesson/evidence schemas. `expected_store_revision` and each `reflection-context` revision are now exact version-1 objects: `version` (integer 1, not boolean), `canonical_sha256`, `context_sha256`, and `context_id` (lowercase 64-character hexadecimal strings). Unknown/extra/missing fields, legacy bare hashes, and unsupported versions require re-review/reprepare, not schema migration or automatic compatibility conversion. Manifest schema remains 3; unguarded current-session schema-2/3 manifests remain supported. A valid exact receipt replay bypasses guard freshness, not guard protocol validation. See [reflection.md](reflection.md) and [draft-review.md](draft-review.md).
+
 `schema_version` describes record structure; lesson `version` identifies the skill release that last wrote it. A skill release bump alone requires no migration. Supported schema 1–3 lessons may lack `version`; schema 4 requires a valid writing version within the installed major version. Same-major older/prerelease writing versions remain valid.
 
 Stop on missing, invalid, unsupported, or newer schemas, or an invalid/incompatible writing version. Preserve affected records and report the error; do not guess, downgrade, or treat invalid records as migration candidates.

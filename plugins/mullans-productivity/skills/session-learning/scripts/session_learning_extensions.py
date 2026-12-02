@@ -751,8 +751,8 @@ def validate_handoff(e, root, manifest, home):
     if not isinstance(manifest["changes"], list):
         raise ValueError("handoff changes must be a list")
     revision = manifest.get("expected_store_revision")
-    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)):
-        raise ValueError("invalid handoff revision guard")
+    if "expected_store_revision" in manifest:
+        validate_revision_guard(revision)
     if len(e._json_bytes(manifest)) > 65536:
         raise ValueError("acceptance manifest exceeds staging limit")
     prose_fields = {"title", "statement", "situation", "attempted_behavior", "feedback", "corrected_behavior",
@@ -928,12 +928,33 @@ def receipt_errors(e, root, authority, home=None):
     return errors
 
 
-def store_revision(e, root, authority, home=None):
-    root = Path(root).resolve()
+def validate_revision_guard(value):
+    """Guard protocol v1 is independent of manifest and canonical record schemas."""
+    fields = {"version", "canonical_sha256", "context_sha256", "context_id"}
+    if (not isinstance(value, dict) or set(value) != fields
+            or type(value.get("version")) is not int or value["version"] != 1
+            or any(not isinstance(value.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", value[key])
+                   for key in fields - {"version"})):
+        raise ValueError("unsupported or malformed revision guard; re-review and reprepare the operation")
+    return value
+
+
+def canonical_revision(e, root, authority, home=None):
+    """Hash canonical record bytes only; no invoking root or project surfaces."""
     store = e.store_path(root, authority=authority, home_dir=home)
-    paths = [path for directory in ("lessons", "evidence", "cases") for path in sorted((store / directory).glob("*.json"))]
-    # Personal guidance also depends on applicable project instructions, even
-    # though local authority can never project into those files.
+    paths = [path for directory in ("lessons", "evidence", "cases")
+             for path in sorted((store / directory).glob("*.json"))]
+    return e.canonical_record_sha256([
+        (path.relative_to(store).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+        for path in paths])
+
+
+def store_revision(e, root, authority, home=None):
+    """Return the v1 canonical + project review-context guard, never a bare hash."""
+    root = Path(root).resolve()
+    canonical = canonical_revision(e, root, authority, home)
+    # Personal review also binds applicable project instructions, although local
+    # authority cannot project into them. Identity prevents cross-project reuse.
     surfaces = {root / "AGENTS.md", root / "CLAUDE.md"}
     lessons, _ = e._load_records(e.store_path(root), "lessons")
     for lesson in lessons:
@@ -947,11 +968,11 @@ def store_revision(e, root, authority, home=None):
                     surfaces.add(e._within_root(root, root / location))
                 except (OSError, ValueError):
                     pass  # Structural audit reports unsafe projection metadata.
-    values = [("canonical:" + path.relative_to(store).as_posix(),
-               hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None) for path in paths]
-    values.extend(("surface:" + path.relative_to(root).as_posix(),
-                   hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None) for path in sorted(surfaces))
-    return e.canonical_record_sha256(values)
+    context_id = hashlib.sha256(e.normalized_project_root(root).encode("utf-8")).hexdigest()
+    values = [("surface:" + path.relative_to(root).as_posix(),
+               hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None) for path in sorted(surfaces)]
+    return {"version": 1, "canonical_sha256": canonical, "context_id": context_id,
+            "context_sha256": e.canonical_record_sha256({"context_id": context_id, "surfaces": values})}
 
 
 def reflection_context(e, root, *, home=None, authority="both", page=1, limit=20, query="", expected=None):
@@ -962,9 +983,14 @@ def reflection_context(e, root, *, home=None, authority="both", page=1, limit=20
         raise ValueError("invalid reflection authority")
     if page > 1 and expected is None:
         raise ValueError("subsequent reflection pages require the original revisions")
+    if expected is not None:
+        if not isinstance(expected, dict) or set(expected) != set(authorities):
+            raise ValueError("malformed reflection revision guards; re-review the requested authorities")
+        for guard in expected.values():
+            validate_revision_guard(guard)
     revisions = {name: store_revision(e, root, name, home) for name in authorities}
     if expected is not None and expected != revisions:
-        raise ValueError("reflection coverage invalidated: canonical revision changed")
+        raise ValueError("reflection coverage invalidated: canonical revision or project context changed")
     health = e.audit_store(root, authority=authority, home_dir=home)
     errors = health["load_errors"] + health["validation_errors"]
     health = {"can_author": not errors, "error_count": len(errors), "errors": errors[:20],
