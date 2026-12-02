@@ -58,7 +58,8 @@ def home_path(home):
 
 
 def staging(e, root, home=None):
-    return e.store_path(root, authority="local", home_dir=home) / "staging"
+    # Operational state remains project-private regardless of canonical routing.
+    return home_path(home) / ".agents" / "learning" / "projects" / e.project_key(root) / "staging"
 
 
 def read_json(path, *, limit=MAX_ACTIVITY_BYTES):
