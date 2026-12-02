@@ -313,6 +313,7 @@ def retrieval_diagnostics(e, root, *, home=None, data_dir=None, limit=20):
             invalid += 1
     events.sort(key=lambda value: value["created_at"], reverse=True)
     report = {"observed_events": len(events), "decision_counts": dict(sorted(counts.items())),
+              "decisions_omitted": sum(value["decisions_omitted"] for value in events),
               "retention_days": DIAGNOSTIC_RETENTION_DAYS, "bytes_read": bytes_read,
               "tail_truncated": tail_truncated, "invalid_records_or_files": invalid,
               "event_details_omitted": max(0, len(events) - limit),

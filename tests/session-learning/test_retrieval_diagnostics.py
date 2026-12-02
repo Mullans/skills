@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import stat
@@ -13,6 +14,24 @@ import unittest
 from unittest import mock
 
 from test_session_learning_v2 import SCRIPT, session_learning as e, v1_lesson
+
+
+def diagnostic_hook_writer(root, home, data, barrier, attempts, connection):
+    """Spawn-importable worker: real hooks, real independent process/locks/files."""
+    try:
+        outputs = []
+        with mock.patch.object(e, "_record_hook_error") as errors:
+            for attempt in range(attempts):
+                if barrier is not None:
+                    barrier.wait(timeout=10)
+                outputs.append(e.handle_hook_event({
+                    "hook_event_name": "UserPromptSubmit", "cwd": str(root),
+                    "session_id": f"worker-{os.getpid()}-{attempt}",
+                    "prompt": "API schema SECRET_PROMPT",
+                }, host="codex", data_dir=data, home_dir=home))
+            connection.send((os.getpid(), outputs, errors.call_count))
+    finally:
+        connection.close()
 
 
 class RetrievalDiagnosticsTests(unittest.TestCase):
@@ -121,6 +140,169 @@ class RetrievalDiagnosticsTests(unittest.TestCase):
             self.assertLessEqual(max(map(len, path.read_bytes().splitlines())), 8192)
             if os.name != "nt":
                 self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+
+    def test_summary_aggregates_omitted_decisions_across_valid_retained_events(self):
+        self.seed(count=100)
+        self.hook()
+        self.hook()
+        detailed = self.report(limit=1)
+        summary = self.report(limit=0)
+        self.assertEqual(160, summary.get("decisions_omitted"))
+        self.assertEqual(160, detailed["decisions_omitted"])
+        self.assertEqual(80, detailed["events"][0]["decisions_omitted"])
+        self.assertEqual(2, summary["event_details_omitted"])
+        self.assertNotIn("events", summary)
+        self.assertEqual(200, sum(summary["decision_counts"].values()))
+        activity = self.ext.activity(self.engine, self.root, home=self.home, data_dir=self.data)
+        self.assertEqual(summary, activity["retrieval_diagnostics"])
+        result = subprocess.run([sys.executable, str(SCRIPT), "retrieval-diagnostics", "--root", str(self.root),
+                                 "--home-dir", str(self.home), "--data-dir", str(self.data), "--limit", "0"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(summary, json.loads(result.stdout))
+
+    def snapshot(self):
+        return {p.relative_to(self.temp.name): (p.read_bytes() if p.is_file() else None,
+                                               p.stat().st_mtime_ns)
+                for p in Path(self.temp.name).rglob("*")}
+
+    def test_summary_filters_invalid_and_expired_without_pruning_or_creation(self):
+        self.seed(count=25)
+        self.hook()
+        path = next(self.data.glob("retrieval-*.jsonl"))
+        valid = json.loads(path.read_text())
+        expired = {**valid, "created_at": "2000-01-01T00:00:00+00:00"}
+        invalid = {**valid, "decisions_omitted": 999}
+        future = {**valid, "created_at": "9999-01-01T00:00:00+00:00"}
+        path.write_text("\n".join(json.dumps(v) for v in (valid, expired, invalid, future)) + "\nnot json\n")
+        previous = path.with_name(path.stem + "-previous.jsonl")
+        previous.write_text(json.dumps(valid) + "\n")
+        os.utime(previous, (1, 1))
+        before = self.snapshot()
+        summary, detailed = self.report(limit=0), self.report(limit=100)
+        self.assertEqual(5, summary["decisions_omitted"])
+        self.assertEqual(1, summary["observed_events"])
+        self.assertEqual(2, summary["invalid_records_or_files"])
+        self.assertEqual(summary["decisions_omitted"], detailed["decisions_omitted"])
+        self.assertEqual(summary, self.ext.activity(self.engine, self.root, home=self.home,
+                                                   data_dir=self.data)["retrieval_diagnostics"])
+        missing = self.ext.retrieval_diagnostics(self.engine, self.root, home=self.home,
+                                                data_dir=self.data / "absent", limit=0)
+        self.assertEqual(0, missing["decisions_omitted"])
+        self.assertFalse((self.data / "absent").exists())
+        self.assertEqual(before, self.snapshot())
+
+    def test_summary_omission_aggregate_obeys_tail_and_record_bounds(self):
+        self.seed(count=25)
+        self.hook()
+        path = next(self.data.glob("retrieval-*.jsonl"))
+        line = path.read_bytes()
+        # Both segments exceed inspection tails but remain within writer size caps.
+        # Reserve room for an oversized record while keeping segment size bounded.
+        path.write_bytes(line * ((self.ext.MAX_DIAGNOSTIC_FILE_BYTES -
+                                  self.ext.MAX_DIAGNOSTIC_EVENT_BYTES - 2) // len(line)))
+        previous = path.with_name(path.stem + "-previous.jsonl")
+        previous.write_bytes(path.read_bytes())
+        with path.open("ab") as stream:
+            stream.write(b"x" * (self.ext.MAX_DIAGNOSTIC_EVENT_BYTES + 1) + b"\n")
+        before = self.snapshot()
+        report = self.report(limit=0)
+        self.assertTrue(report["tail_truncated"])
+        self.assertLessEqual(report["bytes_read"], 2 * self.ext.MAX_DIAGNOSTIC_TAIL_BYTES)
+        self.assertGreater(report["observed_events"], 0)
+        self.assertEqual(1, report["invalid_records_or_files"])
+        self.assertEqual(5 * report["observed_events"], report["decisions_omitted"])
+        self.assertEqual(before, self.snapshot())
+
+    def run_writers(self, roots, *, barrier=None, attempts=4):
+        context = multiprocessing.get_context("spawn")
+        processes, readers = [], []
+        try:
+            for root in roots:
+                reader, writer = context.Pipe(duplex=False)
+                process = context.Process(target=diagnostic_hook_writer,
+                    args=(root, self.home, self.data, barrier, attempts, writer))
+                processes.append(process)
+                readers.append(reader)
+                process.start()
+                writer.close()
+            results = []
+            for reader, process in zip(readers, processes):
+                self.assertTrue(reader.poll(30), "diagnostic worker timed out")
+                results.append(reader.recv())
+                process.join(timeout=10)
+                self.assertEqual(0, process.exitcode)
+            self.assertEqual(len(roots), len({result[0] for result in results}))
+            return results
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=10)
+                process.close()
+            for reader in readers:
+                reader.close()
+
+    def test_spawn_writers_rotate_and_isolate_projects_in_shared_data_directory(self):
+        first_root = self.root
+        second_root = Path(self.temp.name) / "other-private-project"
+        second_root.mkdir()
+        expected = []
+        for root, count in ((first_root, 30), (second_root, 31)):
+            self.root = root
+            self.seed(count=count)
+            expected.append(self.hook())
+            path = self.data / f"retrieval-{e.project_key(root)}.jsonl"
+            value = json.loads(path.read_text())
+            # Distinct host marker proves retained output is not only prefill.
+            value["host"] = "claude"
+            line = json.dumps(value, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            path.write_bytes(line * (self.ext.MAX_DIAGNOSTIC_FILE_BYTES // len(line)))
+        self.root = first_root
+        context = multiprocessing.get_context("spawn")
+        results = self.run_writers([first_root, first_root, second_root, second_root],
+                                   barrier=context.Barrier(4))
+        for index, (_, outputs, errors) in enumerate(results):
+            self.assertEqual([expected[index // 2]] * 4, outputs)
+            self.assertEqual(0, errors)
+        before = self.snapshot()
+        for root, count in ((first_root, 30), (second_root, 31)):
+            files = list(self.data.glob(f"retrieval-{e.project_key(root)}*.jsonl"))
+            self.assertEqual(2, len(files), "must actually rotate, not just append")
+            for path in files:
+                self.assertLessEqual(path.stat().st_size, self.ext.MAX_DIAGNOSTIC_FILE_BYTES)
+                for line in path.read_bytes().splitlines():
+                    self.assertLessEqual(len(line), self.ext.MAX_DIAGNOSTIC_EVENT_BYTES)
+                    event = json.loads(line)
+                    self.assertLessEqual(len(event["decisions"]), 20)
+                    self.assertEqual(count, sum(event["counts"].values()))
+                    self.assertEqual(count - 20, event["decisions_omitted"])
+            report = self.ext.retrieval_diagnostics(self.engine, root, home=self.home,
+                                                  data_dir=self.data, limit=100)
+            self.assertEqual(0, report["invalid_records_or_files"])
+            self.assertTrue(any(v["host"] == "codex" for v in report["events"]),
+                            "retained child output required; prefill alone is vacuous")
+            self.assertLessEqual(report["bytes_read"], 524288)
+            self.assertEqual((count - 20) * report["observed_events"], report["decisions_omitted"])
+            self.ext.activity(self.engine, root, home=self.home, data_dir=self.data)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((self.data / "errors").exists())
+
+    def test_spawn_writer_lock_timeout_is_fail_open_without_recursive_hook_errors(self):
+        expected = self.hook()
+        path = self.data / f"retrieval-{e.project_key(self.root)}.jsonl"
+        before = {p: p.read_bytes() for p in self.data.glob("retrieval-*.jsonl")}
+        # Parent holds the real measurement lock until the child has returned.
+        with e._state_lock(path):
+            results = self.run_writers([self.root], attempts=1)
+        self.assertEqual([expected], results[0][1])
+        self.assertEqual(0, results[0][2])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.data.glob("retrieval-*.jsonl")})
+        self.assertFalse((self.data / "errors").exists())
+        self.assertFalse((self.home / ".agents/session-learning/errors").exists())
+        inspection_before = self.snapshot()
+        self.assertEqual(1, self.report(limit=0)["observed_events"])
+        self.assertEqual(inspection_before, self.snapshot())
 
     def test_diagnostic_write_failure_is_silent_and_does_not_suppress_context(self):
         expected = self.hook(session_id="baseline")

@@ -4,7 +4,7 @@ Single experiment tracker. Approved plan: [evaluation plan](../plans/2026-12-01-
 
 ## Execution rules and re-entry
 
-The current authorized work package is **E00**, through implementation, baseline collection, specification review, quality review, and a result report. The user approved the separately identified **E00-a path-normalization correctness repair** after benchmark fixture-root contamination exposed a production scoring defect; do not disguise this behavior change as a performance optimization. Preserve the original implementation lineage, test/review the repair independently, then recollect comparable current-code baselines. No new semantic dependency is authorized. Raise material discoveries promptly with evidence, affected IDs, options, recommendation, and paused work. Directly relevant low-risk refinements may be incorporated with a recorded rationale and fresh comparable measurements. Do not silently tune gates or expand scope.
+The current authorized work package is **D01/D02 diagnostic reliability followed by C01's narrow rebuild-time structural-validation repair**, through tests, independent specification then quality review, verification, local commits, and a result report. E00/E00-a are complete historical baselines; preserve their measured runner and runtime lineage. C01 must not add a new per-hook canonical validation scan or a whole-store evidence audit. Catalog-source diagnostic schema/lifecycle changes and later optimizations remain separately tracked, not silently included in this narrow repair. U01 is queued for later, and no new semantic dependency is authorized. Raise material discoveries promptly with evidence, affected IDs, options, recommendation, and paused work. Directly relevant low-risk refinements may be incorporated with a recorded rationale and fresh comparable measurements. Do not silently tune gates or expand scope.
 
 Branch: `feat/session-learning-retrieval-diagnostics`. Initial runtime/source baseline: `d822c6c5710f022612a9a1902ca1d6eab2599a0c`. Original `dev`: `38788d40148a8cdccc4da407c5bca41f385bd479`; original `main`: `05e7004e8de6ef39e9fe6a05e12f98782310928d`.
 
@@ -16,9 +16,9 @@ Pre-existing user change: `AGENTS.md` adjusts Python command routing (uv for gen
 | --- | --- | --- | --- |
 | E00 | Reproducible baseline and benchmark contract | accepted / complete | Corrected-current baseline at b131659; parent verification and independent spec then quality reviews passed |
 | E00-a | Normalize in-project tool paths consistently before scoring | accepted correctness repair | Committed b131659; current-code E00 baseline recollected, no speed claim |
-| D01 | Summary candidate-detail omissions | queued | After E00 |
-| D02 | Concurrent collection/rotation/isolation regressions | queued | After E00 |
-| C01 | Structural rebuild validation and catalog-source diagnostics | queued | Approved narrow rebuild-time check, not per-hook scanning or full-store audit |
+| D01 | Summary candidate-detail omissions | accepted / complete | Read-only aggregate; independent spec/quality passed, no added collector work |
+| D02 | Concurrent collection/rotation/isolation regressions | accepted / complete | Permanent bounded process/rotation/isolation tests; no lossless-telemetry promise |
+| C01 | Structural rebuild validation and catalog-source diagnostics | narrow repair experimenting | Approved pre-write structural check next; catalog-source schema changes separately tracked, no per-hook scanning/full-store audit |
 | C02 | Explicit catalog initialization workflow | queued | C01 prerequisite; no hidden hook writes |
 | P01 | Residual event preparation efficiency | reassess before experimenting | E00-a already hoisted event text/token preparation; profile corrected code, do not repeat the original refactor |
 | P02 | Configuration reuse | deferred | Measure existing reads first; rare mid-event edit race is not a blocker |
@@ -52,6 +52,12 @@ New findings and next recommendation: E00-a already implements much of P01's ori
 Accepted as a correctness repair after sequential independent specification and quality reviews; not accepted as a performance change or replacement E00 baseline. Parent independently verified 333 tests passing in 37.607 seconds. Hooks now share one event-level scoring view across project/local authorities: recognized structured in-project paths resolve against event cwd and become project-relative consistently for scope, trigger, safe-path, and overlap scoring. Raw requests, prose/source/commands, authority/store routing, thresholds, precedence, cooldowns, and budgets remain unchanged. External paths retain lexical meaning without fake project scope; symlinks follow resolved containment. Explicit field contract and native-Windows limits are documented in the runtime reference. Nonblocking later coverage: explicit malformed/unresolvable path fallback regression.
 
 TDD: initial 12-test run failed with 14 expected assertions/subtests; first green 12/12. A later compatibility test caught and fixed a direct-call casefold regression. Final focused run: **17 passed in 0.340s**. Fresh complete suite, including benchmark tests: **333 passed in 37.449s**; `git diff --check` passed. Tiny copied-ZA4Mods paired smoke (`1` batch, `2` events, `0` cold launches) validated successfully with 24 batch rows/12 probes and all integrity flags true. Original failed baseline lineage remains intact; no long baseline or speed claim. Runtime hash, commands, contract, intended differences, costs, and remaining review/recollection work: [E00-a evidence](evaluation-results/e00-path-normalization.md). U01 remains queued; current project-hashed local-store semantics are preserved.
+
+## D01/D02 — diagnostic reliability
+
+Accepted after independent specification review (18 focused tests in 1.088s) then quality review (18 in 1.033s), with no required fixes. Parent independently ran the full suite: **344 tests passed in 45.019s**, and `git diff --check` passed. Runtime is a single added aggregate over existing validated reader events; hook recording, output, schema, persistence, and model-call behavior are unchanged. Five permanent tests cover omission/read-only/expiry/bounds plus real spawned concurrency, rotation, shared-directory project isolation, and forced lock-timeout fail-open with meaningful child-output controls. Focused repeats passed; no lossless counts or native Windows claim. Full RED/GREEN and process-lifecycle evidence: [D01/D02 report](evaluation-results/d01-d02-diagnostic-reliability.md).
+
+Decision: retain the reader clarification and regression coverage; no speed claim or E00 baseline rewrite. Next: narrow C01 normalized lesson validation on explicit rebuild, with existing outputs preserved on invalid input and separately measured rebuild overhead. User AGENTS edits remain unstaged; U01 and optimizations remain deferred.
 
 ## U01 — general cross-project user lesson store (later)
 
