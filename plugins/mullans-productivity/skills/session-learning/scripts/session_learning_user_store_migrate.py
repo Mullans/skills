@@ -18,13 +18,14 @@ import sys
 
 import session_learning as engine
 
-PLAN_VERSION = 1
+PLAN_VERSION = 2
+LINK_VERSION = 1
 COMPLETION_NAMESPACE = 'session-learning-import-completion-v1'
 PARTITION = re.compile(r'[0-9a-f]{16}')
 CANONICAL = {'lessons': 'lesson', 'evidence': 'evidence', 'cases': 'case'}
 TOP_FIELDS = {'plan_schema_version', 'home', 'project_roots', 'source_inventory',
               'source_revision', 'destinations', 'records', 'receipts', 'receipt_collisions',
-              'blockers', 'completion_namespace'}
+              'blockers', 'completion_namespace', 'historical_links'}
 RECORD_FIELDS = {'source', 'path', 'record', 'references', 'review'}
 REVIEW_FIELDS = {'disposition', 'reason', 'targets'}
 TARGET_FIELDS = {'destination', 'id', 'payload', 'publish_approved'}
@@ -276,6 +277,98 @@ def _project_roots(project_roots):
     return projects
 
 
+def _historical_links(drafts, handoffs, receipts, records, home):
+    """Historical associations only, not current acceptance or replay authority.
+
+    The old completed acceptance leaves its old prepared envelope on disk. Its
+    raw revision string is validated as historical data, never passed to a
+    current writer, replaced by a current guard, or asserted fresh.
+    """
+    links, resolved, errors = [], set(), []
+    for item, draft in drafts:
+        partition = item['path'].split('/')[0]
+        accepted = draft['accepted']
+        try:
+            if accepted['authority'] != 'local':
+                raise ValueError('accepted draft unknown project origin requires separate reviewed root mapping')
+            ids = accepted['resulting_ids']
+            if (not ids or len(ids) != len(set(ids))
+                    or draft['review_reason'] not in ('useful_new', 'useful_refinement', 'confirmation')
+                    or not re.fullmatch(r'accept\.[0-9a-f]{24}', accepted['operation_id'])):
+                raise ValueError('invalid accepted draft historical metadata')
+            matches = [r for r in receipts if r['identity']['partition'] == partition
+                       and r['identity']['operation_id'] == accepted['operation_id']]
+            if len(matches) != 1 or matches[0]['original']['resulting_ids'] != ids:
+                raise ValueError('accepted draft missing partition-qualified historical receipt association')
+            receipt = matches[0]
+            sources = []
+            for identifier in ids:
+                results = [r['source'] for r in records
+                           if r['source']['partition'] == partition and r['source']['id'] == identifier]
+                if len(results) != 1:
+                    raise ValueError('accepted draft historical resulting ID unresolved')
+                sources.append(results[0])
+            handoff_path = partition + '/staging/acceptance/' + accepted['operation_id'] + '.json'
+            handoff = None
+            if handoff_path in handoffs:
+                handoff_item, prepared = handoffs[handoff_path]
+                _shape(prepared, {'manifest', 'draft_id', 'draft_sha256', 'authority', 'reason'}, 'legacy completed handoff')
+                manifest = prepared['manifest']
+                if (prepared['draft_id'] != draft['id'] or prepared['authority'] != accepted['authority']
+                        or prepared['reason'] != draft['review_reason']
+                        or not isinstance(prepared['draft_sha256'], str)
+                        or not re.fullmatch(r'[0-9a-f]{64}', prepared['draft_sha256'])
+                        or accepted['operation_id'] != 'accept.' + hashlib.sha256(
+                            (draft['id'] + prepared['draft_sha256']).encode()).hexdigest()[:24]):
+                    raise ValueError('invalid accepted draft historical handoff association')
+                if (not isinstance(manifest, dict)
+                        or set(manifest) - {'manifest_schema_version', 'origin', 'changes', 'operation_id', 'expected_store_revision'}
+                        or type(manifest.get('manifest_schema_version')) is not int
+                        or manifest['manifest_schema_version'] != 3
+                        or manifest.get('operation_id') != accepted['operation_id']
+                        or manifest.get('origin') != 'current_session'
+                        or not isinstance(manifest.get('changes'), list) or not manifest['changes']):
+                    raise ValueError('unsupported historical handoff manifest')
+                if 'expected_store_revision' in manifest and (
+                        not isinstance(manifest['expected_store_revision'], str)
+                        or not re.fullmatch(r'[0-9a-f]{64}', manifest['expected_store_revision'])):
+                    raise ValueError('unsupported historical handoff revision')
+                resulting = []
+                for change in manifest['changes']:
+                    # Narrow supported historical creation protocol. Patches and
+                    # other historical protocols require separate recovery review.
+                    _shape(change, {'path', 'json'}, 'historical canonical creation')
+                    path = change['path']
+                    if not isinstance(path, str) or not re.fullmatch(
+                            r'\.session-learning/(lessons|evidence|cases)/[a-z0-9][a-z0-9._-]*\.json', path):
+                        raise ValueError('invalid historical canonical path')
+                    kind = CANONICAL[path.split('/')[1]]
+                    record = _normalize(change['json'], kind)
+                    if record.get('authority', 'local') != 'local' or _record_errors(record, Path(path), home, home):
+                        raise ValueError('invalid historical canonical payload')
+                    resulting.append(Path(path).stem)
+                if (len(resulting) != len(set(resulting)) or sorted(resulting) != sorted(ids)
+                        or _hash({k: v for k, v in manifest.items() if k != 'operation_id'})
+                        != receipt['identity']['manifest_fingerprint']):
+                    raise ValueError('accepted draft historical receipt fingerprint or results mismatch')
+                handoff = {'path': handoff_path, 'sha256': handoff_item['sha256'],
+                           'protocol': 'legacy-completed-acceptance-v1', 'original': prepared}
+                resolved.add(handoff_path)
+            links.append({'link_schema_version': LINK_VERSION,
+                          'draft': {'partition': partition, 'id': draft['id'], 'path': item['path'],
+                                    'sha256': item['sha256'], 'original': draft},
+                          'receipt_identity': receipt['identity'],
+                          'receipt_binding': {'path': receipt['path'], 'sha256': receipt['sha256']},
+                          'result_sources': sources, 'handoff': handoff,
+                          'review': {'disposition': 'UNREVIEWED', 'reason': '', 'outcomes': None}})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            errors.append('accepted draft historical linkage unresolved; preserve and review origin, metadata, receipt and handoff')
+    for path in handoffs:
+        if path not in resolved:
+            errors.append('unresolved acceptance handoff requires reviewed maintenance')
+    return links, errors
+
+
 def build_plan(*, home_dir, project_roots=None):
     """Return private JSON data only; never create a directory or output file."""
     projects = _project_roots({} if project_roots is None else project_roots)
@@ -294,7 +387,7 @@ def build_plan(*, home_dir, project_roots=None):
         destinations[name], _ = _destination(Path(root), Path(root) / '.session-learning')
     if len({d['store'] for d in destinations.values()}) != len(destinations):
         raise ValueError('destination aliases')
-    records, receipts = [], []
+    records, receipts, accepted_drafts, handoffs = [], [], [], {}
     for item in inventory:
         parts = item['path'].split('/')
         if item['path'] == '.':
@@ -323,7 +416,12 @@ def build_plan(*, home_dir, project_roots=None):
         if category == 'staging':
             sub = parts[2]
             if sub == 'acceptance':
-                if len(parts) > 3 or item['kind'] != 'directory':
+                if len(parts) == 4 and item['kind'] == 'file' and parts[-1].endswith('.json'):
+                    try:
+                        handoffs[item['path']] = (item, _json(blobs[item['path']]))
+                    except (ValueError, KeyError):
+                        blockers.append('invalid acceptance handoff')
+                elif len(parts) != 3 or item['kind'] != 'directory':
                     blockers.append('unresolved acceptance handoff requires reviewed maintenance')
             elif sub in {'drafts', 'activity'}:
                 if len(parts) == 3:
@@ -333,9 +431,11 @@ def build_plan(*, home_dir, project_roots=None):
                 elif sub == 'drafts':
                     try:
                         draft = _json(blobs[item['path']])
+                        if parts[-1] != draft['id'] + '.json':
+                            raise ValueError('invalid staged draft filename')
                         engine._extensions().validate_draft_record(engine, draft, Path(parts[-1]).stem)
                         if draft.get('accepted') is not None or draft.get('disposition') == 'accepted':
-                            blockers.append('accepted draft historical linkage requires reviewed maintenance')
+                            accepted_drafts.append((item, draft))
                     except (ValueError, KeyError, TypeError, AttributeError):
                         blockers.append('invalid staged draft')
             elif sub in {'configuration-owner.json', 'backlog-warning.json'} and len(parts) == 3 and item['kind'] == 'file':
@@ -373,6 +473,8 @@ def build_plan(*, home_dir, project_roots=None):
         for reference in record['references']:
             if _key(reference['source']) not in identities:
                 blockers.append('missing partition-qualified source reference')
+    links, link_errors = _historical_links(accepted_drafts, handoffs, receipts, records, home)
+    blockers.extend(link_errors)
     collisions = []
     operations = {}
     for receipt in receipts:
@@ -396,6 +498,7 @@ def build_plan(*, home_dir, project_roots=None):
             'source_inventory': inventory, 'source_revision': _hash(inventory),
             'destinations': destinations, 'records': records, 'receipts': receipts,
             'receipt_collisions': collisions, 'blockers': sorted(set(blockers)),
+            'historical_links': links,
             'completion_namespace': COMPLETION_NAMESPACE}
 
 
@@ -443,14 +546,14 @@ def validate_plan(plan, *, home_dir):
     Malformed plans and drift raise ValueError. Incomplete review is not malformed.
     Successful validation never authorizes execution or proves a human reviewed it.
     """
+    if not isinstance(plan, dict) or type(plan.get('plan_schema_version')) is not int or plan['plan_schema_version'] != PLAN_VERSION:
+        raise ValueError('unsupported plan version; regenerate and review')
     _shape(plan, TOP_FIELDS, 'plan')
-    if type(plan['plan_schema_version']) is not int or plan['plan_schema_version'] != PLAN_VERSION:
-        raise ValueError('unsupported plan version')
     if plan['home'] != str(_absolute(home_dir)):
         raise ValueError('plan home mismatch')
     _project_roots(plan['project_roots'])
     fresh = build_plan(home_dir=home_dir, project_roots=plan['project_roots'])
-    for field in TOP_FIELDS - {'records', 'receipts', 'destinations'}:
+    for field in TOP_FIELDS - {'records', 'receipts', 'destinations', 'historical_links'}:
         if _hash(plan[field]) != _hash(fresh[field]):
             raise ValueError('source inventory or plan contract changed: ' + field)
     if _hash(plan['destinations']) != _hash(fresh['destinations']):
@@ -571,6 +674,7 @@ def validate_plan(plan, *, home_dir):
         errors.extend(_graph_errors(list(records.values())))
     if not isinstance(plan['receipts'], list) or len(plan['receipts']) != len(fresh['receipts']):
         raise ValueError('incomplete receipt inventory')
+    receipt_outcomes = {}
     for receipt, original in zip(plan['receipts'], fresh['receipts']):
         _shape(receipt, set(original), 'receipt provenance')
         if _hash({k: v for k, v in receipt.items() if k != 'review'}) != _hash({k: v for k, v in original.items() if k != 'review'}):
@@ -586,8 +690,31 @@ def validate_plan(plan, *, home_dir):
             r = source_records[0]
             expected.append({'source': r['source'], 'disposition': r['review']['disposition'],
                              'targets': [{'destination': d, 'id': i} for d, i, _ in mappings.get(_key(r['source']), [])]})
+        receipt_outcomes[_hash(receipt['identity'])] = expected
         if not isinstance(review['reason'], str) or not review['reason'].strip() or _hash(review['outcomes']) != _hash(expected):
             errors.append('receipt requires explicit partition-qualified historical outcomes and collision review')
+    if not isinstance(plan['historical_links'], list) or len(plan['historical_links']) != len(fresh['historical_links']):
+        raise ValueError('incomplete historical link inventory')
+    for link, original in zip(plan['historical_links'], fresh['historical_links']):
+        _shape(link, set(original), 'historical link')
+        if _hash({k: v for k, v in link.items() if k != 'review'}) != _hash({k: v for k, v in original.items() if k != 'review'}):
+            raise ValueError('immutable historical link changed')
+        review = link['review']
+        _shape(review, {'disposition', 'reason', 'outcomes'}, 'historical link review')
+        disposition = review['disposition']
+        if not isinstance(disposition, str) or disposition not in {'UNREVIEWED', 'held', 'mapped', 'split'}:
+            raise ValueError('invalid historical link disposition')
+        receipt = next(r for r in plan['receipts'] if r['identity'] == link['receipt_identity'])
+        outcomes = receipt_outcomes[_hash(link['receipt_identity'])]
+        if (disposition == 'UNREVIEWED' or not isinstance(review['reason'], str) or not review['reason'].strip()
+                or _hash(receipt['review']['outcomes']) != _hash(outcomes)
+                or _hash(review['outcomes']) != _hash(outcomes)):
+            errors.append('accepted draft requires explicit partition-qualified historical outcomes')
+            continue
+        counts = [len(o['targets']) for o in outcomes]
+        expected = 'held' if not any(counts) else 'split' if any(c > 1 for c in counts) else 'mapped'
+        if disposition != expected:
+            errors.append('historical link disposition does not match reviewed held/mapped/split outcomes')
     return {'plan_schema_version': PLAN_VERSION, 'complete': not errors,
             'plan_sha256': _hash(plan), 'errors': sorted(set(errors)),
             'authorization': 'not-granted', 'completion_namespace': COMPLETION_NAMESPACE}
@@ -621,9 +748,12 @@ def main(argv=None):
             result['plan_file_sha256'] = hashlib.sha256(raw).hexdigest()
         print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))
         return 0 if args.command == 'plan' or result['complete'] else 2
-    except (ValueError, OSError, TypeError, KeyError):
+    except (ValueError, OSError, TypeError, KeyError) as exc:
         # Never echo private paths, record text, or exception payloads.
-        print('Migration plan refused: malformed input, changed state, or unreadable layout; preserve and review privately.', file=sys.stderr)
+        if isinstance(exc, ValueError) and str(exc) == 'unsupported plan version; regenerate and review':
+            print('Migration plan refused: unsupported plan version; regenerate and review privately.', file=sys.stderr)
+        else:
+            print('Migration plan refused: malformed input, changed state, or unreadable layout; preserve and review privately.', file=sys.stderr)
         return 2
 
 
