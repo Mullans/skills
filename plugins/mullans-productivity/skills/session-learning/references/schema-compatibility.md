@@ -4,7 +4,7 @@ Read for an old storage location, migration candidates, or version errors.
 
 ## Storage location
 
-Project state belongs in `<project>/.session-learning`. If `<project>/.agents/learning` exists, move its contents to the current location from the normal terminal and update the learning-index pointer in project instructions. If both directories exist, reconcile them before moving; do not overwrite either store. There is no automatic relocation or old-location fallback. Personal project-scoped storage is unchanged.
+Project state belongs in `<project>/.session-learning`. If `<project>/.agents/learning` exists, move its contents to the current location from the normal terminal and update the learning-index pointer in project instructions. If both directories exist, reconcile them before moving; do not overwrite either store. There is no automatic relocation or old-location fallback. Canonical local storage now uses the explicitly initialized shared `~/.agents/learning/user` directory. Legacy project-hashed canonical partitions require reviewed location migration; the schema migrator below does not move them or enable readiness. Project-private operational staging remains project-hashed. See [authority-routing.md](authority-routing.md) before local/both operations.
 
 ## Version checks
 

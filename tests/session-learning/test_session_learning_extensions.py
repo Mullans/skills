@@ -53,8 +53,8 @@ class ExtensionTests(unittest.TestCase):
             with self.subTest(root=root, home=home):
                 expected = home / ".agents/learning/projects" / e.project_key(root)
                 self.assertEqual(expected / "staging", x.staging(e, root, home))
-                # U01-a does not change either canonical authority's default.
-                self.assertEqual(expected, e.store_path(root, authority="local", home_dir=home))
+                # U01-c shares canonical records, never operational staging.
+                self.assertEqual(home / ".agents/learning/user", e.store_path(root, authority="local", home_dir=home))
                 self.assertEqual(root / ".session-learning", e.store_path(root))
                 routes.append(x.staging(e, root, home))
         self.assertEqual(4, len(set(routes)))
@@ -109,6 +109,7 @@ class ExtensionTests(unittest.TestCase):
         self.assertFalse((self.home / ".agents/learning/user").exists())
 
     def test_preflight_draft_counts_summary_and_selected_read(self):
+        e.init_user_store(self.root, home_dir=self.home)
         self.assertEqual(0, e.retrospective_context(self.root, "schema", home_dir=self.home)["drafts"]["reviewable"])
         self.enabled()
         x.save_draft(e, self.root, draft(statement="A" * 300), home=self.home)
@@ -148,6 +149,7 @@ class ExtensionTests(unittest.TestCase):
         lesson.update(schema_version=4, version=e.SKILL_VERSION, authority=authority)
         proof["authority"] = authority
         if authority == "local":
+            e.init_user_store(self.root, home_dir=self.home)
             lesson["delivery"]["instruction_path"] = None
         manifest = {"manifest_schema_version": 2, "origin": "current_session", "changes": [
             {"path": f".session-learning/evidence/{proof['id']}.json", "json": proof},
@@ -346,6 +348,7 @@ class ExtensionTests(unittest.TestCase):
         self.assertTrue(saved["warning"])
 
     def test_acceptance_creates_active_pointer_in_fresh_project(self):
+        e.init_user_store(self.root, home_dir=self.home)
         self.enabled()
         saved = x.save_draft(e, self.root, draft(), home=self.home)
         lesson, proof = v1_lesson(), evidence()
@@ -454,6 +457,7 @@ class ExtensionTests(unittest.TestCase):
                 "expected_store_revision": revision or x.store_revision(e, self.root, "project", self.home)}
 
     def test_reflection_pagination_guards_evidence_cases_and_instruction_surfaces(self):
+        e.init_user_store(self.root, home_dir=self.home)
         self.seed()
         extra = []
         for i in range(21):
@@ -480,6 +484,7 @@ class ExtensionTests(unittest.TestCase):
             path.write_bytes(content) if content is not None else path.unlink()
 
     def test_reflection_summaries_bound_long_fields_and_match_scope_topics(self):
+        e.init_user_store(self.root, home_dir=self.home)
         manifest, lesson = self.seed()
         raw = copy.deepcopy(lesson)
         raw["id"] = "lesson.bounded"
@@ -592,6 +597,7 @@ class ExtensionTests(unittest.TestCase):
             self.assertTrue(result["changed"])
 
     def test_default_index_and_search_hide_history_but_explicit_review_finds_it(self):
+        e.init_user_store(self.root, home_dir=self.home)
         old, source_path, _, _ = self.superseded_fixture()
         retired = v1_lesson()
         retired["id"] = "lesson.retired"

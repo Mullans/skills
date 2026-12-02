@@ -150,6 +150,7 @@ class SessionLearningMigrationTests(unittest.TestCase):
         self.assertEqual(before, lesson_path.read_bytes())
 
     def test_current_schema_release_changes_preserve_store_bytes_and_provenance(self) -> None:
+        engine.init_user_store(self.root, home_dir=self.root)
         lesson = engine.upgrade_lesson_record(
             lesson_v1(), authority="project", host="codex"
         )
@@ -190,6 +191,7 @@ class SessionLearningMigrationTests(unittest.TestCase):
                 self.assertEqual(before, after)
 
     def test_current_schema_local_lesson_requires_no_release_migration(self) -> None:
+        engine.init_user_store(self.root, home_dir=self.root)
         lesson = engine.upgrade_lesson_record(
             lesson_v1(), authority="local", host="codex"
         )
@@ -219,6 +221,7 @@ class SessionLearningMigrationTests(unittest.TestCase):
         self.assertEqual(before, {path: path.read_bytes() for path in local_store.rglob("*") if path.is_file()})
 
     def test_invalid_current_writing_version_is_not_a_migration_candidate(self) -> None:
+        engine.init_user_store(self.root, home_dir=self.root)
         lesson = engine.upgrade_lesson_record(lesson_v1(), authority="project")
         for writing_version in (None, "invalid", "1.0.0"):
             with self.subTest(writing_version=writing_version):
@@ -295,6 +298,7 @@ class SessionLearningMigrationTests(unittest.TestCase):
 
     def test_local_migration_does_not_touch_project_projection(self) -> None:
         home = self.root / "home"
+        engine.init_user_store(self.root, home_dir=home)
         local_store = engine.store_path(
             self.root, authority="local", home_dir=home
         )

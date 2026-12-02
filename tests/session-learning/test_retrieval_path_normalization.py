@@ -17,6 +17,7 @@ class RetrievalPathNormalizationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.home = self.base / "home"
+        e.init_user_store(self.base, home_dir=self.home)
         self.calls = 0
 
     def seed(self, root, specs=None):

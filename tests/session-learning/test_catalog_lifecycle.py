@@ -41,12 +41,13 @@ class CatalogLifecycleTests(unittest.TestCase):
                                 cwd=self.root, env=self.env, capture_output=True,
                                 text=True, encoding="utf-8", timeout=30)
         self.assertEqual(expected, result.returncode, result.stderr or result.stdout)
-        return json.loads(result.stdout) if command == "audit" else result
+        return json.loads(result.stdout) if command == "audit" and result.stdout else result
 
     def seed(self, authority="project"):
         lesson = v1_lesson()
         lesson.update(schema_version=4, version=e.SKILL_VERSION, authority=authority)
         if authority == "local":
+            e.init_user_store(self.root, home_dir=self.home)
             cast(dict[str, Any], lesson["delivery"])["instruction_path"] = None
         proof = evidence()
         proof["authority"] = authority
@@ -136,10 +137,9 @@ class CatalogLifecycleTests(unittest.TestCase):
     def test_absent_local_partition_is_not_initialized_and_authorities_are_separate(self):
         local = e.store_path(self.root, authority="local", home_dir=self.home)
         self.assertFalse(local.exists())
-        report = self.cli("audit", "both")
-        self.assertEqual(0, report["authorities"]["local"]["total_lessons"])
+        self.assertIn("init-user-store", self.cli("audit", "both", expected=1).stderr)
         self.assertFalse(local.exists())
-        self.assertIn("no lesson records", self.cli("rebuild-index", "local", expected=1).stderr)
+        self.assertIn("init-user-store", self.cli("rebuild-index", "local", expected=1).stderr)
         self.assertFalse((local / "retrieval.json").exists())
         self.assertIn("no lesson records", self.cli("rebuild-index", expected=1).stderr)
         store = self.seed()
@@ -153,7 +153,7 @@ class CatalogLifecycleTests(unittest.TestCase):
         self.assertEqual([], self.cli("audit", "both")["validation_errors"])
         other_root = self.base / "another-project"
         other_root.mkdir()
-        self.assertNotEqual(local, e.store_path(other_root, authority="local", home_dir=self.home))
+        self.assertEqual(local, e.store_path(other_root, authority="local", home_dir=self.home))
 
 
 if __name__ == "__main__":

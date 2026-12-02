@@ -30,7 +30,7 @@ Use Python 3.10+: `python <skill-root>/scripts/session_learning.py <command> --r
 
 ## Authorization and permissions
 
-Explicit invocation authorizes scoped canonical writes to `<project>/.session-learning` and that project's hashed personal store under `~/.agents/learning/projects/`. It grants no global memory or unrelated implementation authority. Changes to capture criteria, reminders, configuration, or skill implementation require a separate request.
+Explicit invocation authorizes scoped canonical writes to `<project>/.session-learning` and, once explicitly initialized, shared private `~/.agents/learning/user` guidance. Repository-specific facts stay in project authority; drafts and capture consent remain project-private. Unready local/both preflight stops with `init-user-store` guidance: review [references/authority-routing.md](references/authority-routing.md), never initialize or migrate from hooks. Invocation grants no unrelated memory collection or implementation authority. Changes to capture criteria, reminders, configuration, or skill implementation require a separate request.
 
 Keep mutable project state in `.session-learning`. Protected instruction/skill projections and personal-store writes may require host permission approval. Prepare the scoped change and retain rollback; report blocked permissions rather than weakening the sandbox or switching authority.
 

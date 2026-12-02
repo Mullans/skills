@@ -55,9 +55,11 @@ def _migrate_authority(
 ) -> dict[str, Any]:
     store = engine.store_path(root, authority=authority, home_dir=home_dir)
     confinement = root if authority == "project" else store
+    if authority == "local":
+        engine.require_user_store_ready(home_dir=home_dir)
     if not store.exists():
         return {"authority": authority, "changed": False, "files": [], "lessons": []}
-    with engine.writer_lock(root, authority=authority):
+    with engine.writer_lock(root, authority=authority, canonical_target=store if authority == "local" else None):
         engine.recover_transactions(confinement, transaction_store=store)
         lessons, lesson_errors = engine._load_records(store, "lessons")
         evidence, evidence_errors = engine._load_records(store, "evidence")
@@ -130,6 +132,8 @@ def migrate_store(
         raise ValueError("authority must be project, local, or both")
     if host not in {"codex", "claude"}:
         raise ValueError("host must be codex or claude")
+    if authority in {"local", "both"}:
+        engine.require_user_store_ready(home_dir=home_dir)
     root_path = Path(root).expanduser().resolve()
     authorities = ("project", "local") if authority == "both" else (authority,)
     results = [

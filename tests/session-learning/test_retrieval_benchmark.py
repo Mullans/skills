@@ -29,6 +29,28 @@ class BenchmarkTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        original_fixture = self.b.fixture
+        prepared_targets = set()
+        original_mkdir = Path.mkdir
+        def fixture_mkdir(path, *args, **kwargs):
+            # The frozen E00 correctness fixture creates its destination with
+            # exist_ok=False. U01-c now provisions that exact empty directory
+            # explicitly first. Adapt only that already-provisioned fixture
+            # directory, not record reads, routing, readiness or output checks.
+            if path in prepared_targets and path.is_dir():
+                return None
+            return original_mkdir(path, *args, **kwargs)
+        directory_patch = mock.patch.object(Path, 'mkdir', fixture_mkdir)
+        directory_patch.start()
+        self.addCleanup(directory_patch.stop)
+        def prepared_fixture(*args, **kwargs):
+            result = original_fixture(*args, **kwargs)
+            self.b.E.init_user_store(result['root'], home_dir=result['home'])
+            prepared_targets.add(self.b.E.user_store_path(home_dir=result['home']))
+            return result
+        self.fixture_patch = mock.patch.object(self.b, 'fixture', prepared_fixture)
+        self.fixture_patch.start()
+        self.addCleanup(self.fixture_patch.stop)
 
     def test_quantile_nearest_rank_and_median(self):
         self.assertEqual(self.b.summarize([5, 1, 4, 2, 3]),
@@ -48,7 +70,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertLessEqual(a['catalog_bytes'], 1048576)
         self.assertEqual(self.b.snapshot(a['root']), self.b.snapshot(b['root']))
         self.assertNotEqual(a['home'], b['home'])
-        self.assertFalse((a['home'] / '.agents').exists())
+        self.assertEqual({'ready.json'}, {p.name for p in self.b.E.user_store_path(home_dir=a['home']).iterdir()})
 
     def test_relative_fixture_argument_still_exercises_in_project_tool_path(self):
         relative = Path(os.path.relpath(self.root / 'relative', Path.cwd()))

@@ -87,6 +87,9 @@ class CatalogSourceDiagnosticsTests(unittest.TestCase):
                         expected = self.expected('none', 'missing', 'failed')
                     if case == 'absent':
                         shutil.rmtree(store)
+                        if authority == 'local':
+                            # Canonical inputs absent, but explicitly ready; unready is tested separately.
+                            e.init_user_store(self.root, home_dir=self.home)
                         expected = self.expected('canonical_fallback', 'missing', 'loaded')
                     self.settings(retrieval_diagnostics_enabled=True)
                     before = {p: p.read_bytes() for name in ('project', 'local') for p in self.store(name).rglob('*') if p.is_file()}

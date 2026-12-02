@@ -26,6 +26,7 @@ class CommandTests(unittest.TestCase):
         self.home = Path(self.temp.name) / "home"
         self.root.mkdir()
         self.home.mkdir()
+        e.init_user_store(self.root, home_dir=self.home)
         self.lesson = v1_lesson()
         self.lesson.update(schema_version=4, version=e.SKILL_VERSION)
         self.seed([self.lesson], [evidence()])

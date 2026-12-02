@@ -7,9 +7,23 @@ Read before selecting/changing authority, equivalence, or delivery. Use [patch-a
 | Authority | Use for | Store |
 | --- | --- | --- |
 | `project` | Repository facts, conventions, guardrails, workflows | `<project>/.session-learning` |
-| `local` | Stable personal preferences or machine-specific rules for this project | Hashed personal project store under `~/.agents/learning/projects/` |
+| `local` | General personal preferences or machine-specific guidance applicable across projects | Shared private user store at `~/.agents/learning/user` |
 
-Keep evidence, provenance, relationships, conflicts, and cases in the same authority. Local guidance is not global memory and must not be projected into project instructions or committed. Use logical `.session-learning/...` paths in both authorities; the helper resolves the personal store.
+Keep evidence, provenance, relationships, conflicts, and cases in the same authority. Repository-specific guidance belongs in `project`; do not promote a project fact to shared personal guidance merely because its evidence originated there. Local records are private and must not be projected into project instructions or committed. Use logical `.session-learning/...` paths in both authorities; the helper resolves the physical store. Drafts, consent, acceptance handoffs, and fallback activity remain project-keyed at `~/.agents/learning/projects/<project-key>/staging/`; they are never a third canonical authority.
+
+## Explicit local readiness
+
+Before first local canonical use, review the existing home layout, then run the real bundled helper:
+
+```sh
+python <skill-root>/scripts/session_learning.py init-user-store --root <project>
+```
+
+The read-only `user_store_ready(home_dir=...)` API checks the exact bounded `ready.json` marker (schema 1, layout `shared-user-v1`, state `ready`) and canonical directory positions; it never initializes or scans legacy partitions. Explicit local/both audit, validation, search, reflection, canonical reads, and maintenance refuse unready state with `init-user-store` guidance. Project-only commands work without local initialization. Hooks skip unready local state, continue available project guidance, and never initialize, migrate, rebuild, or recover canonical stores.
+
+Initialization is empty-only: known ordinary unaccepted staging is preserved, but any legacy canonical records, receipts, journals, acceptance state, unknown layout, or malformed destination requires reviewed migration/recovery, not copying or cleanup. A complete interrupted empty `.ready.pending.json` can be published only with `init-user-store --recover-empty-initialization` after the same full preflight; partial/malformed pending state is held unchanged. Publication occurs last under the stable user-directory writer lock; repeated ready initialization is idempotent without rescanning old partitions. Stop old writers before cutover: mixed old/new binaries are unsupported, and readiness does not fence an old binary or migrate its receipts/operation IDs.
+
+Ready local audit is self-contained: it does not need origin projects or raw history to validate retained evidence. Historical reinterpretation separately trusts a unique current raw session, endpoint identities, its metadata cwd, and fresh causal validation (Option A); it does not authenticate immutable historical bytes. A local guard hashes shared canonical bytes separately from the invoking project review context. Shared storage does not authorize private-to-project projections or unrelated evidence import.
 
 Canonical and derived paths:
 

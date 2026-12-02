@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 import uuid
 
 sys.dont_write_bytecode = True
@@ -361,8 +361,174 @@ def store_path(
     root_path = Path(root).expanduser().resolve()
     if authority == "project":
         return root_path / STORE_RELATIVE
+    return user_store_path(home_dir=home_dir)
+
+
+USER_STORE_READY = {"schema_version": 1, "layout": "shared-user-v1", "state": "ready"}
+USER_STORE_MARKER = "ready.json"
+USER_STORE_PENDING = ".ready.pending.json"
+
+
+def user_store_path(*, home_dir: str | os.PathLike[str] | None = None) -> Path:
+    """Stable canonical destination; resolving it never initializes anything."""
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
-    return home / ".agents" / "learning" / "projects" / project_key(root_path)
+    return home / ".agents" / "learning" / "user"
+
+
+def _user_store_marker_valid(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(1025)
+        if len(raw) > 1024:
+            return False
+        value = json.loads(raw)
+        return (isinstance(value, dict) and value == USER_STORE_READY
+                and type(value.get("schema_version")) is int)
+    except (OSError, ValueError):
+        return False
+
+
+def user_store_ready(*, home_dir: str | os.PathLike[str] | None = None) -> bool:
+    """Bounded read-only readiness check, not a legacy inventory or initializer."""
+    try:
+        target = user_store_path(home_dir=home_dir)
+        if any(path.is_symlink() for path in (target.parent.parent, target.parent, target)):
+            return False
+        if not target.is_dir() or not _user_store_marker_valid(target / USER_STORE_MARKER):
+            return False
+        # Fixed-size layout checks only: never inventory canonical records here.
+        # A marker cannot make a file/symlink at a directory position healthy.
+        for folder in ("lessons", "evidence", "cases", "receipts", ".transactions"):
+            path = target / folder
+            if path.is_symlink() or (path.exists() and (
+                    not path.is_dir() or not os.access(path, os.R_OK | os.X_OK))):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def require_user_store_ready(*, home_dir: str | os.PathLike[str] | None = None) -> None:
+    if not user_store_ready(home_dir=home_dir):
+        raise ValueError("local user store is unavailable or uninitialized; explicitly run init-user-store after review")
+
+
+def _preflight_empty_user_store(home: Path, *, recover_empty_initialization: bool) -> None:
+    """Fail closed on unknown layout; inspect every legacy partition once.
+
+    Staging is operational, never imported. Ordinary drafts use the reader's
+    complete root-independent contract; handoffs and accepted drafts require U01-d.
+    Source bytes, archives and empty record/transaction directories are retained.
+    """
+    learning = home / ".agents" / "learning"
+    target = learning / "user"
+    refusal = "empty initialization refused; reviewed U01-d migration/recovery plan required"
+
+    def directory(path):
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(refusal)
+        return sorted(path.iterdir(), key=lambda item: item.name)
+
+    def staging(path):
+        for child in directory(path):
+            if child.name in {"drafts", "activity", "acceptance"}:
+                entries = directory(child)
+                if child.name == "acceptance" and entries:
+                    raise ValueError(refusal)
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file():
+                        raise ValueError(refusal)
+                    # Activity can contain nested bounded engine state; do not
+                    # infer canonical emptiness from unreadable operational data.
+                    with entry.open("rb") as stream:
+                        stream.read(1)
+                    if child.name == "drafts":
+                        extension = _extensions()
+                        value = extension.read_json(entry, limit=extension.MAX_DRAFT_BYTES)
+                        extension.validate_draft_record(_extension_engine(), value, entry.stem)
+                        if (not re.fullmatch(r"draft\.[a-z0-9._-]+\.json", entry.name)
+                                or value["disposition"] not in ("pending", "deferred", "dismissed")
+                                or value["accepted"] is not None):
+                            raise ValueError(refusal)
+            elif child.name in {"configuration-owner.json", "backlog-warning.json"}:
+                if child.is_symlink() or not child.is_file():
+                    raise ValueError(refusal)
+                _extensions().read_json(child, limit=8192)
+            else:
+                raise ValueError(refusal)
+
+    try:
+        agents = home / ".agents"
+        if agents.is_symlink() or (agents.exists() and not agents.is_dir()):
+            raise ValueError(refusal)
+        if not learning.exists() and not learning.is_symlink():
+            return
+        for child in directory(learning):
+            if child.name == "user":
+                entries = directory(target)
+                if entries:
+                    if (not recover_empty_initialization or len(entries) != 1
+                            or entries[0].name != USER_STORE_PENDING
+                            or not _user_store_marker_valid(entries[0])):
+                        raise ValueError(refusal + "; interrupted initialization")
+            elif child.name == "projects":
+                for partition in directory(child):
+                    if not re.fullmatch(r"[0-9a-f]{16}", partition.name):
+                        raise ValueError(refusal)
+                    for item in directory(partition):
+                        if item.name == "staging":
+                            staging(item)
+                        elif item.name in {"lessons", "evidence", "cases", "receipts", ".transactions"}:
+                            if directory(item):
+                                raise ValueError(refusal)
+                        else:
+                            raise ValueError(refusal)
+            else:
+                raise ValueError(refusal)
+    except (OSError, ValueError) as exc:
+        raise ValueError(refusal + "; preserve all source state") from exc
+
+
+def init_user_store(
+    root: str | os.PathLike[str], *, home_dir: str | os.PathLike[str] | None = None,
+    recover_empty_initialization: bool = False,
+) -> dict[str, Any]:
+    """Explicit maintenance only: prepare a known-empty, private user store.
+
+    Readiness is published last. A known complete pending marker can be resumed
+    only by the explicit recovery flag after rechecking ALL legacy sources. A
+    partial/malformed marker or any other destination data is never healed.
+    This does not migrate nonempty stores and is not a release of U01-d.
+    """
+    target = user_store_path(home_dir=home_dir)
+    home = target.parent.parent.parent
+    marker = target / USER_STORE_MARKER
+    if marker.exists() or marker.is_symlink():
+        if not user_store_ready(home_dir=home):
+            raise ValueError("invalid user-store readiness; preserve and review, never auto-heal")
+        with writer_lock(root, authority="local", canonical_target=target):
+            if not user_store_ready(home_dir=home):
+                raise ValueError("user-store readiness changed during initialization")
+            return {"initialized": False, "path": str(target), "state": "ready"}
+    _preflight_empty_user_store(home, recover_empty_initialization=recover_empty_initialization)
+    target.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with writer_lock(root, authority="local", canonical_target=target):
+        # A concurrent initializer may already have completed while we waited.
+        if marker.exists() or marker.is_symlink():
+            if not user_store_ready(home_dir=home):
+                raise ValueError("invalid user-store readiness; preserve and review")
+            return {"initialized": False, "path": str(target), "state": "ready"}
+        _preflight_empty_user_store(home, recover_empty_initialization=recover_empty_initialization)
+        pending = target / USER_STORE_PENDING
+        if not pending.exists():
+            with pending.open("xb") as stream:
+                stream.write(_json_bytes(USER_STORE_READY))
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.replace(pending, marker)
+    return {"initialized": True, "path": str(target), "state": "ready"}
 
 
 def authority_stores(
@@ -434,6 +600,8 @@ def search_lessons(
     """Return lessons ranked by trigger/scope, statement, then general metadata."""
     if authority not in AUTHORITIES | {"both"}:
         raise ValueError("authority must be project, local, or both")
+    if authority in {"local", "both"}:
+        require_user_store_ready(home_dir=home_dir)
     lessons: list[dict[str, Any]] = []
     load_errors: list[str] = []
     for store_authority, store in authority_stores(root, authority, home_dir=home_dir):
@@ -966,11 +1134,11 @@ def canonical_lock_target(
     root: str | os.PathLike[str], *, authority: str,
     canonical_target: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """Select lock ownership, retaining project-root routing until U01-c.
+    """Select an existing canonical or operational lock owner.
 
-    Explicit targets must already exist. U01-c will pass the resolved canonical
-    directory from transaction/read/migration and acceptance cancellation callers;
-    operational configuration and acceptance-directory locks remain independent.
+    Canonical local maintenance passes the stable user directory explicitly;
+    project canonical and project-bound operational locks retain their roots.
+    Hooks do not acquire this lock. Internal validators never reacquire it.
     """
     if authority not in AUTHORITIES:
         raise ValueError("authority must be project or local")
@@ -984,7 +1152,7 @@ def writer_lock(
     authority: str,
     timeout_seconds: float = WRITER_LOCK_TIMEOUT_SECONDS,
     canonical_target: str | os.PathLike[str] | None = None,
-) -> Iterable[None]:
+) -> Iterator[None]:
     """Serialize writers with an OS-owned handle; no persistent lock file is used."""
     if authority not in AUTHORITIES:
         raise ValueError("authority must be project or local")
@@ -1338,6 +1506,8 @@ def _load_lesson_by_id(
     root: Path, lesson_id: str, *, authority: str = "project",
     home_dir: str | os.PathLike[str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
     path = store_path(root, authority=authority, home_dir=home_dir) / "lessons" / f"{lesson_id}.json"
     if not path.is_file():
         raise ValueError(f"lesson not found: {lesson_id}")
@@ -1995,6 +2165,7 @@ def _verify_evidence_reinterpretation(
     home_dir: str | os.PathLike[str] | None,
     old: dict[str, Any],
     replacement: dict[str, Any],
+    source_root: str | os.PathLike[str] | None = None,
 ) -> None:
     history = _load_history_module()
     history.validate_interpretation_references(
@@ -2002,6 +2173,7 @@ def _verify_evidence_reinterpretation(
         old,
         replacement,
         home_dir=home_dir,
+        source_root=source_root,
     )
 
 
@@ -2106,7 +2278,9 @@ def read_record(
     """Read one original record and its update guard without auditing or recovery."""
     project_root = Path(root).expanduser().resolve()
     store = store_path(project_root, authority=authority, home_dir=home_dir)
-    with writer_lock(project_root, authority=authority):
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
+    with writer_lock(project_root, authority=authority, canonical_target=store if authority == "local" else None):
         if (store / ".transactions").exists() and any((store / ".transactions").iterdir()):
             raise ValueError('interrupted transaction pending; recover with apply-manifest using '
                              '{"manifest_schema_version":3,"origin":"current_session","changes":[]}; '
@@ -2249,15 +2423,19 @@ def apply_manifest(
     *,
     authority: str = "project",
     home_dir: str | os.PathLike[str] | None = None,
+    source_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Apply one authority-scoped, typed authoring manifest transactionally."""
     _validate_manifest_guard_protocol(manifest)
-    return _apply_manifest_transaction(root, lambda: manifest, authority=authority, home_dir=home_dir)
+    return _apply_manifest_transaction(
+        root, lambda: manifest, authority=authority, home_dir=home_dir, source_root=source_root
+    )
 
 
 def _apply_manifest_transaction(
     root: str | os.PathLike[str], prepare: Callable[[], dict[str, Any]], *,
     authority: str = "project", home_dir: str | os.PathLike[str] | None = None,
+    source_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve targeted changes after recovery, then use the shared commit engine."""
     if authority not in AUTHORITIES:
@@ -2265,7 +2443,9 @@ def _apply_manifest_transaction(
     project_root = Path(root).expanduser().resolve()
     store = store_path(project_root, authority=authority, home_dir=home_dir)
     confinement = project_root if authority == "project" else store
-    with writer_lock(project_root, authority=authority):
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
+    with writer_lock(project_root, authority=authority, canonical_target=store if authority == "local" else None):
         recover_transactions(confinement, transaction_store=store)
         manifest = prepare()
         if not isinstance(manifest, dict) or manifest.get("manifest_schema_version") not in {2, MANIFEST_SCHEMA_VERSION}:
@@ -2410,7 +2590,7 @@ def _apply_manifest_transaction(
                         normalized_patch,
                         verify_references=lambda old_record, replacement: (
                             _verify_evidence_reinterpretation(
-                                project_root, home_dir, old_record, replacement
+                                project_root, home_dir, old_record, replacement, source_root
                             )
                         ),
                     )
@@ -2550,8 +2730,10 @@ def find_learning_root(
     candidates = [start, *start.parents]
     for candidate in candidates:
         project_store = store_path(candidate, authority="project", home_dir=home_dir)
-        local_store = store_path(candidate, authority="local", home_dir=home_dir)
-        if project_store.is_dir() or local_store.is_dir():
+        # A global user store is never a project marker. Only explicit project
+        # surfaces or project-keyed operational ownership establish context.
+        owner = _extensions().staging(_extension_engine(), candidate, home_dir) / "configuration-owner.json"
+        if project_store.is_dir() or owner.is_file():
             return candidate
         if (candidate / ".git").exists():
             break  # Another repository's learning/consent must not be inherited.
@@ -3349,6 +3531,12 @@ def _handle_hook_event_unlocked(
         if catalog_sources is not None:
             source_status = {"source": "none", "catalog_status": "unknown", "fallback_status": "not_attempted"}
             catalog_sources[authority] = source_status
+        if authority == "local" and not user_store_ready(home_dir=home):
+            # Static bounded historical-source metadata only: no recurring
+            # context warning, legacy scan, initialization, or canonical lock.
+            if source_status is not None:
+                source_status["catalog_status"] = "unavailable"
+            continue
         catalog_unavailable = False
         try:
             loaded = _load_retrieval_catalog(
@@ -3513,8 +3701,9 @@ def handle_hook_event(
     root = find_learning_root(cwd_value, home_dir=home_dir)
     if root is None:
         root = _hook_project_root(cwd_value, home_dir=home_dir)
-        if not _load_config(root, Path(home_dir).resolve() if home_dir is not None else Path.home())["activity_audit_enabled"]:
-            return {}  # No learning store and no requested measurement.
+        if (not user_store_ready(home_dir=home_dir)
+                and not _load_config(root, Path(home_dir).resolve() if home_dir is not None else Path.home())["activity_audit_enabled"]):
+            return {}  # Neither ready local guidance nor requested measurement.
     state_path = _state_path(Path(data_dir).expanduser().resolve(), root, session_id)
     try:
         with _state_lock(state_path):
@@ -3953,7 +4142,9 @@ def rebuild_index(
     root_path = Path(root).resolve()
     store = store_path(root_path, authority=authority, home_dir=home_dir)
     confinement = root_path if authority == "project" else store
-    with writer_lock(root_path, authority=authority):
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
+    with writer_lock(root_path, authority=authority, canonical_target=store if authority == "local" else None):
         recover_transactions(confinement, transaction_store=store)
         lessons, load_errors = _load_records(store, "lessons")
         if load_errors:
@@ -4003,6 +4194,8 @@ def validate_store(
     ] | None = None,
 ) -> list[str]:
     root_path = Path(root).resolve()
+    if authority in {"local", "both"}:
+        require_user_store_ready(home_dir=home_dir)
     if authority == "both":
         return sorted(
             set(
@@ -4205,6 +4398,8 @@ def audit_store(
     home_dir: str | os.PathLike[str] | None = None,
     data_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
+    if authority in {"local", "both"}:
+        require_user_store_ready(home_dir=home_dir)
     if authority == "both":
         reports = {
             item: audit_store(root, authority=item, home_dir=home_dir, data_dir=data_dir)
@@ -4456,6 +4651,7 @@ def mine_history(
 ) -> tuple[dict[str, Any], int]:
     if host != "codex":
         raise ValueError("only the Codex history scanner is currently supported")
+    require_user_store_ready(home_dir=home_dir)
     history = _load_history_module()
     scan = history.CodexSessionScanner().scan(
         root, home_dir=home_dir, since=since, session_id=session_id
@@ -4492,6 +4688,14 @@ def mine_history(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    initialize = subparsers.add_parser(
+        "init-user-store", help="Explicitly prepare a known-empty private shared user store; never migrate legacy records",
+    )
+    initialize.add_argument("--root", required=True, help="Explicit operational project root")
+    initialize.add_argument("--home-dir", help="User home containing .agents/learning/user")
+    initialize.add_argument("--recover-empty-initialization", action="store_true",
+                            help="Resume only a complete pending readiness marker after a fresh all-partition empty preflight")
 
     search = subparsers.add_parser("search", help="Rank stored lessons for a query")
     search.add_argument("query", nargs="+", help="Search terms")
@@ -4611,6 +4815,9 @@ def _build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("--root", help="Project root (defaults to Git root or CWD)")
     manifest.add_argument("--authority", choices=("project", "local"), default="project")
     manifest.add_argument("--home-dir")
+    manifest.add_argument(
+        "--source-root", help="Assert current source-session cwd for local evidence reinterpretation (not invocation root)"
+    )
 
     mine = subparsers.add_parser("mine-history", help="Dry-run recovery mining over Codex history")
     mine.add_argument("--host", choices=("codex",), default="codex")
@@ -4665,6 +4872,21 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, separators=(",", ":")))
         return 0
     root = resolve_project_root(args.root)
+    if getattr(args, "authority", None) in {"local", "both"}:
+        try:
+            require_user_store_ready(home_dir=args.home_dir)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "init-user-store":
+        try:
+            result = init_user_store(root, home_dir=args.home_dir,
+                                     recover_empty_initialization=args.recover_empty_initialization)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.command in {"read", "submit-evidence", "update-lesson", "create-lesson"}:
         try:
             shared = {"authority": args.authority, "home_dir": args.home_dir}
@@ -4851,7 +5073,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             manifest_value = _read_json_input(args.manifest)
             result = apply_manifest(
-                root, manifest_value, authority=args.authority, home_dir=args.home_dir
+                root, manifest_value, authority=args.authority, home_dir=args.home_dir,
+                source_root=args.source_root,
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)

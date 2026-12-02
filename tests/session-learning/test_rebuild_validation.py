@@ -22,6 +22,8 @@ class RebuildValidationTests(unittest.TestCase):
         self.root = Path(self.temp.name) / "project"
         self.root.mkdir()
         self.home = Path(self.temp.name) / "home"
+        # U01-c maintenance now requires explicit empty-user-store preparation.
+        e.init_user_store(self.root, home_dir=self.home)
 
     def store(self, authority="project"):
         return e.store_path(self.root, authority=authority, home_dir=self.home)

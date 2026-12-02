@@ -40,6 +40,7 @@ class RetrievalDiagnosticsTests(unittest.TestCase):
         self.root = Path(self.temp.name) / "private-project"
         self.root.mkdir()
         self.home = Path(self.temp.name) / "private-home"
+        e.init_user_store(self.root, home_dir=self.home)
         self.data = Path(self.temp.name) / "host-data"
         self.ext = e._extensions()
         self.engine = e._extension_engine()
@@ -49,6 +50,8 @@ class RetrievalDiagnosticsTests(unittest.TestCase):
         self.temp.cleanup()
 
     def seed(self, *, count=1, authority="project", static=False, equivalent=False):
+        if authority == "local":
+            e.init_user_store(self.root, home_dir=self.home)
         store = e.store_path(self.root, authority=authority, home_dir=self.home)
         lessons = []
         for index in range(count):

@@ -466,8 +466,12 @@ def flush_hook(e, root, home, data_dir, state):
 
 def _sanitize(e, value, root, home):
     if isinstance(value, str):
-        value = value.replace(str(Path(root).resolve()), "<project>").replace(str(home_path(home)), "<home>")
-        if len(value) > e.MAX_RECOVERY_TEXT_CHARS or e._recovery_privacy_error(value, project_root=Path(root), home_dir=home_path(home)):
+        # None means pure stored-content validation, never an inferred checkout.
+        if root is not None:
+            value = value.replace(str(Path(root).resolve()), "<project>").replace(str(home_path(home)), "<home>")
+        if len(value) > e.MAX_RECOVERY_TEXT_CHARS or e._recovery_privacy_error(
+                value, project_root=Path(root) if root is not None else None,
+                home_dir=home_path(home) if root is not None else None):
             raise ValueError("draft text must be bounded, normalized, and redacted")
         return value
     if isinstance(value, list):
@@ -506,7 +510,9 @@ def normalize_draft(e, root, value, home):
     if not isinstance(scope, dict) or set(scope) != {"type", "paths"} or scope["type"] not in {"repository", "paths", "subsystem"} or not isinstance(scope["paths"], list):
         raise ValueError("invalid proposed scope")
     for path in scope["paths"]:
-        if not isinstance(path, str) or e._validate_relative_path(Path(root), path, "scope"):
+        if (not isinstance(path, str) or not path.strip() or Path(path).is_absolute()
+                or ".." in Path(path).parts
+                or (root is not None and e._validate_relative_path(Path(root), path, "scope"))):
             raise ValueError("scope paths must stay within the project")
     for field in ("triggers", "safe_path", "exceptions"):
         items = proposed[field]
@@ -524,6 +530,46 @@ def normalize_draft(e, root, value, home):
     return result
 
 
+def validate_draft_record(e, value, identity):
+    """Complete stored-draft contract without checkout, privacy-root or receipt IO.
+
+    Legacy partition hashes cannot identify their original checkout. Validate
+    lexical scope and generic redaction here; readers additionally apply their
+    known checkout's path/privacy constraints and acceptance receipt boundary.
+    """
+    try:
+        fields = {"target_authority", "source", "signal", "observation", "proposed_guidance", "verification_gaps"}
+        metadata = {"schema_version", "record_type", "id", "content_fingerprint", "created_at", "updated_at", "disposition", "review_reason", "accepted"}
+        if (not isinstance(value, dict) or set(value) != fields | metadata
+                or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+                or value["record_type"] != "draft" or value["disposition"] not in DISPOSITIONS
+                or not isinstance(identity, str) or not identity.startswith("draft.")
+                or not e.ID_PATTERN.fullmatch(identity) or value["id"] != identity):
+            raise ValueError("invalid draft schema or identity")
+        original = {key: value[key] for key in fields}
+        normalized = normalize_draft(e, None, original, None)
+        if normalized != original or value["content_fingerprint"] != fingerprint({key: item for key, item in original.items() if key != "source"}):
+            raise ValueError("draft content must be normalized with a matching fingerprint")
+        if value["review_reason"] is not None and value["review_reason"] not in REASONS:
+            raise ValueError("invalid draft review reason")
+        accepted = value["accepted"]
+        if value["disposition"] == "accepted":
+            if not isinstance(accepted, dict) or set(accepted) != {"authority", "operation_id", "resulting_ids"} or accepted["authority"] != value["target_authority"]:
+                raise ValueError("invalid draft acceptance metadata")
+            operation = accepted["operation_id"]
+            if not isinstance(operation, str) or len(operation) > 100 or not e.ID_PATTERN.fullmatch(operation):
+                raise ValueError("operation_id must be a bounded opaque identifier")
+            if not isinstance(accepted["resulting_ids"], list) or any(not isinstance(item, str) or not e.ID_PATTERN.fullmatch(item) for item in accepted["resulting_ids"]):
+                raise ValueError("invalid accepted canonical IDs")
+        elif accepted is not None:
+            raise ValueError("reviewable/dismissed drafts cannot contain acceptance metadata")
+        for key in ("created_at", "updated_at"):
+            if not isinstance(value[key], str) or datetime.fromisoformat(value[key]).tzinfo is None:
+                raise ValueError("draft timestamps require timezone information")
+    except (TypeError, KeyError) as exc:
+        raise ValueError("invalid draft field type or structure") from exc
+
+
 def drafts(e, root, home=None, *, draft_id=None):
     directory = staging(e, root, home) / "drafts"
     result, issues = [], []
@@ -531,28 +577,14 @@ def drafts(e, root, home=None, *, draft_id=None):
     for path in paths:
         try:
             value = read_json(path, limit=MAX_DRAFT_BYTES)
+            validate_draft_record(e, value, path.stem)
             fields = {"target_authority", "source", "signal", "observation", "proposed_guidance", "verification_gaps"}
-            metadata = {"schema_version", "record_type", "id", "content_fingerprint", "created_at", "updated_at", "disposition", "review_reason", "accepted"}
-            if set(value) != fields | metadata or value.get("schema_version") != 1 or value.get("record_type") != "draft" or value.get("disposition") not in DISPOSITIONS or value.get("id") != path.stem:
-                raise ValueError("invalid draft schema or identity")
             original = {key: value[key] for key in fields}
-            normalized = normalize_draft(e, root, original, home)
-            if normalized != original or value["content_fingerprint"] != fingerprint({key: item for key, item in original.items() if key != "source"}):
+            if normalize_draft(e, root, original, home) != original:
                 raise ValueError("draft content must be normalized with a matching fingerprint")
-            if value["review_reason"] is not None and value["review_reason"] not in REASONS:
-                raise ValueError("invalid draft review reason")
-            accepted = value["accepted"]
             if value["disposition"] == "accepted":
-                if not isinstance(accepted, dict) or set(accepted) != {"authority", "operation_id", "resulting_ids"} or accepted["authority"] != value["target_authority"]:
-                    raise ValueError("invalid draft acceptance metadata")
+                accepted = value["accepted"]
                 receipt_path(e, root, accepted["authority"], accepted["operation_id"], home)
-                if not isinstance(accepted["resulting_ids"], list) or any(not isinstance(item, str) or not e.ID_PATTERN.fullmatch(item) for item in accepted["resulting_ids"]):
-                    raise ValueError("invalid accepted canonical IDs")
-            elif accepted is not None:
-                raise ValueError("reviewable/dismissed drafts cannot contain acceptance metadata")
-            for key in ("created_at", "updated_at"):
-                if datetime.fromisoformat(value[key]).tzinfo is None:
-                    raise ValueError("draft timestamps require timezone information")
             result.append(value)
         except (OSError, ValueError, KeyError) as exc:
             issues.append({"file": path.name, "error": str(exc)})
@@ -672,6 +704,10 @@ def save_draft(e, root, value, *, home=None, data_dir=None, draft_id=None, expec
             "reviewable": count, "warning": "50 or more drafts await explicit review" if warning else None}
 
 
+def acceptance_operation_id(draft_id, draft_sha256):
+    return "accept." + hashlib.sha256((draft_id + draft_sha256).encode()).hexdigest()[:24]
+
+
 def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None, data_dir=None, accepted=None):
     if disposition not in DISPOSITIONS - {"pending"} or reason not in REASONS:
         raise ValueError("invalid review disposition or reason")
@@ -694,7 +730,7 @@ def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None,
             raise ValueError("accepted disposition requires a confirmed canonical operation receipt")
         if disposition == "accepted":
             receipt = read_receipt(e, receipt_path(e, root, accepted["authority"], accepted["operation_id"], home))
-            operation = "accept." + hashlib.sha256((draft_id + expected).encode()).hexdigest()[:24]
+            operation = acceptance_operation_id(draft_id, expected)
             if accepted["operation_id"] != operation:
                 raise ValueError("acceptance receipt belongs to a different draft revision")
             if receipt["resulting_ids"] != accepted["resulting_ids"] or accepted["authority"] != value["target_authority"]:
@@ -725,8 +761,10 @@ def accept_draft(e, root, draft_id, expected, manifest, *, home=None, data_dir=N
             raise ValueError("stale or terminal draft acceptance")
         if not isinstance(manifest, dict) or manifest.get("origin") != "current_session" or not manifest.get("changes"):
             raise ValueError("draft acceptance requires a nonempty current-session manifest")
-        operation = "accept." + hashlib.sha256((draft_id + expected).encode()).hexdigest()[:24]
-        prepared = {"manifest": {**manifest, "manifest_schema_version": 3, "operation_id": operation},
+        operation = acceptance_operation_id(draft_id, expected)
+        prepared = {"prepared_schema_version": 1, "project_key": e.project_key(root),
+                    "canonical_binding": canonical_binding(e, root, value["target_authority"], home),
+                    "manifest": {**manifest, "manifest_schema_version": 3, "operation_id": operation},
                     "draft_id": draft_id, "draft_sha256": expected, "authority": value["target_authority"], "reason": reason}
         # Never persist a raw projected instruction file in local staging.
         if any("content" in entry or "delete" in entry for entry in manifest["changes"]):
@@ -832,25 +870,68 @@ def validate_handoff(e, root, manifest, home):
         check(entry)
 
 
+def canonical_binding(e, root, authority, home):
+    if authority == "local":
+        e.require_user_store_ready(home_dir=home)
+    return fingerprint({"authority": authority, "canonical": e.normalized_project_root(
+        e.store_path(root, authority=authority, home_dir=home))})
+
+
+def validate_prepared_binding(e, root, prepared, home):
+    fields = {"prepared_schema_version", "canonical_binding", "project_key", "manifest",
+              "draft_id", "draft_sha256", "authority", "reason"}
+    error = "legacy or changed prepared handoff; re-review and reprepare; legacy receipt links require U01-d"
+    if not isinstance(prepared, dict) or set(prepared) != fields:
+        raise ValueError(error)
+    authority = prepared["authority"]
+    if (type(prepared["prepared_schema_version"]) is not int or prepared["prepared_schema_version"] != 1
+            or not isinstance(authority, str) or authority not in e.AUTHORITIES
+            or prepared["project_key"] != e.project_key(root)
+            or not isinstance(prepared["draft_id"], str)
+            or not re.fullmatch(r"draft\.[a-z0-9._-]{1,94}", prepared["draft_id"])
+            or not isinstance(prepared["draft_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", prepared["draft_sha256"])
+            or prepared["reason"] not in ("useful_new", "useful_refinement", "confirmation")
+            or not isinstance(prepared["manifest"], dict)
+            or prepared["manifest"].get("operation_id") != acceptance_operation_id(
+                prepared["draft_id"], prepared["draft_sha256"])
+            or prepared["canonical_binding"] != canonical_binding(e, root, authority, home)):
+        raise ValueError(error)
+
+
 def complete_acceptance(e, root, prepared, *, home=None, data_dir=None):
-    operation = prepared["manifest"]["operation_id"]
+    if not isinstance(prepared, dict):
+        raise ValueError("invalid prepared handoff; re-review and reprepare")
+    e._validate_manifest_guard_protocol(prepared.get("manifest"))
+    validate_prepared_binding(e, root, prepared, home)
+    validate_handoff(e, root, prepared["manifest"], home)
+    operation = prepared["manifest"].get("operation_id")
     receipt_path(e, root, prepared["authority"], operation, home)
     directory = staging(e, root, home) / "acceptance"
     with e.writer_lock(directory, authority="local"):
-        if not (directory / (operation + ".json")).exists():
+        path = directory / (operation + ".json")
+        if not path.exists():
             raise ValueError("prepared acceptance was canceled")
+        if read_json(path) != prepared:
+            raise ValueError("prepared handoff changed; inspect and re-review before publication")
         return _complete_acceptance(e, root, prepared, home=home, data_dir=data_dir)
 
 
 def cancel_acceptance(e, root, operation, *, home=None, data_dir=None):
     directory = staging(e, root, home) / "acceptance"
     receipt_path(e, root, "project", operation, home)
-    with e.writer_lock(directory, authority="local"), e.writer_lock(root, authority="local"):
+    with e.writer_lock(directory, authority="local"):
         path = directory / (operation + ".json")
         prepared = read_json(path)
-        if receipt_path(e, root, prepared["authority"], operation, home).exists():
-            raise ValueError("canonical acceptance already committed; recover instead")
-        path.unlink()
+        validate_prepared_binding(e, root, prepared, home)
+        if operation != prepared["manifest"]["operation_id"]:
+            raise ValueError("prepared handoff filename does not match operation identity")
+        authority = prepared["authority"]
+        target = e.store_path(root, authority=authority, home_dir=home) if authority == "local" else None
+        with e.writer_lock(root, authority=authority, canonical_target=target):
+            if receipt_path(e, root, authority, operation, home).exists():
+                raise ValueError("canonical acceptance already committed; recover instead")
+            path.unlink()
     return {"operation_id": operation, "canceled": True, "draft_id": prepared["draft_id"]}
 
 
@@ -884,6 +965,10 @@ def recover_acceptance(e, root, *, home=None, data_dir=None):
     for path in sorted((staging(e, root, home) / "acceptance").glob("accept.*.json")):
         try:
             prepared = read_json(path)
+            e._validate_manifest_guard_protocol(prepared.get("manifest"))
+            validate_prepared_binding(e, root, prepared, home)
+            if path.stem != prepared["manifest"]["operation_id"]:
+                raise ValueError("prepared handoff filename does not match operation identity")
             draft = read_json(staging(e, root, home) / "drafts" / (prepared["draft_id"] + ".json"))
             if draft.get("accepted", {}) and draft["accepted"].get("operation_id") == prepared["manifest"]["operation_id"]:
                 continue
@@ -919,6 +1004,8 @@ def read_receipt(e, path):
 
 
 def receipt_errors(e, root, authority, home=None):
+    if authority == "local":
+        e.require_user_store_ready(home_dir=home)
     errors = []
     for path in sorted((e.store_path(root, authority=authority, home_dir=home) / "receipts").glob("*.json")):
         try:
@@ -941,6 +1028,8 @@ def validate_revision_guard(value):
 
 def canonical_revision(e, root, authority, home=None):
     """Hash canonical record bytes only; no invoking root or project surfaces."""
+    if authority == "local":
+        e.require_user_store_ready(home_dir=home)
     store = e.store_path(root, authority=authority, home_dir=home)
     paths = [path for directory in ("lessons", "evidence", "cases")
              for path in sorted((store / directory).glob("*.json"))]

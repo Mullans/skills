@@ -83,6 +83,8 @@ Version the guard protocol where reflection paging, manifests and acceptance han
 
 Keep self-contained evidence valid without requiring the original checkout, raw session, or referenced source files to remain present. Existing ordinary evidence validation already does not require those files. Historical reinterpretation is different: explicitly select and verify the original session/source endpoints, normalize under its verified origin cwd, and reject unavailable/mismatching origins. Never reinterpret using unrelated invocation project B merely because B requested the operation. Do not search every project/history source on a hook. No new raw absolute origin path is required in canonical records for this first design.
 
+**User-approved verification strength (Option A):** verify session/endpoint identity and source-project context against the selected current raw history, then freshly validate the causal relationship. Trust the selected session's current metadata/content; do not claim historical raw bytes or cwd are immutable/authenticated. Existing source fingerprints identify host/session/endpoint IDs; content fingerprints describe an editable interpretation, so neither is an immutable raw-source commitment. A prior explicit reinterpretation changing its interpretation hash remains valid. Keep canonical schemas unchanged for this work; tamper-evident history is explicitly unnecessary. Missing, ambiguous, mismatching or no-longer-causal sources fail without rewriting evidence, while self-contained audit/retrieval remains available without history.
+
 Local manifests retain logical-record-only targets, dynamic/none delivery and no project instruction/skill projections. Cases, provenance, conflict history, relationships and supersession must continue resolving within their chosen canonical authority. U01 does not add cross-authority graph references or change conflict/precedence policy.
 
 ## 6. Explicit initialization and upgrade boundary
@@ -135,7 +137,7 @@ Legacy receipt identity is `(source partition, operation_id, original manifest f
 
 No new lesson/evidence schema version is inherently required for storage relocation. Keep lesson v4/evidence v2 unless approved new fields or constraints actually demand a versioned change. A new layout marker, migration-plan schema and revision/acceptance protocol are separate versioned contracts. Existing schemas must not be claimed to support unimplemented origin fields.
 
-## 8. Implementation slices — gated, not executed
+## 8. Implementation slices and gates
 
 All slices use the current runtime as baseline; protect the user's unstaged `AGENTS.md` changes. Tests and maintainer artifacts stay outside the installed skill. Use isolated HOME/USERPROFILE, explicit home/data arguments, cleared inherited plugin routing, and `$TMPDIR` fixtures. Never exercise writes against actual user/project stores. No remote publication or live installation is authorized by this plan.
 

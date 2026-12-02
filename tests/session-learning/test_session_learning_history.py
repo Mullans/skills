@@ -972,6 +972,7 @@ class CodexHistoryScannerTests(unittest.TestCase):
         self.assertEqual(1, unchanged["counts"]["unchanged"])
 
     def test_continuation_refuses_changed_scan_fingerprint(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.home)
         self.write_session("session-1", self.root, self.normalized_records("session-1"))
         with self.assertRaisesRegex(ValueError, "scan fingerprint changed"):
             session_learning.mine_history(
@@ -998,6 +999,7 @@ class CodexHistoryScannerTests(unittest.TestCase):
         self.assertTrue(any(item.code == "deadline_exhausted" for item in scan.diagnostics))
 
     def test_mining_is_filesystem_neutral(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.home)
         self.write_session("session-1", self.root, self.normalized_records("session-1"))
         before = {
             str(path.relative_to(self.base)): path.read_bytes()
@@ -1015,6 +1017,7 @@ class CodexHistoryScannerTests(unittest.TestCase):
         self.assertEqual(before, after)
 
     def test_evidence_changes_invalidate_continuation(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.home)
         self.write_session("session-1", self.root, self.normalized_records("session-1"))
         first, _ = session_learning.mine_history(self.root, home_dir=self.home)
         evidence_dir = self.root / ".session-learning" / "evidence"

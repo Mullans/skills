@@ -125,11 +125,11 @@ class StorageLocationTests(unittest.TestCase):
         self.assertEqual(b'original', first.read_bytes())
         self.assertFalse(transactions.exists())
 
-    def test_local_path_is_unchanged_and_project_scoped(self):
+    def test_local_path_is_shared_and_operational_state_remains_project_scoped(self):
         home = self.root / 'isolated-home'
         local = engine.store_path(self.root, authority='local', home_dir=home)
-        self.assertEqual(home / '.agents/learning/projects' / engine.project_key(self.root), local)
-        self.assertNotEqual(local, engine.store_path(self.root / 'another-project', authority='local', home_dir=home))
+        self.assertEqual(home / '.agents/learning/user', local)
+        self.assertEqual(local, engine.store_path(self.root / 'another-project', authority='local', home_dir=home))
         self.assertFalse(home.exists())
 
     def test_manifest_accepts_only_new_logical_learning_paths(self):

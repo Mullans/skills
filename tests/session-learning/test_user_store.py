@@ -1,4 +1,4 @@
-"""U01-b preparatory guards; shared routing is synthetic, never a default."""
+"""U01-b guards exercised through U01-c production shared canonical routing."""
 import json
 from pathlib import Path
 import subprocess
@@ -18,28 +18,26 @@ class UserStoreGuards(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
-        self.a, self.b, self.home, self.shared = [self.base / name for name in ('a', 'b', 'home', 'shared')]
-        for path in (self.a, self.b, self.home, self.shared):
+        self.a, self.b, self.home = [self.base / name for name in ('a', 'b', 'home')]
+        for path in (self.a, self.b, self.home):
             path.mkdir()
-        original = e.store_path
-        self.routing = mock.patch.object(e, 'store_path', side_effect=lambda root, *, authority='project', home_dir=None:
-            self.shared if authority == 'local' else original(root, authority=authority, home_dir=home_dir))
+        e.init_user_store(self.a, home_dir=self.home)
+        self.shared = e.store_path(self.a, authority='local', home_dir=self.home)
 
     def test_canonical_bytes_are_root_independent_context_is_project_bound(self):
-        with self.routing:
-            a = x.store_revision(e, self.a, 'local', self.home)
-            b = x.store_revision(e, self.b, 'local', self.home)
-            self.assertEqual(a['canonical_sha256'], b['canonical_sha256'])
-            self.assertNotEqual(a['context_id'], b['context_id'])
-            (self.a / 'AGENTS.md').write_text('A-only rule')
-            changed = x.store_revision(e, self.a, 'local', self.home)
-            self.assertEqual(a['canonical_sha256'], changed['canonical_sha256'])
-            self.assertNotEqual(a['context_sha256'], changed['context_sha256'])
-            self.assertEqual(b, x.store_revision(e, self.b, 'local', self.home))
-            (self.shared / 'cases').mkdir()
-            (self.shared / 'cases/case.test.json').write_text('{}')
-            for root in (self.a, self.b):
-                self.assertNotEqual(a['canonical_sha256'], x.store_revision(e, root, 'local', self.home)['canonical_sha256'])
+        a = x.store_revision(e, self.a, 'local', self.home)
+        b = x.store_revision(e, self.b, 'local', self.home)
+        self.assertEqual(a['canonical_sha256'], b['canonical_sha256'])
+        self.assertNotEqual(a['context_id'], b['context_id'])
+        (self.a / 'AGENTS.md').write_text('A-only rule')
+        changed = x.store_revision(e, self.a, 'local', self.home)
+        self.assertEqual(a['canonical_sha256'], changed['canonical_sha256'])
+        self.assertNotEqual(a['context_sha256'], changed['context_sha256'])
+        self.assertEqual(b, x.store_revision(e, self.b, 'local', self.home))
+        (self.shared / 'cases').mkdir()
+        (self.shared / 'cases/case.test.json').write_text('{}')
+        for root in (self.a, self.b):
+            self.assertNotEqual(a['canonical_sha256'], x.store_revision(e, root, 'local', self.home)['canonical_sha256'])
 
     def test_guard_protocol_rejects_legacy_malformed_and_wrong_context(self):
         good = x.store_revision(e, self.a, 'project', self.home)
@@ -281,10 +279,8 @@ with e.writer_lock(root, authority='project'):
             self.assertFalse(worker.is_alive())
             return recovery(root, transaction_store=transaction_store)
         recovery = e.recover_transactions
-        # Only synthetic routing redirects ownership; production remains project-root locked.
-        def synthetic_lock(root, *, authority, **kwargs):
-            return original(root, authority=authority, canonical_target=self.shared if authority == 'local' else None, **kwargs)
-        with self.routing, mock.patch.object(e, 'writer_lock', synthetic_lock), mock.patch.object(e, 'recover_transactions', recovered):
+        # Recovery must own the real shared destination, without nested locks.
+        with mock.patch.object(e, 'recover_transactions', recovered):
             e.apply_manifest(self.a, {'manifest_schema_version': 3, 'origin': 'current_session', 'changes': []},
                              authority='local', home_dir=self.home)
         self.assertEqual(['owned'], observed)
@@ -318,10 +314,7 @@ with e.writer_lock(root, authority='project'):
         from test_session_learning_v2 import evidence
         first_inside, second_started, release = threading.Event(), threading.Event(), threading.Event()
         commits = []
-        original_target, original_commit = e.canonical_lock_target, e.apply_file_transaction
-        def target(root, *, authority, canonical_target=None):
-            return original_target(root, authority=authority,
-                canonical_target=self.shared if authority == 'local' else canonical_target)
+        original_commit = e.apply_file_transaction
         def commit(*args, **kwargs):
             commits.append(threading.current_thread().name)
             if len(commits) == 1:
@@ -336,7 +329,7 @@ with e.writer_lock(root, authority='project'):
             return e.apply_manifest(root, {'manifest_schema_version': 3, 'origin': 'current_session',
                 'changes': [{'path': f".session-learning/evidence/{proof['id']}.json", 'json': proof}]},
                 authority='local', home_dir=self.home)
-        with self.routing, mock.patch.object(e, 'canonical_lock_target', target), mock.patch.object(e, 'apply_file_transaction', commit):
+        with mock.patch.object(e, 'apply_file_transaction', commit):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 a = pool.submit(write, self.a, 'a')
                 try:
@@ -400,24 +393,23 @@ with e.writer_lock(root, authority='project'):
 
     def test_shared_guard_consumers_invalidate_only_the_affected_context(self):
         from test_session_learning_v2 import evidence
-        with self.routing:
-            guards = {root: x.store_revision(e, root, 'local', self.home) for root in (self.a, self.b)}
-            def noop(root):
-                return e.apply_manifest(root, {'manifest_schema_version': 3, 'origin': 'maintenance',
-                    'expected_store_revision': guards[root], 'changes': []}, authority='local', home_dir=self.home)
-            (self.a / 'AGENTS.md').write_text('New A instruction')
+        guards = {root: x.store_revision(e, root, 'local', self.home) for root in (self.a, self.b)}
+        def noop(root):
+            return e.apply_manifest(root, {'manifest_schema_version': 3, 'origin': 'maintenance',
+                'expected_store_revision': guards[root], 'changes': []}, authority='local', home_dir=self.home)
+        (self.a / 'AGENTS.md').write_text('New A instruction')
+        with self.assertRaisesRegex(ValueError, 'invalidated'):
+            noop(self.a)
+        self.assertFalse(noop(self.b)['changed'])
+        guards[self.a] = x.store_revision(e, self.a, 'local', self.home)
+        proof = evidence()
+        proof['authority'] = 'local'
+        e.apply_manifest(self.a, {'manifest_schema_version': 3, 'origin': 'current_session',
+            'changes': [{'path': f".session-learning/evidence/{proof['id']}.json", 'json': proof}]},
+            authority='local', home_dir=self.home)
+        for root in (self.a, self.b):
             with self.assertRaisesRegex(ValueError, 'invalidated'):
-                noop(self.a)
-            self.assertFalse(noop(self.b)['changed'])
-            guards[self.a] = x.store_revision(e, self.a, 'local', self.home)
-            proof = evidence()
-            proof['authority'] = 'local'
-            e.apply_manifest(self.a, {'manifest_schema_version': 3, 'origin': 'current_session',
-                'changes': [{'path': f".session-learning/evidence/{proof['id']}.json", 'json': proof}]},
-                authority='local', home_dir=self.home)
-            for root in (self.a, self.b):
-                with self.assertRaisesRegex(ValueError, 'invalidated'):
-                    noop(root)
+                noop(root)
 
     def test_project_skill_and_nested_instruction_surfaces_bind_local_context(self):
         project_store = e.store_path(self.a)
