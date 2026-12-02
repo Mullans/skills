@@ -36,9 +36,9 @@ def _request(plan_file, approved, home, destination):
     if hashlib.sha256(raw).hexdigest() != approved:
         raise ValueError('approved plan-file SHA256 mismatch')
     plan = m._json(raw)
-    m._shape(plan, m.TOP_FIELDS, 'plan')
-    if type(plan['plan_schema_version']) is not int or plan['plan_schema_version'] != m.PLAN_VERSION:
+    if not isinstance(plan, dict) or type(plan.get('plan_schema_version')) is not int or plan['plan_schema_version'] != m.PLAN_VERSION:
         raise ValueError('unsupported plan version; regenerate and review')
+    m._shape(plan, m.TOP_FIELDS, 'plan')
     if plan['home'] != str(m._absolute(home)) or not isinstance(plan['destinations'], dict) or destination not in plan['destinations']:
         raise ValueError('home or destination mismatch')
     return plan
@@ -196,7 +196,8 @@ def _snapshot(plan, destination, *, importing):
 
 
 def _fresh(plan):
-    return m.build_plan(home_dir=plan['home'], project_roots=plan['project_roots'])
+    return m.build_plan(home_dir=plan['home'], project_roots=plan['project_roots'],
+                        source_project_roots=plan['source_project_roots'])
 
 
 def _post_inventory(domain, changes, *, project_surfaces=None):

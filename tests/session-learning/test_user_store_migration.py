@@ -180,7 +180,7 @@ class MigrationPlanTests(unittest.TestCase):
         self.seed()
         before = self.snapshot()
         plan = self.build()
-        self.assertEqual(2, plan['plan_schema_version'])
+        self.assertEqual(3, plan['plan_schema_version'])
         self.assertEqual(2, len(plan['records']))
         self.assertTrue(all(r['review']['disposition'] == 'UNREVIEWED' for r in plan['records']))
         self.assertFalse(self.m.validate_plan(plan, home_dir=self.home)['complete'])

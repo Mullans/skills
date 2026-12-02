@@ -19,14 +19,16 @@ import sys
 
 import session_learning as engine
 
-PLAN_VERSION = 2
+PLAN_VERSION = 3
 LINK_VERSION = 1
+PROJECT_LINK_VERSION = 2
+_OMITTED = object()
 COMPLETION_NAMESPACE = 'session-learning-import-completion-v1'
 PARTITION = re.compile(r'[0-9a-f]{16}')
 CANONICAL = {'lessons': 'lesson', 'evidence': 'evidence', 'cases': 'case'}
 TOP_FIELDS = {'plan_schema_version', 'home', 'project_roots', 'source_inventory',
               'source_revision', 'destinations', 'records', 'receipts', 'receipt_collisions',
-              'blockers', 'completion_namespace', 'historical_links'}
+              'blockers', 'completion_namespace', 'historical_links', 'source_project_roots'}
 RECORD_FIELDS = {'source', 'path', 'record', 'references', 'review'}
 REVIEW_FIELDS = {'disposition', 'reason', 'targets'}
 TARGET_FIELDS = {'destination', 'id', 'payload', 'publish_approved'}
@@ -91,7 +93,9 @@ def _tree(root):
                 walk(child, f'{relative}/{child.name}'.lstrip('/'))
         elif stat.S_ISREG(info.st_mode):
             try:
-                raw = _read(path, limit=1048576 if relative.startswith('.import-completions/') else None)
+                bounded = relative.startswith('.import-completions/')
+                limit = 65536 if relative in {'config.json', 'config.local.json'} else 1048576 if bounded else None
+                raw = _read(path, limit=limit)
             except (OSError, ValueError):
                 inventory.append({'path': name, 'kind': 'unreadable'})
                 errors.append('unreadable inventory file')
@@ -245,6 +249,35 @@ def _completion_marker(raw, filename):
     return marker
 
 
+def _project_configuration(raw):
+    """Pure import compatibility check, never configuration/consent evaluation.
+
+    The ordinary producer is extensions.configure; extensions.configuration
+    reads these two project names with a 64 KiB cap. Its fallback-oriented reader
+    is not a complete strict validator: use the known DEFAULT_CONFIG fields and
+    their supported types here, refusing unknown fields instead of silently
+    adopting them. Do not call the writer or rewrite/normalize approved bytes.
+    """
+    if len(raw) > 65536:
+        raise ValueError('oversized project configuration')
+    value = _json(raw)
+    if (not isinstance(value, dict) or set(value) - (set(engine.DEFAULT_CONFIG) | {'configuration_owner'})
+            or type(value.get('schema_version')) is not int
+            or value['schema_version'] != engine.CONFIG_SCHEMA_VERSION):
+        raise ValueError('unsupported project configuration')
+    for key, item in value.items():
+        if key in {'schema_version', 'configuration_owner', 'python_path'}:
+            continue
+        default = engine.DEFAULT_CONFIG[key]
+        if type(item) is not type(default) or (type(default) is int and item < 0):
+            raise ValueError('invalid project configuration field')
+    if 'configuration_owner' in value and not isinstance(value['configuration_owner'], str):
+        raise ValueError('invalid project configuration owner')
+    executable = value.get('python_path')
+    if executable is not None and (not isinstance(executable, str) or not Path(executable).is_absolute()):
+        raise ValueError('invalid project configuration executable')
+
+
 def _destination(root, store):
     _absolute(store.parent)
     inventory, blobs, errors = _tree(store)
@@ -270,6 +303,13 @@ def _destination(root, store):
             elif len(parts) > 1 and (top == '.transactions' or len(parts) != 2
                                    or entry['kind'] != 'file' or not parts[-1].endswith('.json')):
                 errors.append('invalid or pending destination canonical layout')
+        elif top in {'config.json', 'config.local.json'} and store == root / '.session-learning':
+            try:
+                if len(parts) != 1 or entry['kind'] != 'file':
+                    raise ValueError('invalid project configuration layout')
+                _project_configuration(blobs[entry['path']])
+            except (ValueError, KeyError, TypeError):
+                errors.append('invalid or unsupported project configuration')
         elif len(parts) != 1 or top not in {'index.md', 'retrieval.json', engine.USER_STORE_MARKER} or entry['kind'] != 'file':
             errors.append('unknown or interrupted destination layout')
         elif top == engine.USER_STORE_MARKER:
@@ -322,7 +362,178 @@ def _project_roots(project_roots):
     return projects
 
 
-def _historical_links(drafts, handoffs, receipts, records, home):
+def _origin_read(root, relative=None, *, identities=None) -> bytes:
+    """Descriptor-relative nofollow reads; pin directory identity, not contents.
+
+    Open every ancestor without following links, including during a concurrent
+    rename. Only the declared checkout and referenced store parents are pinned;
+    directory mtime/ctime and unrelated checkout contents are not source guards.
+    """
+    root = Path(root)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root.anchor, directory_flags)
+    try:
+        components = list(root.parts[1:])
+        if relative is not None:
+            components += list(Path(relative).parts[:-1])
+        for index, component in enumerate(components):
+            child = os.open(component, directory_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if not info.st_mode & 0o444 or not info.st_mode & 0o111:
+                raise ValueError('unreadable source origin directory')
+            if identities is not None and index >= len(root.parts) - 2:
+                name = Path(*components[len(root.parts) - 1:index + 1]).as_posix()
+                identities[name] = {'path': name, 'device': info.st_dev, 'inode': info.st_ino}
+        if relative is None:
+            return b''
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        descriptor = os.open(Path(relative).name, flags, dir_fd=fd)
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o444:
+                raise ValueError('invalid source origin file')
+            raw = stream.read(1048577)
+            if len(raw) > 1048576:
+                raise ValueError('source origin file exceeds protocol cap')
+            return raw
+    finally:
+        os.close(fd)
+
+
+def _source_project_roots(mapping):
+    """Private legacy source associations, never named publication targets."""
+    if not isinstance(mapping, dict):
+        raise ValueError('source project roots must be a partition mapping')
+    result = {}
+    for partition, value in mapping.items():
+        if not isinstance(partition, str) or not PARTITION.fullmatch(partition):
+            raise ValueError('invalid source project partition')
+        if (not isinstance(value, (str, os.PathLike)) or not isinstance(os.fspath(value), str)
+                or not os.fspath(value).strip()):
+            raise ValueError('invalid source project root')
+        root = _absolute(value)
+        try:
+            _origin_read(root)
+        except OSError as exc:
+            raise ValueError('source project root must be an existing nofollow directory') from exc
+        # This is the archived/current project_key protocol, not _project_hash
+        # (the latter is a distinct activity-state identity). Never reverse keys.
+        if engine.project_key(root) != partition:
+            raise ValueError('source project partition association mismatch')
+        result[partition] = str(root)
+    return result
+
+
+def _project_handoff(item, draft, handoffs, home, root):
+    """Validate only completed legacy JSON creations, even for private holds."""
+    accepted = draft['accepted']
+    partition = item['path'].split('/')[0]
+    path = partition + '/staging/acceptance/' + accepted['operation_id'] + '.json'
+    if path not in handoffs:
+        return None
+    handoff_item, prepared = handoffs[path]
+    _shape(prepared, {'manifest', 'draft_id', 'draft_sha256', 'authority', 'reason'}, 'legacy completed handoff')
+    if (prepared['draft_id'] != draft['id'] or prepared['authority'] != 'project'
+            or prepared['reason'] != draft['review_reason']
+            or not isinstance(prepared['draft_sha256'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', prepared['draft_sha256'])
+            or accepted['operation_id'] != 'accept.' + hashlib.sha256(
+                (draft['id'] + prepared['draft_sha256']).encode()).hexdigest()[:24]):
+        raise ValueError('invalid project historical handoff association')
+    manifest = prepared['manifest']
+    if (not isinstance(manifest, dict)
+            or set(manifest) - {'manifest_schema_version', 'origin', 'changes', 'operation_id', 'expected_store_revision'}
+            or type(manifest.get('manifest_schema_version')) is not int
+            or manifest['manifest_schema_version'] != 3
+            or manifest.get('operation_id') != accepted['operation_id']
+            or manifest.get('origin') != 'current_session'
+            or not isinstance(manifest.get('changes'), list) or not manifest['changes']
+            or len(manifest['changes']) > 2000):
+        raise ValueError('unsupported project historical handoff manifest')
+    if 'expected_store_revision' in manifest and (
+            not isinstance(manifest['expected_store_revision'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', manifest['expected_store_revision'])):
+        raise ValueError('unsupported project historical handoff revision')
+    results = []
+    for change in manifest['changes']:
+        _shape(change, {'path', 'json'}, 'historical project creation')
+        path_value = change['path']
+        if not isinstance(path_value, str) or not re.fullmatch(
+                r'\.session-learning/(lessons|evidence|cases)/[a-z0-9][a-z0-9._-]*\.json', path_value):
+            raise ValueError('invalid project historical canonical path')
+        kind = CANONICAL[path_value.split('/')[1]]
+        record = _normalize(change['json'], kind, 'project')
+        if (record.get('authority', 'project') != 'project'
+                or _record_errors(record, Path(path_value), root, home)):
+            raise ValueError('invalid project historical canonical payload')
+        results.append(Path(path_value).stem)
+    if len(results) != len(set(results)) or sorted(results) != sorted(accepted['resulting_ids']):
+        raise ValueError('project historical result IDs mismatch')
+    return {'path': path, 'sha256': handoff_item['sha256'],
+            'protocol': 'legacy-completed-acceptance-v1', 'original': prepared}
+
+
+def _project_link(item, draft, handoffs, home, origins):
+    partition = item['path'].split('/')[0]
+    accepted = draft['accepted']
+    ids = accepted['resulting_ids']
+    if (not ids or len(ids) > 2000 or len(ids) != len(set(ids))
+            or draft['review_reason'] not in ('useful_new', 'useful_refinement', 'confirmation')
+            or not re.fullmatch(r'accept\.[0-9a-f]{24}', accepted['operation_id'])):
+        raise ValueError('invalid project accepted metadata')
+    root = Path(origins[partition]) if partition in origins else None
+    handoff = _project_handoff(item, draft, handoffs, home, root or home)
+    receipt_identity, receipt_binding, origin = None, None, None
+    sources = []
+    if root is not None:
+        identities = {}
+        path = '.session-learning/receipts/' + accepted['operation_id'] + '.json'
+        raw = _origin_read(root, path, identities=identities)
+        receipt = _receipt(raw, Path(path).name)
+        if receipt['resulting_ids'] != ids:
+            raise ValueError('project historical receipt results mismatch')
+        if handoff is not None and _hash({k: v for k, v in handoff['original']['manifest'].items()
+                                         if k != 'operation_id'}) != receipt['manifest_fingerprint']:
+            raise ValueError('project historical receipt fingerprint mismatch')
+        receipt_identity = {'partition': partition, 'operation_id': receipt['operation_id'],
+                            'manifest_fingerprint': receipt['manifest_fingerprint']}
+        receipt_binding = {'path': path, 'sha256': hashlib.sha256(raw).hexdigest()}
+        for identifier in ids:
+            matches = []
+            for folder, kind in CANONICAL.items():
+                path = '.session-learning/' + folder + '/' + identifier + '.json'
+                candidate_identities = {}
+                try:
+                    raw = _origin_read(root, path, identities=candidate_identities)
+                except FileNotFoundError:
+                    continue
+                record = _normalize(_json(raw), kind, 'project')
+                if (record.get('id') != identifier or record.get('authority', 'project') != 'project'
+                        or _record_errors(record, Path(path), root, home)):
+                    raise ValueError('invalid surviving project result')
+                if any(name in identities and identities[name] != identity
+                       for name, identity in candidate_identities.items()):
+                    raise ValueError('source origin directory changed during referenced reads')
+                identities.update(candidate_identities)
+                matches.append({**_source(partition, kind, identifier), 'path': path,
+                                'sha256': hashlib.sha256(raw).hexdigest()})
+            if len(matches) != 1:
+                raise ValueError('project historical resulting ID unresolved or ambiguous')
+            sources.append(matches[0])
+        origin = {'partition': partition, 'root': str(root),
+                  'directory_identities': [identities[name] for name in sorted(identities)]}
+    return {'link_schema_version': PROJECT_LINK_VERSION,
+            'association': 'retained-project-v1' if root is not None else 'unverified-private-project-v1',
+            'draft': {'partition': partition, 'id': draft['id'], 'path': item['path'],
+                      'sha256': item['sha256'], 'original': draft},
+            'origin': origin, 'receipt_identity': receipt_identity, 'receipt_binding': receipt_binding,
+            'result_sources': sources, 'handoff': handoff,
+            'review': {'disposition': 'UNREVIEWED', 'reason': '', 'outcomes': None}}
+
+
+def _historical_links(drafts, handoffs, receipts, records, home, origins):
     """Historical associations only, not current acceptance or replay authority.
 
     The old completed acceptance leaves its old prepared envelope on disk. Its
@@ -334,6 +545,12 @@ def _historical_links(drafts, handoffs, receipts, records, home):
         partition = item['path'].split('/')[0]
         accepted = draft['accepted']
         try:
+            if accepted['authority'] == 'project':
+                link = _project_link(item, draft, handoffs, home, origins)
+                links.append(link)
+                if link['handoff'] is not None:
+                    resolved.add(link['handoff']['path'])
+                continue
             if accepted['authority'] != 'local':
                 raise ValueError('accepted draft unknown project origin requires separate reviewed root mapping')
             ids = accepted['resulting_ids']
@@ -406,7 +623,7 @@ def _historical_links(drafts, handoffs, receipts, records, home):
                           'receipt_binding': {'path': receipt['path'], 'sha256': receipt['sha256']},
                           'result_sources': sources, 'handoff': handoff,
                           'review': {'disposition': 'UNREVIEWED', 'reason': '', 'outcomes': None}})
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
             errors.append('accepted draft historical linkage unresolved; preserve and review origin, metadata, receipt and handoff')
     for path in handoffs:
         if path not in resolved:
@@ -414,13 +631,18 @@ def _historical_links(drafts, handoffs, receipts, records, home):
     return links, errors
 
 
-def build_plan(*, home_dir, project_roots=None):
+def build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED):
     """Return private JSON data only; never create a directory or output file."""
     projects = _project_roots({} if project_roots is None else project_roots)
+    origins = _source_project_roots({} if source_project_roots is _OMITTED else source_project_roots)
     home = _absolute(home_dir)
     learning = home / '.agents/learning'
     _absolute(learning)
     inventory, blobs, blockers = _tree(learning / 'projects')
+    partitions = {item['path'] for item in inventory
+                  if PARTITION.fullmatch(item['path']) and item['kind'] == 'directory'}
+    if set(origins) - partitions:
+        raise ValueError('source project mapping requires an inventoried legacy partition')
     # Unknown sibling layouts cannot be mistaken for an empty installation.
     if learning.exists():
         for child in sorted(learning.iterdir(), key=lambda p: p.name):
@@ -518,7 +740,7 @@ def build_plan(*, home_dir, project_roots=None):
         for reference in record['references']:
             if _key(reference['source']) not in identities:
                 blockers.append('missing partition-qualified source reference')
-    links, link_errors = _historical_links(accepted_drafts, handoffs, receipts, records, home)
+    links, link_errors = _historical_links(accepted_drafts, handoffs, receipts, records, home, origins)
     blockers.extend(link_errors)
     collisions = []
     operations = {}
@@ -540,6 +762,7 @@ def build_plan(*, home_dir, project_roots=None):
         if any(i['path'].startswith('.transactions/') for i in destination['inventory']):
             blockers.append('pending destination journal requires reviewed maintenance')
     return {'plan_schema_version': PLAN_VERSION, 'home': str(home), 'project_roots': projects,
+            'source_project_roots': origins,
             'source_inventory': inventory, 'source_revision': _hash(inventory),
             'destinations': destinations, 'records': records, 'receipts': receipts,
             'receipt_collisions': collisions, 'blockers': sorted(set(blockers)),
@@ -597,7 +820,8 @@ def validate_plan(plan, *, home_dir):
     if plan['home'] != str(_absolute(home_dir)):
         raise ValueError('plan home mismatch')
     _project_roots(plan['project_roots'])
-    fresh = build_plan(home_dir=home_dir, project_roots=plan['project_roots'])
+    fresh = build_plan(home_dir=home_dir, project_roots=plan['project_roots'],
+                       source_project_roots=plan['source_project_roots'])
     for field in TOP_FIELDS - {'records', 'receipts', 'destinations', 'historical_links'}:
         if _hash(plan[field]) != _hash(fresh[field]):
             raise ValueError('source inventory or plan contract changed: ' + field)
@@ -747,6 +971,16 @@ def validate_plan(plan, *, home_dir):
         review = link['review']
         _shape(review, {'disposition', 'reason', 'outcomes'}, 'historical link review')
         disposition = review['disposition']
+        if original['link_schema_version'] == PROJECT_LINK_VERSION:
+            if not isinstance(disposition, str) or disposition not in {'UNREVIEWED', 'retained-project', 'held-private'}:
+                raise ValueError('invalid project association disposition')
+            expected = 'retained-project' if original['association'] == 'retained-project-v1' else 'held-private'
+            outcomes = {'association': original['association'],
+                        'result_sources': original['result_sources'], 'publication': 'none'}
+            if (disposition != expected or not isinstance(review['reason'], str) or not review['reason'].strip()
+                    or _hash(review['outcomes']) != _hash(outcomes)):
+                errors.append('project metadata requires specific private retained/held association review without publication')
+            continue
         if not isinstance(disposition, str) or disposition not in {'UNREVIEWED', 'held', 'mapped', 'split'}:
             raise ValueError('invalid historical link disposition')
         receipt = next(r for r in plan['receipts'] if r['identity'] == link['receipt_identity'])
@@ -778,6 +1012,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--home', required=True, help='Explicit private home to inventory; never inferred')
     parser.add_argument('--project', action='append', default=[], metavar='NAME=ROOT', help='Explicit named publication root')
+    parser.add_argument('--source-project', action='append', default=[], metavar='PARTITION=ROOT',
+                        help='Private existing legacy source checkout; not a publication destination or approval')
     commands = parser.add_subparsers(dest='command', required=True)
     build = commands.add_parser('plan', help='Read-only legacy inventory; default UNREVIEWED')
     build.add_argument('--private-json', action='store_true', help='Explicitly emit private plan payload to stdout')
@@ -793,9 +1029,14 @@ def main(argv=None):
                 name, root = item.split('=', 1)
                 if name in projects: raise ValueError('duplicate project mapping')
                 projects[name] = root
-            result = build_plan(home_dir=args.home, project_roots=projects)
+            origins = {}
+            for item in args.source_project:
+                partition, root = item.split('=', 1)
+                if partition in origins: raise ValueError('duplicate source project mapping')
+                origins[partition] = root
+            result = build_plan(home_dir=args.home, project_roots=projects, source_project_roots=origins)
         else:
-            if args.project: raise ValueError('validate uses mappings pinned in the plan')
+            if args.project or args.source_project: raise ValueError('validate uses mappings pinned in the plan')
             raw = _read(_absolute(args.plan_file))
             plan = _json(raw)
             result = validate_plan(plan, home_dir=args.home)
