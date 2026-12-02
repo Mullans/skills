@@ -199,9 +199,28 @@ MAX_DIAGNOSTIC_TAIL_BYTES = 262144
 MAX_DIAGNOSTIC_DECISIONS = 20
 DIAGNOSTIC_RETENTION_DAYS = 30
 DIAGNOSTIC_REASONS = {"emitted", "cooldown", "static_visible", "equivalence", "threshold", "budget"}
+CATALOG_SOURCE_FIELDS = {
+    "source": {"catalog", "canonical_fallback", "none", "unknown"},
+    "catalog_status": {"loaded", "missing", "invalid", "transaction_blocked", "unavailable", "unknown"},
+    "fallback_status": {"loaded", "not_attempted", "transaction_blocked", "failed", "unknown"},
+}
 
 
-def record_retrieval_diagnostics(e, root, *, home, data_dir, host, event, mode, config, active, decisions):
+def unknown_catalog_sources():
+    return {authority: {key: "unknown" for key in CATALOG_SOURCE_FIELDS}
+            for authority in ("project", "local")}
+
+
+def valid_catalog_sources(value):
+    return (isinstance(value, dict) and set(value) == {"project", "local"}
+            and all(isinstance(item, dict) and set(item) == set(CATALOG_SOURCE_FIELDS)
+                    and all(isinstance(item[key], str) and item[key] in allowed
+                            for key, allowed in CATALOG_SOURCE_FIELDS.items())
+                    for item in value.values()))
+
+
+def record_retrieval_diagnostics(e, root, *, home, data_dir, host, event, mode, config, active, decisions,
+                                 catalog_sources=None):
     """Best-effort metadata only; callers also isolate this from hook errors."""
     try:
         counts = Counter(item["reason"] for item in decisions)
@@ -212,7 +231,11 @@ def record_retrieval_diagnostics(e, root, *, home, data_dir, host, event, mode, 
         settings = {key: config[key] for key in ("retrieval_enabled", "cooldown_user_prompts",
                     "max_lessons_per_event", "max_context_characters")}
         settings["score_threshold"] = 25
-        value = {"schema_version": 1, "algorithm_version": 1, "skill_version": e.SKILL_VERSION,
+        catalog_sources = unknown_catalog_sources() if catalog_sources is None else catalog_sources
+        if not valid_catalog_sources(catalog_sources):
+            return
+        value = {"schema_version": 2, "algorithm_version": 1, "skill_version": e.SKILL_VERSION,
+                 "catalog_sources": catalog_sources,
                  "created_at": now(), "host": host, "event": event, "selection_mode": mode,
                  "configuration": settings, "configuration_fingerprint": fingerprint(settings),
                  "catalog_fingerprint": fingerprint(active), "catalog_entries": len(active),
@@ -282,10 +305,15 @@ def retrieval_diagnostics(e, root, *, home=None, data_dir=None, limit=20):
                     value = json.loads(line)
                     # Only our bounded schema is returned. Unknown/corrupt records
                     # are coverage gaps, not data to echo into reflection context.
+                    schema = value.get("schema_version")
+                    if type(schema) is not int or schema not in (1, 2):
+                        raise ValueError("invalid event schema")
+                    extra_fields = {"catalog_sources"} if schema == 2 else set()
                     if (set(value) != {"schema_version", "algorithm_version", "skill_version", "created_at", "host", "event",
                             "selection_mode", "configuration", "configuration_fingerprint", "catalog_fingerprint", "catalog_entries",
-                            "counts", "decisions", "decisions_omitted"}
-                        or value["schema_version"] != 1 or value["algorithm_version"] != 1
+                            "counts", "decisions", "decisions_omitted"} | extra_fields
+                        or (schema == 2 and not valid_catalog_sources(value["catalog_sources"]))
+                        or value["algorithm_version"] != 1
                         or not e.SKILL_VERSION_PATTERN.fullmatch(value["skill_version"])
                         or value["host"] not in {"codex", "claude"}
                         or value["event"] not in {"UserPromptSubmit", "PreToolUse", "SessionStart"}
@@ -303,6 +331,8 @@ def retrieval_diagnostics(e, root, *, home=None, data_dir=None, limit=20):
                     stamp = datetime.fromisoformat(value["created_at"])
                     if stamp < cutoff or stamp > datetime.now(timezone.utc):
                         continue
+                    if schema == 1:
+                        value["catalog_sources"] = unknown_catalog_sources()
                     events.append(value)
                     counts.update(value["counts"])
                 except (ValueError, TypeError, KeyError, AttributeError):
@@ -313,11 +343,14 @@ def retrieval_diagnostics(e, root, *, home=None, data_dir=None, limit=20):
             invalid += 1
     events.sort(key=lambda value: value["created_at"], reverse=True)
     report = {"observed_events": len(events), "decision_counts": dict(sorted(counts.items())),
+              "catalog_source_counts": {authority: dict(sorted(Counter(
+                  value["catalog_sources"][authority]["source"] for value in events).items()))
+                  for authority in ("project", "local")},
               "decisions_omitted": sum(value["decisions_omitted"] for value in events),
               "retention_days": DIAGNOSTIC_RETENTION_DAYS, "bytes_read": bytes_read,
               "tail_truncated": tail_truncated, "invalid_records_or_files": invalid,
               "event_details_omitted": max(0, len(events) - limit),
-              "coverage": "historical engine decisions in retained tails, not current-catalog replay; missing hosts, failed writes, receipt, application, and effectiveness are unknown"}
+              "coverage": "historical engine decisions and source selection in retained tails, not current health or freshness, not current-catalog replay; missing hosts, failed writes, receipt, application, and effectiveness are unknown"}
     if limit:
         report["events"] = events[:limit]
     return report

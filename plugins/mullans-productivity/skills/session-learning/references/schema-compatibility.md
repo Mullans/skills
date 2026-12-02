@@ -14,6 +14,10 @@ The runtime currently writes lesson schema 4 and evidence schema 2. Manifest sch
 
 Stop on missing, invalid, unsupported, or newer schemas, or an invalid/incompatible writing version. Preserve affected records and report the error; do not guess, downgrade, or treat invalid records as migration candidates.
 
+## Retrieval diagnostic compatibility
+
+Retrieval diagnostics now write schema 2 (algorithm version remains 1). Read-only inspection accepts the exact schema-1 event whitelist and schema 2 with the additional required `catalog_sources` field. Both retain existing configuration/catalog fingerprint semantics. Old records need no migration: counts/events remain visible, with source selection explicitly `unknown` in memory only. Unknown event schemas or malformed/new metadata are counted as coverage gaps and never echoed; historical files are not rewritten. See [configuration-and-activity.md](configuration-and-activity.md) for the finite source/status fields and selection limits. This compatibility is independent of lesson/evidence migration.
+
 ## Optional migration
 
 Supported older records normalize in memory and remain usable. `audit` lists them as `migration_candidates`, not validation errors.

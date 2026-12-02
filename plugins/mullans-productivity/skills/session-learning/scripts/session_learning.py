@@ -2957,17 +2957,27 @@ def _event_scoring_view(
 
 
 def _load_retrieval_catalog(
-    store: Path, authority: str, *, report_errors: bool = False
+    store: Path, authority: str, *, report_errors: bool = False,
+    source_status: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    # Observe only checks already required for selection; never inspect freshness.
     transaction_root = store / ".transactions"
     try:
         if transaction_root.is_dir() and any(transaction_root.iterdir()):
+            if source_status is not None:
+                source_status["catalog_status"] = "transaction_blocked"
             return []
     except OSError:
+        if source_status is not None:
+            source_status["catalog_status"] = "unavailable"
         return []
     path = store / "retrieval.json"
+    if source_status is not None:
+        source_status["catalog_status"] = "invalid"
     try:
         if not path.is_file():
+            if source_status is not None:
+                source_status["catalog_status"] = "missing"
             return []
         if path.stat().st_size > MAX_RETRIEVAL_BYTES:
             if report_errors:
@@ -3025,6 +3035,8 @@ def _load_retrieval_catalog(
                 "invalid_catalog", "Retrieval catalog is not canonical.", path=path
             )
         return []
+    if source_status is not None:
+        source_status.update(source="catalog", catalog_status="loaded")
     return lessons
 
 
@@ -3297,12 +3309,18 @@ def _handle_hook_event_unlocked(
         )
         text, _, _, event_paths = scoring_view
     active: list[dict[str, Any]] = []
+    catalog_sources = {} if config["retrieval_diagnostics_enabled"] else None
     for authority in ("project", "local"):
         store = store_path(root, authority=authority, home_dir=home)
+        source_status = None
+        if catalog_sources is not None:
+            source_status = {"source": "none", "catalog_status": "unknown", "fallback_status": "not_attempted"}
+            catalog_sources[authority] = source_status
         catalog_unavailable = False
         try:
             loaded = _load_retrieval_catalog(
                 store, authority, report_errors=True,
+                **({"source_status": source_status} if source_status is not None else {}),
             )
         except Exception as exc:
             loaded = []
@@ -3315,21 +3333,26 @@ def _handle_hook_event_unlocked(
                 home=home,
                 operation=f"load_{authority}_retrieval_catalog",
             )
-        if (
-            (catalog_unavailable or not (store / "retrieval.json").is_file())
-            and not (store / ".transactions").exists()
-        ):
-            try:
-                loaded = _catalog_from_canonical_lessons(store, authority, root)
-            except Exception as exc:
-                _record_hook_error(
-                    exc,
-                    payload=payload,
-                    root=root,
-                    data_dir=data_path,
-                    home=home,
-                    operation=f"fallback_{authority}_retrieval_catalog",
-                )
+        if catalog_unavailable or not (store / "retrieval.json").is_file():
+            if (store / ".transactions").exists():
+                if source_status is not None:
+                    source_status["fallback_status"] = "transaction_blocked"
+            else:
+                try:
+                    loaded = _catalog_from_canonical_lessons(store, authority, root)
+                    if source_status is not None:
+                        source_status.update(source="canonical_fallback", fallback_status="loaded")
+                except Exception as exc:
+                    if source_status is not None:
+                        source_status["fallback_status"] = "failed"
+                    _record_hook_error(
+                        exc,
+                        payload=payload,
+                        root=root,
+                        data_dir=data_path,
+                        home=home,
+                        operation=f"fallback_{authority}_retrieval_catalog",
+                    )
         active.extend(loaded)
     by_identity = {
         f"{item.get('authority')}:{item.get('id')}": item for item in active
@@ -3433,7 +3456,7 @@ def _handle_hook_event_unlocked(
             _extensions().record_retrieval_diagnostics(
                 _extension_engine(), root, home=home, data_dir=data_path, host=host,
                 event=event_name, mode="replay" if bypass_cooldown else "scored", config=config,
-                active=active, decisions=decisions,
+                active=active, decisions=decisions, catalog_sources=catalog_sources,
             )
         except Exception:
             pass  # Diagnostic failure must never suppress output or recursively report itself.
