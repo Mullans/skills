@@ -33,6 +33,20 @@ Canonical and derived paths:
 - `.session-learning/index.md`
 - `.session-learning/retrieval.json`
 
+## Read-only legacy classification plans
+
+For nonempty legacy installations, the separate helper currently supports **plan and validate only**:
+
+```sh
+python <skill-root>/scripts/session_learning_user_store_migrate.py --home <private-home> plan --private-json
+python <skill-root>/scripts/session_learning_user_store_migrate.py --home <private-home> --project reviewed-name=<project-root> plan --private-json
+python <skill-root>/scripts/session_learning_user_store_migrate.py --home <private-home> validate <private-reviewed-plan.json>
+```
+
+Plan stdout contains private records; capture it only in a user-selected private location, never in a repository, shared report, or project canonical store. Nothing is written automatically. All classifications default to `UNREVIEWED`; legacy `local` does not establish that guidance is general. Review each disposition, reason, full target payload and partition-qualified graph mapping. Project publication needs a named root and explicit per-target `publish_approved: true`; sanitize private content before approving it. Hold/defer preserves source records without publication. Duplicate targets require both identical normalized original content and explicitly retained identical approved payloads; substituting the retained payload cannot conceal differing source content. Against an existing destination, the normalized source must itself equal the retained destination record. Differing content needs explicit ID/graph remapping or hold/defer; D1 provides no semantic reconciliation API. ID/equivalence collisions never authorize overwrites or usage-count addition. Approved lessons must remain compatible with the installed skill major; validation does not upgrade or rewrite the approved payload.
+
+Validation rechecks full source inventory and destination/context snapshots. Exit 0 means structurally complete, **not human approval or migration authorization**; incomplete/invalid plans exit 2. The summary reports a canonical JSON `plan_sha256` and exact input-byte `plan_file_sha256`; any eventual migration authorization must name the exact reviewed file digest separately. Pending journals, unresolved acceptance handoffs/accepted drafts, unknown layouts and unsupported new projection surfaces remain blocked for separate reviewed maintenance. Original partition-qualified receipts remain private immutable provenance, never normal replay receipts. There is no apply/resume/rollback command or readiness publication in this helper.
+
 ## Choose delivery
 
 | Mode | Purpose |

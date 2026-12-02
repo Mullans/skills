@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Read-only, private legacy inventory and reviewed classification plans.
+
+No initializer, recovery, application or receipt writer lives in this module.
+Plan validity is not human authorization. All IO roots are explicit.
+"""
+from __future__ import annotations
+
+import argparse
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+import session_learning as engine
+
+PLAN_VERSION = 1
+COMPLETION_NAMESPACE = 'session-learning-import-completion-v1'
+PARTITION = re.compile(r'[0-9a-f]{16}')
+CANONICAL = {'lessons': 'lesson', 'evidence': 'evidence', 'cases': 'case'}
+TOP_FIELDS = {'plan_schema_version', 'home', 'project_roots', 'source_inventory',
+              'source_revision', 'destinations', 'records', 'receipts', 'receipt_collisions',
+              'blockers', 'completion_namespace'}
+RECORD_FIELDS = {'source', 'path', 'record', 'references', 'review'}
+REVIEW_FIELDS = {'disposition', 'reason', 'targets'}
+TARGET_FIELDS = {'destination', 'id', 'payload', 'publish_approved'}
+
+
+def _hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+
+
+def _absolute(path):
+    path = Path(os.path.abspath(os.fspath(path)))
+    for item in reversed((path, *path.parents)):
+        if item.is_symlink():
+            raise ValueError('symlink root or ancestor refused')
+    return path
+
+
+def _read(path):
+    """Do not follow a final symlink, including a swapped-in link."""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o444:
+            raise ValueError('unreadable or nonregular file')
+        return stream.read()
+
+
+def _tree(root):
+    """Inventory every entry, even malformed/non-JSON/empty/unknown entries."""
+    inventory, blobs, errors = [], {}, []
+    def walk(path, relative):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if not relative:
+                inventory.append({'path': '.', 'kind': 'absent'})
+                return
+            errors.append('inventory changed during read')
+            return
+        except OSError:
+            errors.append('unreadable inventory entry')
+            return
+        name = relative or '.'
+        if stat.S_ISLNK(info.st_mode):
+            inventory.append({'path': name, 'kind': 'symlink'})
+            errors.append('symlink inventory entry')
+        elif stat.S_ISDIR(info.st_mode):
+            inventory.append({'path': name, 'kind': 'directory'})
+            if not info.st_mode & 0o444 or not info.st_mode & 0o111:
+                errors.append('unreadable inventory directory')
+                return
+            try:
+                children = sorted(path.iterdir(), key=lambda p: p.name)
+            except OSError:
+                errors.append('unreadable inventory directory')
+                return
+            for child in children:
+                walk(child, f'{relative}/{child.name}'.lstrip('/'))
+        elif stat.S_ISREG(info.st_mode):
+            try:
+                raw = _read(path)
+            except (OSError, ValueError):
+                inventory.append({'path': name, 'kind': 'unreadable'})
+                errors.append('unreadable inventory file')
+                return
+            inventory.append({'path': name, 'kind': 'file', 'sha256': hashlib.sha256(raw).hexdigest()})
+            blobs[name] = raw
+        else:
+            inventory.append({'path': name, 'kind': 'special'})
+            errors.append('nonregular inventory entry')
+    walk(root, '')
+    return inventory, blobs, errors
+
+
+def _json(raw):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError('duplicate JSON key')
+            result[key] = value
+        return result
+    def constant(_):
+        raise ValueError('nonfinite JSON')
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def _source(partition, kind, identifier):
+    return {'partition': partition, 'type': kind, 'id': identifier}
+
+
+def _key(source):
+    return (source['partition'], source['type'], source['id'])
+
+
+def _references(record, partition):
+    """Trace actual canonical schema fields, never substring/ID-name guessing."""
+    refs = []
+    def add(field, kind, identifier):
+        refs.append({'field': field, 'source': _source(partition, kind, identifier)})
+    if record['record_type'] == 'lesson':
+        for item in record['provenance']:
+            add('provenance', 'evidence', item['evidence_id'])
+        for field in ('supersedes', 'related'):
+            for identifier in record['relationships'][field]:
+                add('relationships.' + field, 'lesson', identifier)
+        for field in ('conflict_targets', 'conflict_history'):
+            for identifier in record[field]:
+                add(field, 'lesson', identifier)
+    elif record['record_type'] == 'case':
+        for identifier in record['lesson_ids']:
+            add('lesson_ids', 'lesson', identifier)
+    return refs
+
+
+def _record_errors(record, path, root, home):
+    kind = record.get('record_type')
+    common = {'schema_version', 'record_type', 'id'}
+    fields = {
+        'lesson': common | {'version', 'authority', 'equivalence_key', 'conflict_targets',
+            'conflict_history', 'title', 'statement', 'kind', 'status', 'scope', 'triggers',
+            'anti_pattern', 'safe_path', 'exceptions', 'provenance', 'relationships', 'usage',
+            'timestamps', 'delivery'},
+        'evidence': common | {'authority', 'session_id', 'signal', 'situation', 'attempted_behavior',
+            'feedback', 'corrected_behavior', 'outcome', 'created_at', 'source', 'behavior_delta'},
+        'case': common | {'lesson_ids', 'situation', 'trap', 'expected', 'created_at'},
+    }
+    if kind not in fields or set(record) - fields[kind]:
+        return ['unknown canonical fields require compatibility review']
+    if type(record.get('schema_version')) is not int:
+        return ['invalid canonical schema version']
+    if kind == 'lesson':
+        for field, allowed in (
+            ('scope', {'type', 'paths'}), ('relationships', {'supersedes', 'related'}),
+            ('timestamps', {'created_at', 'updated_at'}),
+            ('delivery', {'mode', 'host', 'path', 'instruction_path', 'enforcement_target'}),
+            ('usage', {'eligible_sessions', 'confirmations', 'violations', 'repeat_corrections',
+                       'last_eligible_at', 'last_confirmed_at', 'last_violated_at'})):
+            if not isinstance(record.get(field), dict) or set(record[field]) != allowed:
+                return ['unknown or invalid nested canonical fields']
+        if not isinstance(record.get('provenance'), list) or any(
+                not isinstance(p, dict) or set(p) != {'evidence_id', 'signal'} for p in record['provenance']):
+            return ['unknown provenance fields']
+        # Reuse installed-major compatibility, but never replace approved bytes
+        # with the upgrader's returned (possibly transformed) payload.
+        engine.upgrade_lesson_record(record, authority=record.get('authority'))
+        return engine._validate_current_lesson_record(record, path, root, check_projections=False)
+    if kind == 'evidence':
+        if record.get('signal') != 'recovery_pair' and set(record) & {'source', 'behavior_delta'}:
+            return ['unexpected historical fields']
+        return engine._validate_evidence_record(record, path, project_root=root, home_dir=home)
+    if kind == 'case':
+        return engine._validate_case_record(record, path)
+    return ['unsupported record type']
+
+
+def _normalize(record, kind, authority='local'):
+    if not isinstance(record, dict):
+        raise ValueError('canonical object required')
+    if kind == 'lesson':
+        record = engine.upgrade_lesson_record(record, authority=authority)
+    elif kind == 'evidence':
+        record = engine.upgrade_evidence_record(record, authority=authority)
+    if record.get('record_type') != kind:
+        raise ValueError('canonical type mismatch')
+    return record
+
+
+def _receipt(raw, filename):
+    value = _json(raw)
+    if (not isinstance(value, dict) or set(value) != {'schema_version', 'operation_id', 'manifest_fingerprint', 'resulting_ids'}
+            or type(value['schema_version']) is not int or value['schema_version'] != 1
+            or value['operation_id'] + '.json' != filename
+            or not engine.ID_PATTERN.fullmatch(value['operation_id'])
+            or not re.fullmatch(r'[0-9a-f]{64}', value['manifest_fingerprint'])
+            or not isinstance(value['resulting_ids'], list) or not value['resulting_ids']
+            or any(not isinstance(i, str) or not engine.ID_PATTERN.fullmatch(i) for i in value['resulting_ids'])
+            or len(value['resulting_ids']) != len(set(value['resulting_ids']))):
+        raise ValueError('invalid receipt')
+    return value
+
+
+def _destination(root, store):
+    _absolute(store.parent)
+    inventory, blobs, errors = _tree(store)
+    for entry in inventory:
+        if entry['path'] == '.':
+            if entry['kind'] not in {'directory', 'absent'}:
+                errors.append('invalid destination root layout')
+            continue
+        parts = entry['path'].split('/')
+        top = parts[0]
+        if top in {*CANONICAL, 'receipts', '.transactions'}:
+            if len(parts) == 1 and entry['kind'] != 'directory':
+                errors.append('invalid destination canonical directory')
+            elif len(parts) > 1 and (top == '.transactions' or len(parts) != 2
+                                   or entry['kind'] != 'file' or not parts[-1].endswith('.json')):
+                errors.append('invalid or pending destination canonical layout')
+        elif len(parts) != 1 or top not in {'index.md', 'retrieval.json', engine.USER_STORE_MARKER} or entry['kind'] != 'file':
+            errors.append('unknown or interrupted destination layout')
+        elif top == engine.USER_STORE_MARKER:
+            try:
+                marker = _json(blobs[entry['path']])
+                if marker != engine.USER_STORE_READY or type(marker.get('schema_version')) is not int:
+                    raise ValueError('invalid readiness')
+            except (ValueError, KeyError, AttributeError):
+                errors.append('invalid destination readiness marker')
+    surfaces = {'AGENTS.md', 'CLAUDE.md'}
+    for name, raw in blobs.items():
+        if not name.startswith('lessons/'):
+            continue
+        try:
+            delivery = _json(raw).get('delivery', {})
+            for key in ('path', 'instruction_path', 'enforcement_target'):
+                value = delivery.get(key)
+                if isinstance(value, str):
+                    if Path(value).is_absolute() or '..' in Path(value).parts:
+                        errors.append('unsafe destination projection context')
+                    else:
+                        surfaces.add(value)
+        except (ValueError, AttributeError):
+            errors.append('invalid destination projection metadata')
+    context = []
+    for name in sorted(surfaces):
+        path = root / name
+        if path.exists() or path.is_symlink():
+            context.append([name, hashlib.sha256(_read(_absolute(path))).hexdigest()])
+        else:
+            context.append([name, None])
+    return {'root': str(root), 'store': str(store), 'inventory': inventory,
+            'revision': _hash(inventory), 'context_sha256': _hash(context),
+            'context_surfaces': context, 'blockers': errors}, blobs
+
+
+def _project_roots(project_roots):
+    if not isinstance(project_roots, dict):
+        raise ValueError('project roots must be a named mapping')
+    projects = {}
+    for name, root in project_roots.items():
+        if not isinstance(name, str) or not engine.ID_PATTERN.fullmatch(name) or name == 'user':
+            raise ValueError('invalid named project destination')
+        if (not isinstance(root, (str, os.PathLike)) or not isinstance(os.fspath(root), str)
+                or not os.fspath(root).strip()):
+            raise ValueError('invalid project root value')
+        projects[name] = str(_absolute(root))
+    if len(set(projects.values())) != len(projects):
+        raise ValueError('duplicate project roots')
+    return projects
+
+
+def build_plan(*, home_dir, project_roots=None):
+    """Return private JSON data only; never create a directory or output file."""
+    projects = _project_roots({} if project_roots is None else project_roots)
+    home = _absolute(home_dir)
+    learning = home / '.agents/learning'
+    _absolute(learning)
+    inventory, blobs, blockers = _tree(learning / 'projects')
+    # Unknown sibling layouts cannot be mistaken for an empty installation.
+    if learning.exists():
+        for child in sorted(learning.iterdir(), key=lambda p: p.name):
+            if child.name not in {'projects', 'user'}:
+                blockers.append('unknown learning layout')
+    destinations = {}
+    destinations['user'], _ = _destination(home, learning / 'user')
+    for name, root in projects.items():
+        destinations[name], _ = _destination(Path(root), Path(root) / '.session-learning')
+    if len({d['store'] for d in destinations.values()}) != len(destinations):
+        raise ValueError('destination aliases')
+    records, receipts = [], []
+    for item in inventory:
+        parts = item['path'].split('/')
+        if item['path'] == '.':
+            if item['kind'] not in {'directory', 'absent'}:
+                blockers.append('invalid source root layout')
+            continue
+        if not PARTITION.fullmatch(parts[0]):
+            blockers.append('unknown partition layout')
+            continue
+        if len(parts) == 1:
+            if item['kind'] != 'directory': blockers.append('invalid partition layout')
+            continue
+        category = parts[1]
+        if category not in {*CANONICAL, 'receipts', '.transactions', 'staging', 'index.md', 'retrieval.json'}:
+            blockers.append('unknown partition entry')
+            continue
+        if category in {'index.md', 'retrieval.json'}:
+            if len(parts) != 2 or item['kind'] != 'file': blockers.append('invalid derived entry')
+            continue
+        if len(parts) == 2:
+            if item['kind'] != 'directory': blockers.append('invalid record directory layout')
+            continue
+        if category == '.transactions':
+            blockers.append('pending canonical journal requires reviewed maintenance')
+            continue
+        if category == 'staging':
+            sub = parts[2]
+            if sub == 'acceptance':
+                if len(parts) > 3 or item['kind'] != 'directory':
+                    blockers.append('unresolved acceptance handoff requires reviewed maintenance')
+            elif sub in {'drafts', 'activity'}:
+                if len(parts) == 3:
+                    if item['kind'] != 'directory': blockers.append('invalid staging directory')
+                elif len(parts) != 4 or item['kind'] != 'file':
+                    blockers.append('invalid staging entry')
+                elif sub == 'drafts':
+                    try:
+                        draft = _json(blobs[item['path']])
+                        engine._extensions().validate_draft_record(engine, draft, Path(parts[-1]).stem)
+                        if draft.get('accepted') is not None or draft.get('disposition') == 'accepted':
+                            blockers.append('accepted draft historical linkage requires reviewed maintenance')
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        blockers.append('invalid staged draft')
+            elif sub in {'configuration-owner.json', 'backlog-warning.json'} and len(parts) == 3 and item['kind'] == 'file':
+                try: _json(blobs[item['path']])
+                except (ValueError, KeyError): blockers.append('invalid staging metadata')
+            else:
+                blockers.append('unknown staging layout')
+            continue
+        if len(parts) != 3 or item['kind'] != 'file' or not parts[-1].endswith('.json'):
+            blockers.append('invalid canonical file layout')
+            continue
+        try:
+            if category == 'receipts':
+                receipt = _receipt(blobs[item['path']], parts[-1])
+                receipts.append({'identity': {'partition': parts[0], 'operation_id': receipt['operation_id'],
+                                              'manifest_fingerprint': receipt['manifest_fingerprint']},
+                                 'path': item['path'], 'sha256': item['sha256'], 'original': receipt,
+                                 'review': {'reason': '', 'outcomes': None}})
+            else:
+                record = _normalize(_json(blobs[item['path']]), CANONICAL[category])
+                if _record_errors(record, Path(parts[-1]), home, home):
+                    raise ValueError('invalid canonical record')
+                if record.get('authority', 'local') != 'local':
+                    raise ValueError('legacy authority mismatch')
+                source = {**_source(parts[0], CANONICAL[category], record['id']), 'sha256': item['sha256']}
+                records.append({'source': source, 'path': item['path'], 'record': record,
+                                'references': _references(record, parts[0]),
+                                'review': {'disposition': 'UNREVIEWED', 'reason': '', 'targets': []}})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            blockers.append('invalid canonical record or receipt')
+    identities = [_key(r['source']) for r in records]
+    if len(identities) != len(set(identities)):
+        blockers.append('duplicate source identity')
+    for record in records:
+        for reference in record['references']:
+            if _key(reference['source']) not in identities:
+                blockers.append('missing partition-qualified source reference')
+    collisions = []
+    operations = {}
+    for receipt in receipts:
+        operation = receipt['identity']['operation_id']
+        operations.setdefault(operation, []).append(receipt['identity'])
+    for name, destination in destinations.items():
+        _, dest_blobs, _ = _tree(Path(destination['store']))
+        for path, raw in dest_blobs.items():
+            if path.startswith('receipts/'):
+                try:
+                    value = _receipt(raw, Path(path).name)
+                    operations.setdefault(value['operation_id'], []).append({'destination': name, **value})
+                except (ValueError, TypeError, KeyError):
+                    blockers.append('invalid destination receipt')
+    collisions = [{'operation_id': op, 'identities': ids} for op, ids in sorted(operations.items()) if len(ids) > 1]
+    for destination in destinations.values():
+        blockers.extend(destination['blockers'])
+        if any(i['path'].startswith('.transactions/') for i in destination['inventory']):
+            blockers.append('pending destination journal requires reviewed maintenance')
+    return {'plan_schema_version': PLAN_VERSION, 'home': str(home), 'project_roots': projects,
+            'source_inventory': inventory, 'source_revision': _hash(inventory),
+            'destinations': destinations, 'records': records, 'receipts': receipts,
+            'receipt_collisions': collisions, 'blockers': sorted(set(blockers)),
+            'completion_namespace': COMPLETION_NAMESPACE}
+
+
+def _shape(value, fields, label):
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ValueError('invalid ' + label + ' fields')
+
+
+def _graph_errors(records):
+    errors = []
+    by_key = {(r['record_type'], r['id']): r for r in records}
+    lessons = [r for r in records if r['record_type'] == 'lesson']
+    evidence = [r for r in records if r['record_type'] == 'evidence']
+    for record in records:
+        for ref in _references(record, ''):
+            target = by_key.get((ref['source']['type'], ref['source']['id']))
+            if target is None:
+                errors.append('destination graph closure missing')
+        if record['record_type'] == 'lesson':
+            for p in record['provenance']:
+                target = by_key.get(('evidence', p['evidence_id']))
+                if target and p['signal'] != target['signal']:
+                    errors.append('provenance signal mismatch')
+    for lesson in lessons:
+        for identifier in lesson['relationships']['supersedes']:
+            target = by_key.get(('lesson', identifier))
+            if lesson['status'] != 'active' or (target and target['status'] != 'superseded'):
+                errors.append('supersession requires active replacement and superseded target')
+    try:
+        engine._validate_proposed_state(lessons)
+    except ValueError:
+        errors.append('invalid destination conflict or supersession graph')
+    active_keys = [r['equivalence_key'] for r in lessons if r['status'] == 'active' and r['equivalence_key'] is not None]
+    if len(active_keys) != len(set(active_keys)):
+        errors.append('equivalence semantic reconciliation required')
+    fingerprints = [r['source']['source_fingerprint'] for r in evidence if r['signal'] == 'recovery_pair']
+    if len(fingerprints) != len(set(fingerprints)):
+        errors.append('recovery fingerprint reconciliation required')
+    return errors
+
+
+def validate_plan(plan, *, home_dir):
+    """Reinventory current sources/destinations; return complete or safe blockers.
+
+    Malformed plans and drift raise ValueError. Incomplete review is not malformed.
+    Successful validation never authorizes execution or proves a human reviewed it.
+    """
+    _shape(plan, TOP_FIELDS, 'plan')
+    if type(plan['plan_schema_version']) is not int or plan['plan_schema_version'] != PLAN_VERSION:
+        raise ValueError('unsupported plan version')
+    if plan['home'] != str(_absolute(home_dir)):
+        raise ValueError('plan home mismatch')
+    _project_roots(plan['project_roots'])
+    fresh = build_plan(home_dir=home_dir, project_roots=plan['project_roots'])
+    for field in TOP_FIELDS - {'records', 'receipts', 'destinations'}:
+        if _hash(plan[field]) != _hash(fresh[field]):
+            raise ValueError('source inventory or plan contract changed: ' + field)
+    if _hash(plan['destinations']) != _hash(fresh['destinations']):
+        raise ValueError('destination revision or context changed')
+    if not isinstance(plan['records'], list) or len(plan['records']) != len(fresh['records']):
+        raise ValueError('incomplete source record inventory')
+    errors = list(plan['blockers'])
+    mappings, writes, duplicates, retained_sources = {}, {}, [], {}
+    for record, original in zip(plan['records'], fresh['records']):
+        _shape(record, RECORD_FIELDS, 'record')
+        if _hash({k: v for k, v in record.items() if k != 'review'}) != _hash({k: v for k, v in original.items() if k != 'review'}):
+            raise ValueError('source record or graph changed')
+        review = record['review']
+        _shape(review, REVIEW_FIELDS, 'review')
+        disposition = review['disposition']
+        if not isinstance(disposition, str) or disposition not in {'UNREVIEWED', 'general', 'project', 'hold', 'duplicate', 'defer'}:
+            raise ValueError('unknown disposition')
+        if not isinstance(review['reason'], str) or not isinstance(review['targets'], list):
+            raise ValueError('invalid review reason or targets')
+        if disposition == 'UNREVIEWED' or not review['reason'].strip():
+            errors.append('explicit reviewed disposition and reason required')
+        if disposition in {'UNREVIEWED', 'hold', 'defer'}:
+            if review['targets']: raise ValueError('held source cannot publish')
+            mappings[_key(record['source'])] = []
+            continue
+        if not review['targets']:
+            errors.append('publication requires explicit target mapping')
+        mapped = []
+        for target in review['targets']:
+            _shape(target, TARGET_FIELDS, 'target')
+            destination, identifier, payload = target['destination'], target['id'], target['payload']
+            if not isinstance(destination, str) or destination not in plan['destinations'] or not isinstance(identifier, str) or not engine.ID_PATTERN.fullmatch(identifier):
+                raise ValueError('invalid named target mapping')
+            if type(target['publish_approved']) is not bool or not isinstance(payload, dict):
+                raise ValueError('invalid publication approval or payload')
+            if disposition == 'general' and destination != 'user':
+                errors.append('general requires user destination')
+            if destination != 'user' and not target['publish_approved']:
+                errors.append('project publication requires explicit approval')
+            if disposition == 'project' and destination == 'user':
+                errors.append('project requires named project root')
+            authority = 'local' if destination == 'user' else 'project'
+            path = Path(identifier + '.json')
+            try:
+                invalid = (payload.get('id') != identifier or payload.get('record_type') != record['source']['type']
+                           or (payload.get('authority', authority) != authority)
+                           or _record_errors(payload, path, Path(plan['destinations'][destination]['root']), Path(plan['home'])))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                invalid = True
+            if invalid:
+                errors.append('invalid approved canonical payload')
+                continue
+            if payload.get('record_type') == 'lesson' and destination != 'user':
+                pinned_surfaces = {name for name, _ in plan['destinations'][destination]['context_surfaces']}
+                if any(isinstance(payload['delivery'].get(field), str)
+                       and payload['delivery'][field] not in pinned_surfaces
+                       for field in ('path', 'instruction_path', 'enforcement_target')):
+                    errors.append('publication requires pinned projection context; separate review needed for new surfaces')
+            if payload.get('usage') != record['record'].get('usage'):
+                errors.append('usage history must not be silently combined or changed')
+            if set(payload) != set(record['record']):
+                errors.append('canonical field additions/removals require separate compatibility review')
+            mapped.append((destination, identifier, payload))
+            key = (destination, record['source']['type'], identifier)
+            if disposition == 'duplicate':
+                duplicates.append((key, payload, record['record']))
+            elif key in writes:
+                errors.append('target ID collision requires explicit duplicate or remap')
+            else:
+                writes[key] = payload
+                retained_sources[key] = record['record']
+        mappings[_key(record['source'])] = mapped
+    # Every graph edge must be preserved under the partition-qualified target map.
+    for record in plan['records']:
+        for destination, _, payload in mappings.get(_key(record['source']), []):
+            expected = []
+            for ref in record['references']:
+                candidates = [(d, i, p) for d, i, p in mappings.get(_key(ref['source']), []) if d == destination]
+                if len(candidates) != 1:
+                    errors.append('partition-qualified graph closure requires one target per edge')
+                else:
+                    expected.append((ref['field'], ref['source']['type'], candidates[0][1]))
+            actual = [(r['field'], r['source']['type'], r['source']['id']) for r in _references(payload, '')]
+            if actual != expected:
+                errors.append('approved payload does not preserve whole graph remapping')
+    prospective = {name: {} for name in plan['destinations']}
+    for name, destination in plan['destinations'].items():
+        _, blobs, _ = _tree(Path(destination['store']))
+        for path, raw in blobs.items():
+            parts = path.split('/')
+            if parts[0] not in CANONICAL: continue
+            try:
+                authority = 'local' if name == 'user' else 'project'
+                record = _normalize(_json(raw), CANONICAL[parts[0]], authority)
+                if record.get('authority', authority) != authority:
+                    raise ValueError('destination authority mismatch')
+                if _record_errors(record, Path(parts[-1]), Path(destination['root']), Path(plan['home'])):
+                    raise ValueError('invalid destination')
+                prospective[name][(record['record_type'], record['id'])] = record
+                retained_sources[(name, record['record_type'], record['id'])] = record
+            except (ValueError, KeyError, TypeError, AttributeError):
+                errors.append('invalid existing destination canonical record')
+    for (name, kind, identifier), payload in writes.items():
+        if (kind, identifier) in prospective[name]:
+            errors.append('existing destination ID collision requires explicit duplicate')
+        else:
+            prospective[name][(kind, identifier)] = payload
+    for (name, kind, identifier), payload, source_record in duplicates:
+        retained = retained_sources.get((name, kind, identifier))
+        if retained is not None and _hash(source_record) != _hash(retained):
+            errors.append('duplicate has differing normalized content; explicit remap or hold/defer required')
+        if prospective[name].get((kind, identifier)) != payload:
+            errors.append('duplicate requires exact explicitly retained payload; explicit remap or hold/defer required')
+    for records in prospective.values():
+        ids = [identifier for _, identifier in records]
+        if len(ids) != len(set(ids)):
+            errors.append('cross-type destination ID collision')
+        errors.extend(_graph_errors(list(records.values())))
+    if not isinstance(plan['receipts'], list) or len(plan['receipts']) != len(fresh['receipts']):
+        raise ValueError('incomplete receipt inventory')
+    for receipt, original in zip(plan['receipts'], fresh['receipts']):
+        _shape(receipt, set(original), 'receipt provenance')
+        if _hash({k: v for k, v in receipt.items() if k != 'review'}) != _hash({k: v for k, v in original.items() if k != 'review'}):
+            raise ValueError('immutable source receipt changed')
+        review = receipt['review']
+        _shape(review, {'reason', 'outcomes'}, 'receipt review')
+        expected = []
+        for identifier in receipt['original']['resulting_ids']:
+            source_records = [r for r in plan['records'] if r['source']['partition'] == receipt['identity']['partition'] and r['source']['id'] == identifier]
+            if len(source_records) != 1:
+                errors.append('receipt historical result is unresolved')
+                continue
+            r = source_records[0]
+            expected.append({'source': r['source'], 'disposition': r['review']['disposition'],
+                             'targets': [{'destination': d, 'id': i} for d, i, _ in mappings.get(_key(r['source']), [])]})
+        if not isinstance(review['reason'], str) or not review['reason'].strip() or _hash(review['outcomes']) != _hash(expected):
+            errors.append('receipt requires explicit partition-qualified historical outcomes and collision review')
+    return {'plan_schema_version': PLAN_VERSION, 'complete': not errors,
+            'plan_sha256': _hash(plan), 'errors': sorted(set(errors)),
+            'authorization': 'not-granted', 'completion_namespace': COMPLETION_NAMESPACE}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--home', required=True, help='Explicit private home to inventory; never inferred')
+    parser.add_argument('--project', action='append', default=[], metavar='NAME=ROOT', help='Explicit named publication root')
+    commands = parser.add_subparsers(dest='command', required=True)
+    build = commands.add_parser('plan', help='Read-only legacy inventory; default UNREVIEWED')
+    build.add_argument('--private-json', action='store_true', help='Explicitly emit private plan payload to stdout')
+    validate = commands.add_parser('validate', help='Recheck exact inventory, mappings and graph without applying')
+    validate.add_argument('plan_file', help='Private reviewed JSON plan')
+    args = parser.parse_args(argv)
+    try:
+        if args.command == 'plan':
+            if not args.private_json:
+                raise ValueError('private JSON output requires --private-json; no output file is created')
+            projects = {}
+            for item in args.project:
+                name, root = item.split('=', 1)
+                if name in projects: raise ValueError('duplicate project mapping')
+                projects[name] = root
+            result = build_plan(home_dir=args.home, project_roots=projects)
+        else:
+            if args.project: raise ValueError('validate uses mappings pinned in the plan')
+            raw = _read(_absolute(args.plan_file))
+            plan = _json(raw)
+            result = validate_plan(plan, home_dir=args.home)
+            result['plan_file_sha256'] = hashlib.sha256(raw).hexdigest()
+        print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))
+        return 0 if args.command == 'plan' or result['complete'] else 2
+    except (ValueError, OSError, TypeError, KeyError):
+        # Never echo private paths, record text, or exception payloads.
+        print('Migration plan refused: malformed input, changed state, or unreadable layout; preserve and review privately.', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
