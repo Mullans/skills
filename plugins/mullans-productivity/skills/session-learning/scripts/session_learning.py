@@ -3737,6 +3737,7 @@ def _validate_delivery(
     label: str,
     authority: str = "project",
     *, check_projections: bool = True,
+    surfaces: dict[Path, bytes] | None = None,
 ) -> list[str]:
     if not isinstance(value, dict):
         return [f"{label}: delivery must be an object"]
@@ -3779,7 +3780,9 @@ def _validate_delivery(
     if check_projections and authority == "project" and status != "active":
         for instruction in (root / "AGENTS.md", root / "CLAUDE.md"):
             try:
-                content = instruction.read_text(encoding="utf-8")
+                content = (surfaces[instruction].decode("utf-8")
+                           if surfaces is not None and instruction in surfaces
+                           else instruction.read_text(encoding="utf-8"))
             except OSError:
                 continue
             if marker in content:
@@ -3796,7 +3799,9 @@ def _validate_delivery(
         if check_projections and authority == "project" and isinstance(instruction_path, str) and not errors:
             pointer = root / instruction_path
             try:
-                content = pointer.read_text(encoding="utf-8")
+                content = (surfaces[pointer].decode("utf-8")
+                           if surfaces is not None and pointer in surfaces
+                           else pointer.read_text(encoding="utf-8"))
             except OSError:
                 errors.append(f"{label}: dynamic index pointer is missing at {instruction_path}")
             else:
@@ -3849,6 +3854,7 @@ def _validate_delivery(
 
 def _validate_current_lesson_record(
     record: dict[str, Any], path: Path, root: Path, *, check_projections: bool = True,
+    surfaces: dict[Path, bytes] | None = None,
 ) -> list[str]:
     label = str(path)
     errors = _require_fields(
@@ -3977,7 +3983,7 @@ def _validate_current_lesson_record(
             record.get("id"),
             label,
             str(authority),
-            check_projections=check_projections,
+            check_projections=check_projections, surfaces=surfaces,
         )
     )
     return errors
@@ -4210,6 +4216,27 @@ def validate_store(
     if not store.exists():
         return []
 
+    return _validate_store_snapshot(
+        root_path, store=store, authority=authority, home_dir=home_dir,
+        _preloaded=_preloaded,
+    )
+
+
+def _validate_store_snapshot(
+    root: str | os.PathLike[str], *, store: Path, authority: str,
+    home_dir: str | os.PathLike[str] | None = None,
+    _preloaded: Any = None,
+    _derived: dict[Path, bytes | None] | None = None,
+    _surfaces: dict[Path, bytes] | None = None,
+) -> list[str]:
+    """Complete internal graph validator; no readiness IO or writer locking.
+
+    The public validator owns its readiness gate. Import callers supply a full
+    prospective canonical snapshot and derived bytes, never a fabricated marker.
+    Import may supply approved prospective instruction bytes; ordinary validation
+    reads actual files. Projection checking is never disabled by this seam.
+    """
+    root_path = Path(root).resolve()
     if _preloaded is None:
         lessons, lesson_load_errors = _load_records(store, "lessons")
         evidence_records, evidence_load_errors = _load_records(store, "evidence")
@@ -4257,7 +4284,7 @@ def validate_store(
             errors.append(f"{path}: {exc}")
             continue
         normalized["_path"] = item["_path"]
-        errors.extend(_validate_current_lesson_record(normalized, path, root_path))
+        errors.extend(_validate_current_lesson_record(normalized, path, root_path, surfaces=_surfaces))
         normalized_lessons.append(normalized)
     lessons = normalized_lessons
     for item in cases:
@@ -4369,7 +4396,13 @@ def validate_store(
         expected = render_index(lessons)
         index_path = store / "index.md"
         try:
-            actual = index_path.read_text(encoding="utf-8")
+            if _derived is not None and index_path in _derived:
+                index_bytes = _derived[index_path]
+                if index_bytes is None:
+                    raise FileNotFoundError(index_path)
+                actual = index_bytes.decode("utf-8")
+            else:
+                actual = index_path.read_text(encoding="utf-8")
         except OSError:
             errors.append(f"{index_path}: index.md is missing")
         else:
@@ -4377,9 +4410,14 @@ def validate_store(
                 errors.append(f"{index_path}: index.md is stale; run rebuild-index")
         catalog_path = store / "retrieval.json"
         try:
-            if catalog_path.stat().st_size > MAX_RETRIEVAL_BYTES:
+            if _derived is not None and catalog_path in _derived:
+                catalog_actual = _derived[catalog_path]
+            else:
+                if catalog_path.stat().st_size > MAX_RETRIEVAL_BYTES:
+                    raise ValueError("catalog is oversized")
+                catalog_actual = catalog_path.read_bytes()
+            if catalog_actual is None or len(catalog_actual) > MAX_RETRIEVAL_BYTES:
                 raise ValueError("catalog is oversized")
-            catalog_actual = catalog_path.read_bytes()
             catalog_expected = render_retrieval_catalog(
                 [_public_record(item) for item in lessons]
             )

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only, private legacy inventory and reviewed classification plans.
 
-No initializer, recovery, application or receipt writer lives in this module.
-Plan validity is not human authorization. All IO roots are explicit.
+The CLI remains plan/validate only. The private import_domain Python adapter
+loads a separate single-domain runtime backend; no readiness or coordinator CLI
+is advertised. Plan validity is not human authorization. All IO roots are explicit.
 """
 from __future__ import annotations
 
@@ -44,14 +45,17 @@ def _absolute(path):
     return path
 
 
-def _read(path):
+def _read(path, *, limit=None):
     """Do not follow a final symlink, including a swapped-in link."""
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     with os.fdopen(os.open(path, flags), 'rb') as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o444:
             raise ValueError('unreadable or nonregular file')
-        return stream.read()
+        raw = stream.read() if limit is None else stream.read(limit + 1)
+        if limit is not None and len(raw) > limit:
+            raise ValueError('bounded file exceeds protocol cap')
+        return raw
 
 
 def _tree(root):
@@ -87,7 +91,7 @@ def _tree(root):
                 walk(child, f'{relative}/{child.name}'.lstrip('/'))
         elif stat.S_ISREG(info.st_mode):
             try:
-                raw = _read(path)
+                raw = _read(path, limit=1048576 if relative.startswith('.import-completions/') else None)
             except (OSError, ValueError):
                 inventory.append({'path': name, 'kind': 'unreadable'})
                 errors.append('unreadable inventory file')
@@ -209,6 +213,38 @@ def _receipt(raw, filename):
     return value
 
 
+def _completion_marker(raw, filename):
+    """Historical protocol only, never authenticate today's surviving payloads.
+
+    Reads are capped at 1 MiB by the destination inventory and direct readers.
+    """
+    if len(raw) > 1048576:
+        raise ValueError('oversized import marker')
+    marker = _json(raw)
+    _shape(marker, {'schema_version', 'namespace', 'import_id', 'approved_plan_file_sha256', 'targets'}, 'import marker')
+    if (type(marker['schema_version']) is not int or marker['schema_version'] != 1
+            or marker['namespace'] != COMPLETION_NAMESPACE
+            or not isinstance(marker['import_id'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', marker['import_id'])
+            or filename != marker['import_id'] + '.json'
+            or not isinstance(marker['approved_plan_file_sha256'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', marker['approved_plan_file_sha256'])
+            or not isinstance(marker['targets'], list) or len(marker['targets']) > 2000):
+        raise ValueError('invalid import marker protocol')
+    keys = []
+    for target in marker['targets']:
+        _shape(target, {'type', 'id', 'payload_sha256'}, 'import target')
+        if (not isinstance(target['type'], str) or target['type'] not in CANONICAL.values()
+                or not isinstance(target['id'], str) or not engine.ID_PATTERN.fullmatch(target['id'])
+                or not isinstance(target['payload_sha256'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', target['payload_sha256'])):
+            raise ValueError('invalid import target protocol')
+        keys.append((target['type'], target['id']))
+    if keys != sorted(set(keys)):
+        raise ValueError('import targets must be sorted and unique')
+    return marker
+
+
 def _destination(root, store):
     _absolute(store.parent)
     inventory, blobs, errors = _tree(store)
@@ -219,7 +255,16 @@ def _destination(root, store):
             continue
         parts = entry['path'].split('/')
         top = parts[0]
-        if top in {*CANONICAL, 'receipts', '.transactions'}:
+        if top == '.import-completions':
+            if len(parts) == 1 and entry['kind'] == 'directory':
+                continue
+            try:
+                if len(parts) != 2 or entry['kind'] != 'file':
+                    raise ValueError('invalid import namespace layout')
+                _completion_marker(blobs[entry['path']], parts[-1])
+            except (ValueError, KeyError, TypeError):
+                errors.append('invalid import completion namespace')
+        elif top in {*CANONICAL, 'receipts', '.transactions'}:
             if len(parts) == 1 and entry['kind'] != 'directory':
                 errors.append('invalid destination canonical directory')
             elif len(parts) > 1 and (top == '.transactions' or len(parts) != 2
@@ -718,6 +763,15 @@ def validate_plan(plan, *, home_dir):
     return {'plan_schema_version': PLAN_VERSION, 'complete': not errors,
             'plan_sha256': _hash(plan), 'errors': sorted(set(errors)),
             'authorization': 'not-granted', 'completion_namespace': COMPLETION_NAMESPACE}
+
+
+def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination,
+                  expected_domain_revision=None):
+    """Narrow Python backend; no CLI, readiness or multi-domain authorization."""
+    from session_learning_user_store_import import import_domain as backend
+    return backend(plan_file=plan_file, approved_plan_file_sha256=approved_plan_file_sha256,
+                   home_dir=home_dir, destination=destination,
+                   expected_domain_revision=expected_domain_revision)
 
 
 def main(argv=None):
