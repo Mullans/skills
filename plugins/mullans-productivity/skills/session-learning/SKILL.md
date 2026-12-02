@@ -11,6 +11,7 @@ Use Python 3.10+: `python <skill-root>/scripts/session_learning.py <command> --r
 
 ## Choose the requested mode
 
+- Initialize or repair derived catalogs after clone/setup: read [references/catalog-lifecycle.md](references/catalog-lifecycle.md); use explicit CLI maintenance, never a hook rebuild.
 - Fresh-session learning: follow the retrospective below.
 - Review existing guidance: follow [references/reflection.md](references/reflection.md).
 - Inspect or change configuration/activity, including local retrieval diagnostics: read [references/configuration-and-activity.md](references/configuration-and-activity.md).

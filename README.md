@@ -78,6 +78,11 @@ for handoff or a recurring experiment-backlog audit.
 
 ### Session Learning
 
+After cloning/setting up a project with existing canonical lessons, explicitly
+initialize its generated retrieval catalog using the [catalog lifecycle guide](plugins/mullans-productivity/skills/session-learning/references/catalog-lifecycle.md).
+Installation and session-start hooks do not rebuild it; inspect project and personal
+authorities separately and audit after rebuilding.
+
 The `session-learning` skill comes with four hooks that need to be enabled/trusted for the skill to work best: 
 
 * `UserPromptSubmit`: Fires whenever the user submits a prompt and injects active lessons whose triggers or topics clearly match that prompt.

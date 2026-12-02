@@ -16,6 +16,13 @@ Run `configure` on each machine. Copied overrides do not grant capture consent. 
 
 Hooks require installed/enabled host configuration, Node.js 22+, and Python 3.10+. A standalone skill or successful helper call does not establish hook delivery. Inspect host setup when unavailable; enable hooks only when requested. Retrieval is advisory. Use `audit` for engine-recorded errors; inspect host launch errors for failures before the engine starts.
 
+## Catalog setup and health
+
+After clone/setup of an existing lesson store, or when derived catalogs are lost,
+invalid, or stale, follow [catalog-lifecycle.md](catalog-lifecycle.md) for explicit
+per-authority rebuild and audit. Installation/configuration and session start do
+not rebuild catalogs; historical retrieval diagnostics do not establish freshness.
+
 ## Inspect activity
 
 Run `activity --root <project>` for emission counts, dispositions, backlog, live sessions, and coverage. Page lesson identities with `--lesson-page`; use `--data-dir <host-data>` to select another host. Otherwise the helper uses active plugin data or personal staging. Aggregates retain 90 calendar days.

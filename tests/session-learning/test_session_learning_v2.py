@@ -1988,6 +1988,7 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
                 "references/schema-compatibility.md",
                 "references/reflection.md",
                 "references/configuration-and-activity.md",
+                "references/catalog-lifecycle.md",
                 "references/draft-review.md",
             },
             set(links),
