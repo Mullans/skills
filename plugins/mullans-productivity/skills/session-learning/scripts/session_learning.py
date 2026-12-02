@@ -154,6 +154,8 @@ def _delivery_from_legacy_destination(
     if not isinstance(destination, dict) or record.get("status") != "active":
         return _none_delivery()
     destination_type = destination.get("type")
+    if not isinstance(destination_type, str):
+        raise ValueError("destination.type must be a string")
     destination_host = destination.get("host")
     destination_path = destination.get("path")
     scope = record.get("scope")
@@ -3501,10 +3503,12 @@ def _validate_delivery(
     path_value = value.get("path")
     instruction_path = value.get("instruction_path")
     enforcement_target = value.get("enforcement_target")
-    if mode not in DELIVERY_MODES:
+    if not isinstance(mode, str) or mode not in DELIVERY_MODES:
         errors.append(f"{label}: unsupported delivery mode {mode!r}")
-    if host not in HOSTS:
+    if host is not None and (not isinstance(host, str) or host not in HOSTS):
         errors.append(f"{label}: delivery.host must be 'codex', 'claude', or null")
+    if errors:
+        return errors
     if authority == "local" and mode not in {"dynamic", "none"}:
         errors.append(f"{label}: local lessons support only dynamic or none delivery")
 
@@ -3519,7 +3523,7 @@ def _validate_delivery(
             "invariant": {"automation", "dynamic"},
         }
         if (
-            kind in expected_modes
+            isinstance(kind, str) and kind in expected_modes
             and mode not in expected_modes[kind]
             and not (authority == "local" and mode == "none")
         ):
@@ -3640,12 +3644,12 @@ def _validate_current_lesson_record(
         errors.append(f"{label}: current lesson schema requires delivery")
     if record.get("record_type") != "lesson":
         errors.append(f"{label}: record_type must be 'lesson'")
-    if record.get("kind") not in LESSON_KINDS:
+    if not isinstance(record.get("kind"), str) or record.get("kind") not in LESSON_KINDS:
         errors.append(f"{label}: unsupported kind {record.get('kind')!r}")
-    if record.get("status") not in LESSON_STATUSES:
+    if not isinstance(record.get("status"), str) or record.get("status") not in LESSON_STATUSES:
         errors.append(f"{label}: unsupported status {record.get('status')!r}")
     authority = record.get("authority")
-    if authority not in AUTHORITIES:
+    if not isinstance(authority, str) or authority not in AUTHORITIES:
         errors.append(f"{label}: authority must be project or local")
     equivalence_key = record.get("equivalence_key")
     if equivalence_key is not None and (
@@ -3668,7 +3672,8 @@ def _validate_current_lesson_record(
             errors.append(f"{label}: conflicted lessons require conflict_targets")
         if record.get("status") != "conflicted" and conflict_targets:
             errors.append(f"{label}: only conflicted lessons may have conflict_targets")
-    if isinstance(conflict_targets, list) and isinstance(conflict_history, list):
+    if (isinstance(conflict_targets, list) and isinstance(conflict_history, list)
+            and all(isinstance(item, str) for item in conflict_targets + conflict_history)):
         if not set(conflict_targets).issubset(set(conflict_history)):
             errors.append(f"{label}: conflict_history must contain every conflict target")
     for field in ("title", "statement"):
@@ -3679,7 +3684,7 @@ def _validate_current_lesson_record(
         errors.extend(_validate_string_list(record, field, label))
 
     scope = record.get("scope")
-    if not isinstance(scope, dict) or scope.get("type") not in {"repository", "paths", "subsystem"}:
+    if not isinstance(scope, dict) or scope.get("type") not in ("repository", "paths", "subsystem"):
         errors.append(f"{label}: scope.type must be repository, paths, or subsystem")
     elif not isinstance(scope.get("paths"), list) or any(
         not isinstance(item, str) or not item.strip() for item in scope.get("paths", [])
@@ -3695,7 +3700,8 @@ def _validate_current_lesson_record(
         for item in provenance:
             if not isinstance(item, dict) or not isinstance(item.get("evidence_id"), str):
                 errors.append(f"{label}: each provenance item needs an evidence_id")
-            if not isinstance(item, dict) or item.get("signal") not in SIGNALS:
+            if (not isinstance(item, dict) or not isinstance(item.get("signal"), str)
+                    or item.get("signal") not in SIGNALS):
                 errors.append(f"{label}: each provenance item needs a supported signal")
 
     relationships = record.get("relationships")
@@ -3898,9 +3904,26 @@ def rebuild_index(
             raise ValueError("; ".join(load_errors))
         if not lessons:
             raise ValueError("cannot rebuild index: no lesson records exist")
-        changes = _derived_changes(
-            store, [_public_record(item) for item in lessons], authority=authority
-        )
+        compatible = []
+        errors = []
+        for item in lessons:
+            path = Path(item["_path"])
+            try:
+                record = upgrade_lesson_record(_public_record(item), authority=authority)
+            except ValueError as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+            errors.extend(_validate_current_lesson_record(
+                record, path, root_path, check_projections=False,
+            ))
+            compatible.append(record)
+        if errors:
+            raise ValueError("; ".join(errors))
+        # All canonical inputs pass before either derived output is rendered.
+        changes: dict[Path, bytes | None] = {
+            store / "index.md": render_index(compatible).encode("utf-8"),
+            store / "retrieval.json": render_retrieval_catalog(compatible),
+        }
         apply_file_transaction(
             confinement,
             changes,

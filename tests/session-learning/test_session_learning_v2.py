@@ -1541,6 +1541,9 @@ class SessionLearningV2HookTests(SessionLearningV2StorageTests):
         for mode, delivery in deliveries.items():
             record = dict(base)
             record["delivery"] = delivery
+            record["kind"] = "workflow" if mode == "workflow" else "invariant"
+            if mode == "none":
+                record["status"] = "candidate"
             lesson_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
             session_learning.rebuild_index(self.root)
             result = session_learning.handle_hook_event(
@@ -1586,7 +1589,6 @@ class SessionLearningV2HookTests(SessionLearningV2StorageTests):
             )
             record["id"] = f"lesson.generated-files.{index:03d}"
             record["title"] = f"Generated client rule {index}"
-            record["provenance"] = []
             self.write_record("lessons", record)
         config = self.store / "config.json"
         config.write_text(
@@ -1620,7 +1622,6 @@ class SessionLearningV2HookTests(SessionLearningV2StorageTests):
             record["statement"] = f"Use unrelated operation {index}."
             record["triggers"] = [f"unique-trigger-{index}"]
             record["scope"] = {"type": "paths", "paths": [f"area-{index}/**"]}
-            record["provenance"] = []
             self.write_record("lessons", record)
         session_learning.rebuild_index(self.root)
         payload = self.event(

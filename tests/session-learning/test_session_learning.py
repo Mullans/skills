@@ -305,7 +305,8 @@ class StoreTestCase(unittest.TestCase):
             repeat_corrections=2,
         )
         self.write_record("lessons", broken)
-        session_learning.rebuild_index(self.root)
+        with self.assertRaisesRegex(ValueError, "confirmations \\+ violations"):
+            session_learning.rebuild_index(self.root)
 
         errors = session_learning.validate_store(self.root)
 
@@ -416,7 +417,8 @@ class StoreTestCase(unittest.TestCase):
         self.write_record("evidence", evidence())
         active = lesson(destination={"type": "none", "host": None, "path": None})
         self.write_record("lessons", active)
-        session_learning.rebuild_index(self.root)
+        with self.assertRaisesRegex(ValueError, "active guardrail"):
+            session_learning.rebuild_index(self.root)
 
         errors = session_learning.validate_store(self.root)
 
@@ -433,7 +435,8 @@ class StoreTestCase(unittest.TestCase):
         (self.root / "AGENTS.md").write_text(
             "<!-- session-learning:lesson.workflow.001 -->\n", encoding="utf-8"
         )
-        session_learning.rebuild_index(self.root)
+        with self.assertRaisesRegex(ValueError, "active workflow"):
+            session_learning.rebuild_index(self.root)
 
         errors = session_learning.validate_store(self.root)
 
@@ -457,7 +460,8 @@ class StoreTestCase(unittest.TestCase):
             "<!-- session-learning:lesson.workflow.001 -->\n# Missing metadata\n",
             encoding="utf-8",
         )
-        session_learning.rebuild_index(self.root)
+        with self.assertRaisesRegex(ValueError, "codex workflow delivery"):
+            session_learning.rebuild_index(self.root)
 
         errors = session_learning.validate_store(self.root)
 

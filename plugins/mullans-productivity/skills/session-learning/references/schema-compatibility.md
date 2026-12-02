@@ -27,3 +27,5 @@ python <skill-root>/scripts/session_learning_migrate.py --root <project-root> --
 ```
 
 The helper upgrades supported records and any required evidence, rebuilds derived state, validates, and commits transactionally. Current or absent stores need no migration command; repeating a completed migration is a no-op. Hooks never migrate records. Use `rebuild-index` for missing derived catalogs, not schema migration.
+
+`rebuild-index` validates every lesson's normalized record structure before rendering or publishing either derived file. Malformed sources leave existing index/catalog bytes unchanged (or absent outputs absent); supported legacy source records are not migrated on disk. This is not a whole-store audit: missing projections, evidence records, and relationship targets do not block structural rebuild. Use `validate` or `audit` for those checks. Interrupted transactions are recovered before rebuilding.
