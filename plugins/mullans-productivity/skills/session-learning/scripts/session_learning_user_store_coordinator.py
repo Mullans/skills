@@ -1,5 +1,6 @@
 """Explicit C1 authority, private prearm and first USER completion ownership.
 
+Pure first-PROJECT codecs describe prospective P3/P4, never admit them to IO.
 Linux/POSIX process-interruption ordering only (kernel/filesystem remain alive).
 No CLI, domain writes, readiness publication, history, or canonical recovery.
 Quiescence is an explicit human assertion, not fencing of other writers. Path
@@ -153,6 +154,13 @@ def _job_id(approved, home):
 
 
 def _authorization(raw, approved, home, job_id, action=None) -> dict:
+    value = _authorization_claims(raw, approved, home, job_id, action)
+    _path(value['original_plan_path'])  # Preserve the old physical path safety gate.
+    return value
+
+
+def _authorization_claims(raw, approved, home, job_id, action=None):
+    """Assertion representation only; never supplies or implies action consent."""
     value = _bounded_json(raw, AUTH_BYTES)
     if isinstance(value, dict) and (value.get('schema_version') == 1
             or value.get('kind') == 'reviewed-multidomain-migration-v1'
@@ -167,7 +175,7 @@ def _authorization(raw, approved, home, job_id, action=None) -> dict:
             or value['job_id'] != job_id):
         raise ValueError('authorization identity mismatch')
     original = value['original_plan_path']
-    if type(original) is not str or str(_path(original)) != original:
+    if type(original) is not str or str(_lexical_path(original)) != original:
         raise ValueError('authorization original plan path must be a normalized absolute string')
     actions = value['actions']
     if (not isinstance(actions, list) or not actions
@@ -190,18 +198,33 @@ def _overlap(a, b):
 
 
 def _locations(plan, home, approved, original=None, authorization=None):
-    """Confinement and role paths, independent from file-content validation."""
-    base = _path(_base(home))
+    """Original physical path checks, over the same closed lexical role map."""
+    paths = _location_claims(plan, home, approved, original, authorization)
     _identity(home)
-    source = _path(home / '.agents/learning/projects')
-    roots = {name: _path(path) for name, path in plan['project_roots'].items()}
-    origins = {name: _path(path) for name, path in plan['source_project_roots'].items()}
-    stores = {name: _path(d['store']) for name, d in plan['destinations'].items()}
-    source_stores = {name: _path(root / '.session-learning') for name, root in origins.items()}
+    for path in {*paths.values(), *[p for p in (original, authorization) if p is not None]}:
+        _path(path)
+    identities = {}
+    for path in {home, *paths.values()}:
+        if path.exists():
+            identity = _identity(path)
+            if identity in identities and identities[identity] != path:
+                raise ValueError('physical directory alias')
+            identities[identity] = path
+    return paths
+
+
+def _location_claims(plan, home, approved, original=None, authorization=None):
+    """One confinement/role derivation, without filesystem acquisition."""
+    base = _lexical_path(_base(home))
+    source = _lexical_path(home / '.agents/learning/projects')
+    roots = {name: _lexical_path(path) for name, path in plan['project_roots'].items()}
+    origins = {name: _lexical_path(path) for name, path in plan['source_project_roots'].items()}
+    stores = {name: _lexical_path(d['store']) for name, d in plan['destinations'].items()}
+    source_stores = {name: _lexical_path(root / '.session-learning') for name, root in origins.items()}
     canonical = [*stores.values(), *source_stores.values()]
     for link in plan['historical_links']:
         if 'canonical_domain' in link:
-            canonical.append(_path(link['canonical_domain']['store']))
+            canonical.append(_lexical_path(link['canonical_domain']['store']))
     canonical = sorted(set(canonical))
     for protected in [source, *canonical, *roots.values(), *origins.values()]:
         if _overlap(base, protected):
@@ -238,15 +261,6 @@ def _locations(plan, home, approved, original=None, authorization=None):
         paths['canonical-lock:' + name] = store if name == 'user' else roots[name]
     for index, store in enumerate(canonical):
         paths['retained-canonical:' + str(index)] = store
-    # Physical alias check in addition to normalized path overlap. Duplicated
-    # roles for the SAME path are intentional; different paths are not aliases.
-    identities = {}
-    for path in {home, *paths.values()}:
-        if path.exists():
-            identity = _identity(path)
-            if identity in identities and identities[identity] != path:
-                raise ValueError('physical directory alias')
-            identities[identity] = path
     if len(paths) > MAX_ITEMS:
         raise ValueError('directory binding cap exceeded')
     return paths
@@ -931,6 +945,19 @@ def _evidence(plan, job, baselines, destination, transaction_id, identities, *, 
         raise ValueError('exact 32 lowercase hex transaction_id required')
     if type(destination) is not str or destination != job['domain_order'][0]:
         raise ValueError('only the original next domain is supported; job-owned prefix proof missing')
+    return _prefix_evidence(plan, job, baselines, destination, transaction_id, identities,
+                            (), owned_directories)
+
+
+def _prefix_evidence(plan, job, baselines, destination, transaction_id, identities,
+                     completed, owned_directories):
+    """One original-baseline algorithm; fixed wrappers select the only prefixes.
+
+    Completed names change manifest representation, never ownership or consent.
+    """
+    if (type(transaction_id) is not str or len(transaction_id) != 32
+            or any(ch not in '0123456789abcdef' for ch in transaction_id)):
+        raise ValueError('exact 32 lowercase hex transaction_id required')
     m._shape(baselines, set(plan['destinations']), 'original baselines')
     blobs = {}
     def blob(raw):
@@ -1022,8 +1049,8 @@ def _evidence(plan, job, baselines, destination, transaction_id, identities, *, 
         confinement=str(confinement),
         lock_binding={key: binding[key] for key in ('path', 'device', 'inode')},
         baseline_revision=backend._revision(domain),
-        expected_before=expected(before_inventory, domain['context_surfaces'], 'absent', []),
-        expected_after=expected(after_inventory, prepared['context_surfaces'], 'active', [destination]),
+        expected_before=expected(before_inventory, domain['context_surfaces'], 'absent', list(completed)),
+        expected_after=expected(after_inventory, prepared['context_surfaces'], 'active', [*completed, destination]),
         changes=changes, owned_directories=owned)
     return value, blobs
 
@@ -1041,6 +1068,15 @@ def _derive_closed_prearm(raw, plan, job, load_blob):
     Acceptance here proves only closed derivation, never physical creation,
     held ownership, forward reader acceptance, or permission to project a tree.
     """
+    value = _closed_json(raw, _EVIDENCE_BYTES)
+    m._shape(value, _PREARM_FIELDS, 'domain prearm')
+    if type(value['destination']) is not str or value['destination'] != job['domain_order'][0]:
+        raise ValueError('only the original next domain is supported; job-owned prefix proof missing')
+    return _closed_prefix_prearm(raw, plan, job, load_blob, ())
+
+
+def _closed_prefix_prearm(raw, plan, job, load_blob, completed):
+    """Shared parsed-return decoder; only private fixed wrappers select prefix."""
     value = _closed_json(raw, _EVIDENCE_BYTES)
     m._shape(value, _PREARM_FIELDS, 'domain prearm')
     if type(value['owned_directories']) is not list:
@@ -1076,9 +1112,8 @@ def _derive_closed_prearm(raw, plan, job, load_blob):
         baselines[name] = decoded
     journal = expected['journal']
     m._shape(journal, {'state', 'transaction_id', 'journal_blob', 'target_identities'}, 'prearm journal')
-    derived, blobs = _evidence(plan, job, baselines, value['destination'],
-                              value['transaction_id'], journal['target_identities'],
-                              owned_directories=value['owned_directories'])
+    derived, blobs = _prefix_evidence(plan, job, baselines, value['destination'],
+        value['transaction_id'], journal['target_identities'], completed, value['owned_directories'])
     _evidence_equal(value, derived, 'domain prearm derivation')
     for digest, content in blobs.items():
         if load_blob('blobs/' + digest) != content:
@@ -1086,14 +1121,8 @@ def _derive_closed_prearm(raw, plan, job, load_blob):
     return value, baselines, blobs
 
 
-def _derive_private_completion(prepared_raw, plan, original_job, load_blob):
-    """Pure seven-field representation, NEVER a world or ownership grant.
-
-    The original C1 job and complete persisted prearm/blob closure determine
-    this value. No current-world, journal-cleanup, provenance or held-lock proof
-    follows from constructing it. The fixed completion controller separately
-    retains actual ownership, checks the world and compares invocation bytes.
-    """
+def _original_completion_job(plan, original_job, load_blob):
+    """Validate the exact original C1 envelope, never mutable phase metadata."""
     job = _bounded_json(m.engine._json_bytes(original_job), JOB_BYTES)
     m._shape(job, JOB_FIELDS, 'original completion job')
     m._shape(plan, m.TOP_FIELDS, 'original completion plan')
@@ -1104,6 +1133,7 @@ def _derive_private_completion(prepared_raw, plan, original_job, load_blob):
     approved = backend._digest(job['approved_plan_file_sha256'])
     authsha = backend._digest(job['authorization_sha256'])
     if (plan['home'] != str(home) or type(plan['destinations']) is not dict
+            or type(plan['project_roots']) is not dict
             or not 1 <= len(plan['destinations']) <= MAX_DOMAINS
             or set(plan['destinations']) != {'user', *plan['project_roots']}):
         raise ValueError('original completion plan domain/home mismatch')
@@ -1125,22 +1155,29 @@ def _derive_private_completion(prepared_raw, plan, original_job, load_blob):
     expected_job = _job(approved, authsha, home, original, plan,
                         job['initial_directory_bindings'], ready)
     _evidence_equal(job, expected_job, 'original C1 completion job')
+    return job
+
+
+def _derive_private_completion(prepared_raw, plan, original_job, load_blob):
+    """Fixed first USER seven-field representation, never a publication grant."""
+    job = _original_completion_job(plan, original_job, load_blob)
     evidence, baselines, _ = _decode_prearm(prepared_raw, plan, job, load_blob)
     if evidence['destination'] != 'user':
         raise ValueError('only original first USER completion representation is supported')
-    # The accepted decoder returns parsed claims after typed comparison, so
-    # nested object insertion order still belongs to the caller. Hash the actual
-    # shared C3a derivation from validated original baselines instead; leave the
-    # older decoder's return contract and the exact raw prepared digest intact.
+    return _prefix_completion(prepared_raw, plan, job, evidence, baselines, ())
+
+
+def _prefix_completion(prepared_raw, plan, job, evidence, baselines, completed):
+    """Hash the deterministic derivation, NOT the parsed nested key ordering."""
     derived: dict
-    derived, _ = _evidence(plan, job, baselines, evidence['destination'],
+    derived, _ = _prefix_evidence(plan, job, baselines, evidence['destination'],
         evidence['transaction_id'], evidence['expected_before']['journal']['target_identities'],
-        owned_directories=evidence['owned_directories'])
+        completed, evidence['owned_directories'])
     after = derived['expected_after']
     revision = after['domain_revision']
     clean = dict(inventory=after['inventory'], context_surfaces=after['context_surfaces'],
                  domain_revision=revision)
-    return dict(schema_version=1, job_id=job['job_id'], destination='user',
+    return dict(schema_version=1, job_id=job['job_id'], destination=derived['destination'],
         prepared_sha256=_sha(prepared_raw), import_id=derived['import_id'],
         domain_revision=revision, poststate_sha256=_sha(m.engine._json_bytes(clean)))
 
@@ -1151,6 +1188,196 @@ def _decode_private_completion(raw, prepared_raw, plan, original_job, load_blob)
     expected = _derive_private_completion(prepared_raw, plan, original_job, load_blob)
     _evidence_equal(actual, expected, 'private completion derivation')
     return expected
+
+
+def _project_prefix_inputs(*, plan, original_job, baselines, user_summary_raw,
+                           user_prepared_raw, user_committed_raw, load_blob):
+    """Close original facts and complete U2 raw references, without acquiring IO.
+
+    This checks present representational consistency, not authenticated history.
+    The explicit loader must supply memory bytes; no filesystem fallback exists.
+    """
+    import copy
+    plan, baselines = copy.deepcopy(plan), copy.deepcopy(baselines)
+    referenced = {}
+    def checked(reference):
+        digest = _blob_reference(reference)
+        raw = load_blob(reference)
+        if type(raw) is not bytes or len(raw) > _EVIDENCE_BYTES or _sha(raw) != digest:
+            raise ValueError('prefix blob SHA256/content mismatch')
+        if digest in referenced and referenced[digest] != raw:
+            raise ValueError('prefix blob changed during derivation')
+        referenced[digest] = raw
+        return raw
+    job = _original_completion_job(plan, original_job, checked)
+    for field in ('project_roots', 'source_project_roots'):
+        if type(plan[field]) is not dict:
+            raise ValueError('original named project roots required')
+        for token, root in plan[field].items():
+            if type(token) is not str or token == 'user' or not m.engine.ID_PATTERN.fullmatch(token):
+                raise ValueError('invalid named project destination')
+            _lexical_path(root)
+    for name, domain in plan['destinations'].items():
+        root = _lexical_path(domain['root'])
+        store = _lexical_path(domain['store'])
+        if (name == 'user' and (root != Path(job['home']) or store != root / '.agents/learning/user')
+                or name != 'user' and (str(root) != plan['project_roots'][name]
+                                      or store != root / '.session-learning')):
+            raise ValueError('original destination root/store mismatch')
+    paths = _location_claims(plan, Path(job['home']), job['approved_plan_file_sha256'],
+                             _lexical_path(job['original_plan_path']))
+    _closed_binding_claims(job['initial_directory_bindings'], paths)
+    if len(job['domain_order']) < 2:
+        raise ValueError('no next PROJECT domain')
+    m._shape(baselines, set(plan['destinations']), 'original prefix baselines')
+    original_files, original_context = {}, {}
+    for name in plan['destinations']:
+        original_files[name], original_context[name] = backend._baseline_bytes(plan, name, baselines[name])
+    review = m._validate_original_review(plan, plan, baseline_files=original_files,
+                                          baseline_context=original_context)
+    if not review['complete']:
+        raise ValueError('incomplete original prefix review: ' + '; '.join(review['errors']))
+    _, user_baselines, user_blobs = _decode_prearm(user_prepared_raw, plan, job, checked)
+    for name in baselines:
+        if backend._baseline_bytes(plan, name, user_baselines[name]) != (original_files[name], original_context[name]):
+            raise ValueError('USER prefix original baseline mismatch')
+    _decode_private_completion(user_committed_raw, user_prepared_raw, plan, job, checked)
+    summary = _armed_summary(job, user_prepared_raw)
+    summary['sequence'] = 2
+    summary['domains']['user'].update(state='committed', committed_sha256=_sha(user_committed_raw))
+    _evidence_equal(_bounded_json(user_summary_raw, JOB_BYTES), summary, 'USER prefix U2 summary')
+    # Include readiness as well as the independently derived USER reference set.
+    referenced.update(user_blobs)
+    return plan, job, baselines, referenced, checked
+
+
+def _project_evidence(*, plan, original_job, baselines, user_summary_raw,
+                      user_prepared_raw, user_committed_raw, load_blob, destination,
+                      transaction_id, identities, owned_directories=()):
+    """Fixed first-PROJECT pure claims only; NEVER a production prearm entry."""
+    import copy
+    plan, job, baselines, _, _ = _project_prefix_inputs(plan=plan, original_job=original_job,
+        baselines=baselines, user_summary_raw=user_summary_raw, user_prepared_raw=user_prepared_raw,
+        user_committed_raw=user_committed_raw, load_blob=load_blob)
+    if type(destination) is not str or destination != job['domain_order'][1]:
+        raise ValueError('exact next PROJECT required')
+    return _prefix_evidence(plan, job, baselines, destination, transaction_id,
+        copy.deepcopy(identities), ('user',), copy.deepcopy(owned_directories))
+
+
+def _decode_project_prearm(raw, *, plan, original_job, baselines, user_summary_raw,
+                           user_prepared_raw, user_committed_raw, load_blob):
+    """Pure parsed-return PROJECT codec; whole U2 closure is mandatory input."""
+    plan, job, baselines, _, checked = _project_prefix_inputs(plan=plan, original_job=original_job,
+        baselines=baselines, user_summary_raw=user_summary_raw, user_prepared_raw=user_prepared_raw,
+        user_committed_raw=user_committed_raw, load_blob=load_blob)
+    claim = _closed_json(raw, _EVIDENCE_BYTES)
+    m._shape(claim, _PREARM_FIELDS, 'PROJECT prearm')
+    if type(claim['destination']) is not str or claim['destination'] != job['domain_order'][1]:
+        raise ValueError('exact next PROJECT required')
+    value, decoded, blobs = _closed_prefix_prearm(raw, plan, job, checked, ('user',))
+    for name in baselines:
+        if backend._baseline_bytes(plan, name, decoded[name]) != backend._baseline_bytes(plan, name, baselines[name]):
+            raise ValueError('PROJECT prefix original baseline mismatch')
+    return value, decoded, blobs
+
+
+def _derive_project_completion(prepared_raw, *, plan, original_job, baselines, user_summary_raw,
+                               user_prepared_raw, user_committed_raw, load_blob):
+    """Same seven-field completion algorithm, fixed nonauthorizing PROJECT seam."""
+    value, decoded, _ = _decode_project_prearm(prepared_raw, plan=plan, original_job=original_job,
+        baselines=baselines, user_summary_raw=user_summary_raw, user_prepared_raw=user_prepared_raw,
+        user_committed_raw=user_committed_raw, load_blob=load_blob)
+    return _prefix_completion(prepared_raw, plan, original_job, value, decoded, ('user',))
+
+
+def _decode_project_completion(raw, prepared_raw, *, plan, original_job, baselines, user_summary_raw,
+                               user_prepared_raw, user_committed_raw, load_blob):
+    """Strict logical comparison plus exact RAW prepared digest, no IO authority."""
+    actual = _bounded_json(raw, _EVIDENCE_BYTES)
+    expected = _derive_project_completion(prepared_raw, plan=plan, original_job=original_job,
+        baselines=baselines, user_summary_raw=user_summary_raw, user_prepared_raw=user_prepared_raw,
+        user_committed_raw=user_committed_raw, load_blob=load_blob)
+    _evidence_equal(actual, expected, 'PROJECT completion derivation')
+    return expected
+
+
+def _validate_project_file_map(files, *, original_plan_raw, original_job,
+                               original_plan_path, user_summary_raw):
+    """NONPHYSICAL prospective P3/P4 closure over an exact memory file map.
+
+    Relative filenames map only to raw bytes; directories are implicit parents.
+    No permissions, nlinks, inode/provenance, current-world, or lock assertion is
+    made. This result is not accepted by any production reader or writer.
+    """
+    import copy
+    if type(files) is not dict or any(type(k) is not str or type(v) is not bytes for k, v in files.items()):
+        raise ValueError('memory raw file map required')
+    files = dict(files)
+    job = _bounded_json(m.engine._json_bytes(original_job), JOB_BYTES)
+    m._shape(job, JOB_FIELDS, 'original prospective job')
+    if (type(original_plan_raw) is not bytes or len(original_plan_raw) > PLAN_BYTES
+            or _sha(original_plan_raw) != job['approved_plan_file_sha256']):
+        raise ValueError('original approved raw plan mismatch')
+    plan = _closed_json(original_plan_raw, PLAN_BYTES)
+    if str(_lexical_path(original_plan_path)) != job['original_plan_path']:
+        raise ValueError('independently asserted original plan path mismatch')
+    def required(name):
+        if name not in files:
+            raise ValueError('missing prospective file: ' + name)
+        return files[name]
+    if required('approved-plan.json') != original_plan_raw:
+        raise ValueError('prospective approved plan bytes differ')
+    authraw = required('authorization.json')
+    if _sha(authraw) != job['authorization_sha256']:
+        raise ValueError('prospective authorization bytes differ')
+    auth = _authorization_claims(authraw, job['approved_plan_file_sha256'],
+                                  _lexical_path(job['home']), job['job_id'])
+    if auth['original_plan_path'] != original_plan_path:
+        raise ValueError('prospective original locator differs from assertion')
+    referenced = {}
+    def load(reference):
+        digest = _blob_reference(reference)
+        raw = required(reference)
+        if len(raw) > _EVIDENCE_BYTES or _sha(raw) != digest:
+            raise ValueError('prospective blob SHA256 mismatch')
+        referenced[digest] = raw
+        return raw
+    # Recover all originals from USER, independently close them, then require
+    # PROJECT to carry the SAME original bytes in both of its manifests.
+    user_raw = required('domains/user/prepared.json')
+    user_commit = required('domains/user/committed.json')
+    job = _original_completion_job(plan, job, load)
+    _, baselines, _ = _decode_prearm(user_raw, plan, job, load)
+    args = dict(plan=plan, original_job=job, baselines=baselines,
+        user_summary_raw=user_summary_raw, user_prepared_raw=user_raw,
+        user_committed_raw=user_commit, load_blob=load)
+    # Prefix validation also checks token spelling before it enters a filename.
+    plan, job, baselines, _, _ = _project_prefix_inputs(**args)
+    destination = job['domain_order'][1]
+    prepared_path = 'domains/' + destination + '/prepared.json'
+    committed_path = 'domains/' + destination + '/committed.json'
+    prepared_raw = required(prepared_path)
+    _decode_project_prearm(prepared_raw, **args)
+    summary = _bounded_json(required('job.json'), JOB_BYTES)
+    expected = copy.deepcopy(_bounded_json(user_summary_raw, JOB_BYTES))
+    committed = committed_path in files
+    expected['sequence'] = 4 if committed else 3
+    expected['domains'][destination].update(state='committed' if committed else 'prepared',
+                                            prepared_sha256=_sha(prepared_raw))
+    if committed:
+        committed_raw = required(committed_path)
+        _decode_project_completion(committed_raw, prepared_raw, **args)
+        expected['domains'][destination]['committed_sha256'] = _sha(committed_raw)
+    _evidence_equal(summary, expected, 'prospective PROJECT job envelope')
+    allowed = {'approved-plan.json', 'authorization.json', 'job.json',
+               'domains/user/prepared.json', 'domains/user/committed.json', prepared_path}
+    if committed:
+        allowed.add(committed_path)
+    allowed.update('blobs/' + digest for digest in referenced)
+    if set(files) != allowed:
+        raise ValueError('unexpected or incomplete prospective file map')
+    return dict(job=summary, authorization='not-granted')
 
 
 def _private_directory(path, allowed):
