@@ -505,6 +505,8 @@ The next narrowly scoped C4 work must supply guarded entry before generic recove
 
 ### C4 — Pre-armed transaction identity and guarded interruption
 
+**First enabling slice (after read-only C3b `8042d337`):** core-only private recovery-free guarded entry, strict preselected UUID-hex transaction identity, immutable actual active-journal callback inside the existing rollback boundary, and actual locked-FD identity verification. Share implementation with ordinary callers without changing their recovery/default callback/journal-schema behavior. Add a dedicated `T/test_user_store_guarded_transactions.py` and new evidence report; no coordinator/backend/planner publication or recovery changes in this first slice. The descriptor is not authority, and a caller-provided ID is not durable pre-arming. Subsequent C4 work must persist independently bound prepared evidence and positively verify active journal/backups/effective targets, exact owned scaffolds and all-source/all-domain transition guards before C3b publication. Full guarded interruption recovery remains a separate acceptance criterion below.
+
 **Files:** Modify `S/session_learning.py:1228–1383` only at the narrow optional identity/validated recovery seam; import/coordinator modules; `T/test_user_store_coordinator.py`.
 
 1. `CoordinatorRecoveryTests.test_prearmed_journal_and_lost_commit_return`: inject before journal, after backups, after each output, after cleanup and before committed private receipt; verify exact reconstruction/no-op.

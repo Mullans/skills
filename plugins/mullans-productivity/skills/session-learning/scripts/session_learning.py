@@ -21,12 +21,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 import uuid
 
 sys.dont_write_bytecode = True
@@ -1198,6 +1199,13 @@ def writer_lock(
             kernel32.CloseHandle(handle)
         return
 
+    with _posix_writer_lock(root_path, deadline):
+        yield
+
+
+@contextmanager
+def _posix_writer_lock(root_path: Path, deadline: float) -> Iterator[int]:
+    """Share the ordinary POSIX acquisition loop and the actual locked FD."""
     try:
         import fcntl
     except ImportError as exc:
@@ -1213,11 +1221,62 @@ def writer_lock(
                     raise TimeoutError("session-learning writer lock is busy; retry")
                 time.sleep(0.01)
         try:
-            yield
+            yield descriptor
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)
+
+
+class _LockedRoot(NamedTuple):
+    root: Path
+    identity: tuple[int, int]
+
+
+def _guarded_directory_path(path: Path) -> Path:
+    """Read-only component checks; absent scaffold is observed, never owned.
+
+    Callers must hold the cooperating writer lock and require quiescence. These
+    path checks do not provide hostile ancestor-rename-resistant IO.
+    """
+    absolute = path.absolute()
+    for component in (*reversed(absolute.parents), absolute):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"guarded directory component is not a real directory: {component}")
+    return absolute.resolve()
+
+
+@contextmanager
+def _checked_writer_lock(
+    root: str | os.PathLike[str], *, expected_identity: tuple[int, int],
+    timeout_seconds: float = WRITER_LOCK_TIMEOUT_SECONDS,
+) -> Iterator[_LockedRoot]:
+    """Bind the actual locked directory FD to an independently pinned identity.
+
+    This observation is not canonical ownership or proof of owned scaffold.
+    Windows' ordinary named mutex cannot supply this directory-FD guarantee.
+    """
+    if (type(expected_identity) is not tuple or len(expected_identity) != 2
+            or any(type(value) is not int or value < 0 for value in expected_identity)):
+        raise ValueError("expected_identity must be a pair of nonnegative integers")
+    if os.name == "nt":
+        raise OSError("checked directory-FD writer locking is unsupported on Windows")
+    root_path = _guarded_directory_path(Path(root))
+    if not root_path.is_dir():
+        raise FileNotFoundError(root_path)
+    with _posix_writer_lock(root_path, time.monotonic() + timeout_seconds) as descriptor:
+        locked = os.fstat(descriptor)
+        current = root_path.lstat()
+        identity = (locked.st_dev, locked.st_ino)
+        if (not stat.S_ISDIR(locked.st_mode) or not stat.S_ISDIR(current.st_mode)
+                or identity != expected_identity
+                or (current.st_dev, current.st_ino) != identity):
+            raise ValueError("checked writer lock root identity changed or does not match")
+        yield _LockedRoot(root_path, identity)
 
 
 def _within_root(root: Path, target: Path) -> Path:
@@ -1244,6 +1303,72 @@ def apply_file_transaction(
     root_path = Path(root).resolve()
     journal_store = transaction_store.resolve() if transaction_store is not None else store_path(root_path)
     recover_transactions(root_path, transaction_store=journal_store)
+    return _apply_file_transaction(root_path, changes, journal_store, validator=validator)
+
+
+class _ActiveFileTransaction(NamedTuple):
+    """Actual engine metadata, not publication authority or persisted prearm."""
+    transaction_id: str
+    root: Path
+    transaction_store: Path
+    transaction_dir: Path
+    journal_raw: bytes
+    changes: tuple[tuple[Path, bytes | None], ...]
+    target_identities: tuple[tuple[Path, tuple[int, int] | None], ...]
+
+
+def _apply_guarded_file_transaction(
+    root: str | os.PathLike[str], changes: dict[Path, bytes | None], *,
+    transaction_id: str, active_validator: Callable[[_ActiveFileTransaction], Iterable[Any]],
+    transaction_store: Path | None = None,
+) -> list[Path]:
+    """Recovery-free private entry; requires quiescence and cooperating locks.
+
+    Reject all preexisting transaction entries before inspecting changes. The
+    required callback runs with actual live metadata inside the rollback boundary;
+    a coordinator must independently verify live journal/backups and persisted
+    prepared proof there. A constructible descriptor is not such proof.
+    """
+    if type(transaction_id) is not str or re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None:
+        raise ValueError("transaction_id must be exactly 32 lowercase hexadecimal characters")
+    if not callable(active_validator):
+        raise TypeError("active_validator must be callable")
+    root_path = _guarded_directory_path(Path(root))
+    if not root_path.is_dir():
+        raise FileNotFoundError(root_path)
+    journal_store = _guarded_directory_path(
+        Path(transaction_store) if transaction_store is not None else store_path(root_path))
+    if not journal_store.is_relative_to(root_path):
+        raise ValueError("guarded transaction store escapes confinement root")
+    transaction_root = _guarded_directory_path(journal_store / ".transactions")
+    if transaction_root.exists() and next(transaction_root.iterdir(), None) is not None:
+        raise ValueError("guarded transaction requires an empty transaction store; recovery is not permitted")
+    # Validate the entire request before allocating metadata, even no-op targets.
+    for path, content in changes.items():
+        if content is not None and type(content) is not bytes:
+            raise TypeError("guarded transaction content must be bytes or None")
+        target = Path(path).absolute()
+        _guarded_directory_path(target.parent)
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"guarded target is not a regular file: {target}")
+        target = _within_root(root_path, target)
+        if target.is_relative_to(transaction_root) or transaction_root.is_relative_to(target):
+            raise ValueError("guarded target overlaps transaction metadata")
+    return _apply_file_transaction(root_path, changes, journal_store,
+                                   transaction_id=transaction_id, active_validator=active_validator)
+
+
+def _apply_file_transaction(
+    root_path: Path, changes: dict[Path, bytes | None], journal_store: Path, *,
+    validator: Any | None = None, transaction_id: str | None = None,
+    active_validator: Callable[[_ActiveFileTransaction], Iterable[Any]] | None = None,
+) -> list[Path]:
+    """Shared journal/write/rollback engine; entrypoints select recovery policy."""
     normalized = {
         _within_root(root_path, Path(path)): content for path, content in changes.items()
     }
@@ -1260,16 +1385,20 @@ def apply_file_transaction(
         return []
 
     transaction_root = journal_store / ".transactions"
-    transaction_dir = transaction_root / uuid.uuid4().hex
+    transaction_dir = transaction_root / (uuid.uuid4().hex if transaction_id is None else transaction_id)
     transaction_dir.mkdir(parents=True, exist_ok=False)
     originals: dict[Path, bytes | None] = {}
     applied: list[Path] = []
     rollback_failed = False
     journal_entries: list[dict[str, Any]] = []
+    target_identities: list[tuple[Path, tuple[int, int] | None]] = []
     try:
         for index, target in enumerate(sorted(normalized, key=lambda item: str(item))):
             original = target.read_bytes() if target.exists() else None
             originals[target] = original
+            if active_validator is not None:
+                info = target.lstat() if original is not None else None
+                target_identities.append((target, (info.st_dev, info.st_ino) if info is not None else None))
             relative = target.relative_to(root_path).as_posix()
             backup_name = None
             if original is not None:
@@ -1288,10 +1417,8 @@ def apply_file_transaction(
                     ),
                 }
             )
-        _atomic_write_bytes(
-            transaction_dir / "journal.json",
-            _json_bytes({"transaction_schema_version": 1, "files": journal_entries}),
-        )
+        journal_raw = _json_bytes({"transaction_schema_version": 1, "files": journal_entries})
+        _atomic_write_bytes(transaction_dir / "journal.json", journal_raw)
 
         for target in sorted(normalized, key=lambda item: str(item)):
             content = normalized[target]
@@ -1302,7 +1429,14 @@ def apply_file_transaction(
                 _atomic_write_bytes(target, content)
             applied.append(target)
 
-        validation_errors = list(validator() if validator is not None else [])
+        if active_validator is not None:
+            active = _ActiveFileTransaction(
+                transaction_dir.name, root_path, journal_store, transaction_dir, journal_raw,
+                tuple((target, normalized[target]) for target in sorted(normalized, key=lambda item: str(item))),
+                tuple(target_identities))
+            validation_errors = list(active_validator(active))
+        else:
+            validation_errors = list(validator() if validator is not None else [])
         if validation_errors:
             raise ValueError("; ".join(str(item) for item in validation_errors))
     except BaseException as failure:
