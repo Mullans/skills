@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from typing import NamedTuple
 
 import session_learning_user_store_migrate as m
 import session_learning_user_store_import as backend
@@ -92,7 +93,7 @@ def _bounded_json(raw, cap):
     return value
 
 
-def _read(path, cap):
+def _read(path, cap, *, private=False):
     path = _path(path)
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
@@ -100,6 +101,8 @@ def _read(path, cap):
         if (not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o444
                 or info.st_nlink != 1):
             raise ValueError('unreadable, aliased or nonregular private input')
+        if private and stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError('private file must be regular exclusive 0600')
         raw = stream.read(cap + 1)
         if len(raw) > cap:
             raise ValueError('bounded file exceeds protocol cap')
@@ -222,11 +225,23 @@ def _locations(plan, home, approved, original=None, authorization=None):
     return paths
 
 
-def _plan(raw, approved, home):
+def _plan_input(raw, approved, home):
+    """Exact retained identity/shape only; no original-world validation."""
     if len(raw) > PLAN_BYTES or _sha(raw) != approved:
         raise ValueError('approved plan-file SHA256 mismatch or byte cap exceeded')
-    # Preserve the existing plan protocol and its complete identity/review gate.
     plan = m._json(raw)
+    m._plan_request(plan, home)
+    m._hash(plan)
+    if (not isinstance(plan['destinations'], dict) or 'user' not in plan['destinations']
+            or not 1 <= len(plan['destinations']) <= MAX_DOMAINS
+            or set(plan['destinations']) != {'user', *plan['project_roots']}):
+        raise ValueError('destination count cap or identity mismatch')
+    return plan
+
+
+def _plan(raw, approved, home):
+    # Public C1 retains the complete original-world identity/review gate.
+    plan = _plan_input(raw, approved, home)
     try:
         result = m.validate_plan(plan, home_dir=home)
     except (KeyError, TypeError, AttributeError, RecursionError) as exc:
@@ -257,7 +272,8 @@ def _bindings(paths):
     return bindings
 
 
-def _check_bindings(bindings, paths):
+def _binding_claims(bindings, paths):
+    """Closed retained binding shape, independent of today's filesystem."""
     m._shape(bindings, set(paths), 'directory bindings')
     for role, value in bindings.items():
         m._shape(value, BINDING_FIELDS, 'directory binding')
@@ -269,14 +285,63 @@ def _check_bindings(bindings, paths):
         if value['existed']:
             if (value['parent_path'] is not None or value['parent_device'] is not None
                     or value['parent_inode'] is not None or value['scaffolding'] != []
-                    or _identity(paths[role]) != (value['device'], value['inode'])):
-                raise ValueError('directory identity changed')
+                    or value['device'] is None or value['inode'] is None):
+                raise ValueError('invalid existing directory binding')
         else:
             if value['device'] is not None or value['inode'] is not None:
                 raise ValueError('invalid absent directory binding')
+            parent = _path(value['parent_path'])
+            path = paths[role]
+            if (str(parent) != value['parent_path'] or parent not in path.parents
+                    or value['parent_device'] is None or value['parent_inode'] is None
+                    or value['scaffolding'] != list(reversed([str(p) for p in (path, *path.parents)
+                        if p != parent and parent in p.parents]))):
+                raise ValueError('invalid absent directory scaffolding')
+
+
+def _check_bindings(bindings, paths):
+    _binding_claims(bindings, paths)
+    for role, value in bindings.items():
+        if value['existed']:
+            if _identity(paths[role]) != (value['device'], value['inode']):
+                raise ValueError('directory identity changed')
+        else:
             # Current C1 has no canonical scaffolding. Any appearance is drift.
             if value != _bindings({role: paths[role]})[role]:
                 raise ValueError('absent directory or parent identity changed')
+
+
+def _check_transition_bindings(bindings, paths, plan, completed):
+    """Pin every existing C1 role; newly observed prefix inodes are NOT owned.
+
+    C2 must have just proven the logical prefix. Only originally absent exact
+    store scaffolds for completed writing domains may now appear. No journal,
+    lock-FD identity or created-inode ownership is inferred from these bytes.
+    """
+    _binding_claims(bindings, paths)
+    allowed = set()
+    for name in completed:
+        domain = plan['destinations'][name]
+        writing = any(t['destination'] == name for r in plan['records'] for t in r['review']['targets'])
+        if writing and domain['inventory'] == [dict(path='.', kind='absent')]:
+            allowed.update(bindings['canonical:' + name]['scaffolding'])
+    observed = set()
+    for role, path in paths.items():
+        value = bindings[role]
+        if value['existed']:
+            _check_bindings({role: value}, {role: path})
+            continue
+        parent = _path(value['parent_path'])
+        if _identity(parent) != (value['parent_device'], value['parent_inode']):
+            raise ValueError('absent directory or parent identity changed')
+        for name in value['scaffolding']:
+            item = _path(name)
+            if item.exists():
+                _identity(item)
+                if name not in allowed:
+                    raise ValueError('unproven absent directory appeared')
+                observed.add(name)
+    return sorted(observed)
 
 
 def _ready(home) -> tuple[dict, bytes | None]:
@@ -452,13 +517,18 @@ def prepare_job(*, plan_file, approved_plan_file_sha256, authorization_file, hom
         return inspect_job(home_dir=home, job_id=job_id)
 
 
-def inspect_job(*, home_dir, job_id) -> dict:
-    """Read-only, fully checked prepared C1 observation; grants no authority."""
+def _read_prepared_inputs(*, home_dir, job_id):
+    """Closed C1 envelope/layout and immutable bytes, not world validation.
+
+    No progress phases or extra files are accepted. Binding claims are retained
+    as input; the public reader or fresh C2/physical adapter checks their world.
+    """
     backend._digest(job_id)
     home = _path(home_dir)
     base = _base(home)
     jobpath = base / 'jobs' / job_id
-    value = _bounded_json(_read(jobpath / 'job.json', JOB_BYTES), JOB_BYTES)
+    jobraw = _read(jobpath / 'job.json', JOB_BYTES, private=True)
+    value = _bounded_json(jobraw, JOB_BYTES)
     m._shape(value, JOB_FIELDS, 'job')
     if type(value['schema_version']) is not int or value['schema_version'] != 1 or value['kind'] != 'multidomain-job-v1':
         raise ValueError('unsupported job version or kind')
@@ -466,30 +536,58 @@ def inspect_job(*, home_dir, job_id) -> dict:
     authsha = backend._digest(value['authorization_sha256'])
     if value['job_id'] != job_id or value['home'] != str(home) or job_id != _job_id(approved, home):
         raise ValueError('job identity mismatch')
-    authraw = _read(jobpath / 'authorization.json', AUTH_BYTES)
+    authraw = _read(jobpath / 'authorization.json', AUTH_BYTES, private=True)
     if _sha(authraw) != authsha:
         raise ValueError('stored authorization SHA256 mismatch')
     authorization = _authorization(authraw, approved, home, job_id, 'apply')
     if value['original_plan_path'] != authorization['original_plan_path']:
         raise ValueError('job original plan path differs from authorization')
-    plan = _plan(_read(jobpath / 'approved-plan.json', PLAN_BYTES), approved, home)
+    rawplan = _read(jobpath / 'approved-plan.json', PLAN_BYTES, private=True)
+    plan = _plan_input(rawplan, approved, home)
     original = _path(authorization['original_plan_path'])
     paths = _locations(plan, home, approved, original)
-    _check_bindings(value['initial_directory_bindings'], paths)
+    _binding_claims(value['initial_directory_bindings'], paths)
     ready, raw = _ready(home)
     _layout(base, jobpath, ready)
-    if raw is not None and _read(jobpath / ready['raw_blob'], READY_BYTES) != raw:
+    if raw is not None and _read(jobpath / ready['raw_blob'], READY_BYTES, private=True) != raw:
         raise ValueError('initial readiness blob differs')
     expected = _job(approved, authsha, home, original, plan, value['initial_directory_bindings'], ready)
     # Exact typed JSON comparison avoids bool == int and closed nested map gaps.
     if m._hash(value) != m._hash(expected):
         raise ValueError('invalid or progressed C1 job envelope')
-    return dict(job_file=str(jobpath / 'job.json'), job=value)
+    return jobraw, rawplan, authraw
 
 
-def revalidate_authority(*, home_dir, job_id, approved_plan_file_sha256,
-                         authorization_file, action):
-    """Recheck explicit external authority only; does NOT execute an action.
+def inspect_job(*, home_dir, job_id) -> dict:
+    """Read-only, fully checked prepared C1 observation; grants no authority."""
+    jobraw, rawplan, _ = _read_prepared_inputs(home_dir=home_dir, job_id=job_id)
+    home = _path(home_dir)
+    value = _bounded_json(jobraw, JOB_BYTES)
+    approved = value['approved_plan_file_sha256']
+    plan = _plan(rawplan, approved, home)
+    paths = _locations(plan, home, approved, _path(value['original_plan_path']))
+    _check_bindings(value['initial_directory_bindings'], paths)
+    return dict(job_file=str(_base(home) / 'jobs' / job_id / 'job.json'), job=value)
+
+
+class _AuthorityInputs(NamedTuple):
+    """Immutable locator/identity observation; constructing it grants nothing."""
+    original_raw: bytes
+    approved_plan_file_sha256: str
+    home: str
+    job_id: str
+    authorization_file: str
+    action: str
+    original_plan_path: str
+    original_plan_status: str
+    authorization_raw: bytes
+    job_raw: bytes
+    authorization: str = 'not-granted'
+
+
+def _revalidate_job_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                              authorization_file, action):
+    """Recheck external/private authority INPUTS, not current world or consent.
 
     The supplied assertion must match the exact immutable stored assertion.
     Original-file drift is returned privately, never emitted to stdout/stderr.
@@ -507,18 +605,31 @@ def revalidate_authority(*, home_dir, job_id, approved_plan_file_sha256,
         raise ValueError('external assertion cannot be replaced by private job state')
     authraw = _read(authpath, AUTH_BYTES)
     authorization = _authorization(authraw, approved, home, job_id, action)
-    result = inspect_job(home_dir=home, job_id=job_id)
-    value = result['job']
-    plan = m._json(_read(_base(home) / 'jobs' / job_id / 'approved-plan.json', PLAN_BYTES))
+    jobraw, rawplan, retained_auth = _read_prepared_inputs(home_dir=home, job_id=job_id)
+    value = _bounded_json(jobraw, JOB_BYTES)
+    if value['approved_plan_file_sha256'] != approved:
+        raise ValueError('external approved plan identity mismatch')
+    plan = _plan_input(rawplan, approved, home)
     original = _path(authorization['original_plan_path'])
     _locations(plan, home, approved, original, authpath)
     if (_sha(authraw) != value['authorization_sha256']
-            or authraw != _read(_base(home) / 'jobs' / job_id / 'authorization.json', AUTH_BYTES)):
+            or authraw != retained_auth):
         raise ValueError('external authorization differs from immutable assertion')
     try:
-        status = 'exact' if _sha(_read(original, PLAN_BYTES)) == approved else 'changed'
+        status = 'exact' if _read(original, PLAN_BYTES) == rawplan else 'changed'
     except FileNotFoundError:
         status = 'missing'
     if status != 'exact' and (action != 'resume' or not authorization['retain_exact_copy_for_resume']):
         raise ValueError('exact original plan required by explicit authority')
-    return dict(inspection=result, original_plan_status=status)
+    return _AuthorityInputs(rawplan, approved, str(home), job_id, str(authpath), action,
+                            str(original), status, authraw, jobraw)
+
+
+def revalidate_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                         authorization_file, action):
+    """Public prepared-only C1 authority observation; never executes an action."""
+    inputs = _revalidate_job_authority(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    result = inspect_job(home_dir=home_dir, job_id=job_id)
+    return dict(inspection=result, original_plan_status=inputs.original_plan_status)

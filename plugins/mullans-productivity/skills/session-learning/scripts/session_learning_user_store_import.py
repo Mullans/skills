@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from pathlib import Path
 import re
+from typing import NamedTuple
 
 import session_learning_user_store_migrate as m
 
@@ -444,6 +446,176 @@ def _post_inventory(domain, changes, *, project_surfaces=None):
             result[name] = dict(path=name, kind='directory')
             parent = parent.parent
     return result
+
+
+class _TransitionPreparation(NamedTuple):
+    """Immutable observation, NEVER reusable write authorization.
+
+    Inventories/context/physical claims use canonical JSON bytes; changes and
+    preimages are sorted pairs. C4 must acquire real locks and recheck at entry.
+    """
+    status: str
+    destination: str
+    original_raw: bytes
+    approved_plan_file_sha256: str
+    changes: tuple[tuple[Path, bytes | None], ...]
+    preimages: tuple[tuple[Path, bytes | None], ...]
+    marker_raw: bytes | None
+    before_inventory_raw: bytes
+    after_inventory_raw: bytes
+    before_context_raw: bytes
+    after_context_raw: bytes
+    confinement: Path
+    physical_expectations_raw: bytes
+    authorization: str = 'not-granted'
+
+
+def _physical_transition_inputs(plan, approved, transition):
+    """Fresh descriptors for declared inputs, not an unrelated home scan.
+
+    C2 separately proves logical state. No source=destination exemption: even
+    an identical lexical role passes the same nlink/no-follow checks.
+    """
+    import session_learning_user_store_coordinator as c
+    count = 0
+
+    def inventory(root, entries):
+        nonlocal count
+        count += len(entries)
+        if count > c.MAX_NODES:
+            raise ValueError('physical input inventory cap exceeded')
+        for entry in entries:
+            path = c._path(root if entry['path'] == '.' else root / _relative(entry['path']))
+            if entry['kind'] == 'file':
+                raw = c._read(path, c.PLAN_BYTES)
+                if c._sha(raw) != entry['sha256']:
+                    raise ValueError('physical input bytes changed')
+            elif entry['kind'] == 'directory':
+                c._identity(path)
+            elif entry['kind'] != 'absent' or path.exists():
+                raise ValueError('physical input absence changed')
+
+    def context(root, store, surfaces):
+        nonlocal count
+        count += len(surfaces)
+        if count > c.MAX_NODES:
+            raise ValueError('physical input inventory cap exceeded')
+        for name, digest in surfaces:
+            path = c._path(root / _relative(name))
+            protected = [c._base(Path(plan['home'])),
+                         Path(plan['home']) / '.agents/learning/projects']
+            protected.extend(Path(d['store']) for d in plan['destinations'].values()
+                             if Path(d['store']) != store)
+            protected.extend(Path(p) for p in [*plan['project_roots'].values(),
+                                               *plan['source_project_roots'].values()]
+                             if Path(p) != root)
+            if any(c._overlap(path, item) for item in protected):
+                raise ValueError('context overlaps protected operational/source/domain location')
+            if digest is None:
+                if path.exists():
+                    raise ValueError('physical context absence changed')
+            elif c._sha(c._read(path, c.PLAN_BYTES)) != digest:
+                raise ValueError('physical context bytes changed')
+
+    inventory(Path(plan['home']) / '.agents/learning/projects', plan['source_inventory'])
+    stores = set()
+    for name, domain in plan['destinations'].items():
+        entries, surfaces = domain['inventory'], domain['context_surfaces']
+        writing = any(t['destination'] == name for r in plan['records'] for t in r['review']['targets'])
+        if name in transition['completed'] and writing:
+            prepared = _prepare_domain(plan, approved, name, baseline=transition['baselines'][name])
+            entries = list(prepared['inventory'].values())
+            surfaces = prepared['context_surfaces']
+        store = Path(domain['store'])
+        inventory(store, entries)
+        context(Path(domain['root']), store, surfaces)
+        stores.add(str(store))
+    # Exactly declared retained inputs already inspected by C2's fresh planner,
+    # not arbitrary checkouts under home or every source-project mapping.
+    retained = {link['canonical_domain']['store'] for link in plan['historical_links']
+                if 'canonical_domain' in link} - stores
+    for name in sorted(retained):
+        store = c._path(name)
+        domain, _ = m._destination(store.parent, store)
+        if domain['blockers']:
+            raise ValueError('invalid retained physical canonical inputs')
+        inventory(store, domain['inventory'])
+        context(store.parent, store, domain['context_surfaces'])
+
+
+def _prepare_transition_domain(*, original_raw, approved_plan_file_sha256, transition,
+                               home_dir, destination, job_id, authorization_file, action):
+    """Read-only next-domain preparation from fresh authority + C2 + C3a.
+
+    Accept locators, never caller authority observations, sampled bindings or a
+    cached _ValidatedTransition. No locks, scaffolds, progress, recovery or core
+    transaction calls. Source/private binding is distinct from C2 world proof.
+    """
+    import session_learning_user_store_coordinator as c
+    inputs = c._revalidate_job_authority(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    if action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward preparation action required')
+    if type(original_raw) is not bytes or original_raw != inputs.original_raw:
+        raise ValueError('supplied original raw bytes differ from immutable authority')
+    # Snapshot the protocol, not the world. No caller can redirect derivation
+    # by mutating maps after fresh C2 validation consumes the original views.
+    transition = copy.deepcopy(transition)
+    validated = m._validate_transition(original_raw, approved_plan_file_sha256,
+                                        transition, home_dir=home_dir)
+    offset = len(validated.completed)
+    if (offset == len(validated.domain_order) or type(destination) is not str
+            or destination != validated.domain_order[offset]):
+        raise ValueError('only the exact next domain may be prepared')
+    plan = m._json(original_raw)
+    home = c._path(home_dir)
+    paths = c._locations(plan, home, approved_plan_file_sha256,
+                         c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
+    job = c._bounded_json(inputs.job_raw, c.JOB_BYTES)
+    initial = job['initial_directory_bindings']
+    observed = c._check_transition_bindings(initial, paths, plan, validated.completed)
+    _physical_transition_inputs(plan, approved_plan_file_sha256, transition)
+    domain = plan['destinations'][destination]
+    root, store = Path(domain['root']), Path(domain['store'])
+    confinement = store if destination == 'user' else root
+    writing = any(t['destination'] == destination for r in plan['records'] for t in r['review']['targets'])
+    if writing:
+        prepared = _prepare_domain(plan, approved_plan_file_sha256, destination,
+                                    baseline=transition['baselines'][destination])
+        changes, marker = prepared['changes'], e._json_bytes(prepared['marker'])
+        after = sorted(prepared['inventory'].values(), key=lambda row: row['path'])
+        context = prepared['context_surfaces']
+    else:
+        changes, marker = {}, None
+        after, context = domain['inventory'], domain['context_surfaces']
+    files, contexts = _baseline_bytes(plan, destination, transition['baselines'][destination])
+    before = {store / name: raw for name, raw in files.items()}
+    before.update({root / name: raw for name, raw in contexts.items()})
+    preimages = {}
+    for path in changes:
+        path = c._path(path)
+        if not path.is_relative_to(confinement) or path == confinement or c._overlap(path, c._base(home)):
+            raise ValueError('unconfined preparation target')
+        if not path.is_relative_to(store) and path not in {root / 'AGENTS.md', root / 'CLAUDE.md'}:
+            raise ValueError('unapproved preparation context target')
+        actual = c._read(path, c.PLAN_BYTES) if path.exists() else None
+        if actual != before.get(path):
+            raise ValueError('actual target preimage differs from original baseline')
+        preimages[path] = actual
+    physical = dict(initial_bindings=initial, current_bindings=c._bindings(paths),
+        prospective_target_parents=c._bindings({str(path.parent): path.parent for path in changes}),
+        observed_prefix_directories_not_owned=observed,
+        locked_fd_proof=False, scaffold_ownership_proof=False)
+    def encoded(value):
+        return json.dumps(value, sort_keys=True, separators=(',', ':'),
+                          ensure_ascii=True, allow_nan=False).encode('utf-8')
+    return _TransitionPreparation('prepared-readonly' if writing else 'verified-no-write',
+        destination, original_raw, approved_plan_file_sha256,
+        tuple(sorted(changes.items())), tuple(sorted(preimages.items())), marker,
+        encoded(domain['inventory']), encoded(after),
+        encoded(domain['context_surfaces']), encoded(context), confinement,
+        encoded(physical))
 
 
 def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination,
