@@ -778,6 +778,53 @@ def _validate_active_domain(*, original_raw, approved_plan_file_sha256, home_dir
         authorization_file=authorization_file, action=action, active_transaction=active_transaction)
 
 
+def _validate_clean_user_poststate(*, original_raw, approved_plan_file_sha256, home_dir,
+                                   destination, job_id, authorization_file, action,
+                                   expected_prepared_raw):
+    """Fresh read-only clean USER observation while private A1 remains armed.
+
+    Reacquire real authority, all original baselines and the full blob closure;
+    never accept a caller world, completed-prefix claim, owner or writer grant.
+    This function takes no locks and changes no state. Its revision return is
+    only an observation, not private completion or permission to publish again.
+    """
+    import session_learning_user_store_coordinator as c
+    if type(destination) is not str or destination != 'user':
+        raise ValueError('only original first USER clean poststate is supported')
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward clean poststate action required')
+    if type(expected_prepared_raw) is not bytes:
+        raise ValueError('exact invocation prepared bytes required')
+    _, plan, job, evidence, baselines, _, observed_raw, paths = _read_armed_domain(
+        original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    if observed_raw != expected_prepared_raw:
+        raise ValueError('exact held prearm changed after canonical cleanup')
+    completed = dict(schema_version=1, kind='committed-prefix-v1',
+                     completed=['user'], baselines=baselines)
+    m._validate_transition(original_raw, approved_plan_file_sha256, completed, home_dir=home_dir)
+    _physical_transition_inputs(plan, approved_plan_file_sha256, completed)
+    store = Path(plan['destinations'][destination]['store'])
+    domain, _ = m._destination(Path(plan['destinations'][destination]['root']), store)
+    after = evidence['expected_after']
+    if (domain['inventory'] != after['inventory']
+            or domain['context_surfaces'] != after['context_surfaces']
+            or _revision(domain) != after['domain_revision']):
+        raise ValueError('postcleanup whole-domain inventory/context/revision differs')
+    prepared = _prepare_domain(plan, approved_plan_file_sha256, destination,
+                               baseline=baselines[destination])
+    marker_path = store / '.import-completions' / (evidence['import_id'] + '.json')
+    marker_raw = c._read(marker_path, 1048576)
+    if (marker_raw != e._json_bytes(prepared['marker'])
+            or m._completion_marker(marker_raw, marker_path.name) != prepared['marker']):
+        raise ValueError('postcleanup marker differs from original approval')
+    _snapshot(plan, destination)
+    c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
+                            destination, evidence['owned_directories'])
+    return _revision(domain)
+
+
 def _publish_transition_domain(*, original_raw, approved_plan_file_sha256, transition,
                                home_dir, destination, job_id, authorization_file, action):
     """Publish ONLY first writing USER, leaving private ARMED/PREPARED evidence.
@@ -839,28 +886,10 @@ def _publish_transition_domain(*, original_raw, approved_plan_file_sha256, trans
             published = True
             # Journal is already gone. Every following failure is deliberately
             # committed-but-unrecorded; no generic recover/delete/rollback here.
-            current = _read_armed_domain(**locators)
-            if current[6] != prepared_raw:
-                raise ValueError('exact held prearm changed after canonical cleanup')
-            completed = dict(original_transition, completed=['user'])
-            m._validate_transition(original_raw, approved_plan_file_sha256, completed,
-                                   home_dir=home_dir)
-            _physical_transition_inputs(plan, approved_plan_file_sha256, completed)
-            domain, _ = m._destination(Path(plan['destinations'][destination]['root']), store)
-            after = evidence['expected_after']
-            if (domain['inventory'] != after['inventory']
-                    or domain['context_surfaces'] != after['context_surfaces']
-                    or _revision(domain) != after['domain_revision']):
-                raise ValueError('postcleanup whole-domain inventory/context/revision differs')
-            marker_path = store / '.import-completions' / (evidence['import_id'] + '.json')
-            if m._completion_marker(c._read(marker_path, 1048576), marker_path.name) != prepared['marker']:
-                raise ValueError('postcleanup marker differs from original approval')
-            _snapshot(plan, destination)
-            c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
-                                    destination, evidence['owned_directories'])
+            revision = _validate_clean_user_poststate(**locators, expected_prepared_raw=prepared_raw)
             result = dict(status='published-unrecorded', destination=destination,
                 import_id=evidence['import_id'], transaction_id=evidence['transaction_id'],
-                domain_revision=_revision(domain), job_private_state='applying-prepared')
+                domain_revision=revision, job_private_state='applying-prepared')
         # Do NOT return from inside the context: its existing finally checks and
         # actual canonical FD/private ownership release must first succeed.
         return result

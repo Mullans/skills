@@ -1086,6 +1086,72 @@ def _derive_closed_prearm(raw, plan, job, load_blob):
     return value, baselines, blobs
 
 
+def _derive_private_completion(prepared_raw, plan, original_job, load_blob):
+    """Pure seven-field future representation, NEVER production acceptance.
+
+    The original C1 job and complete persisted prearm/blob closure determine
+    this value. No current-world, journal-cleanup, provenance or held-lock proof
+    follows from constructing it; production readers still refuse completion.
+    """
+    job = _bounded_json(m.engine._json_bytes(original_job), JOB_BYTES)
+    m._shape(job, JOB_FIELDS, 'original completion job')
+    m._shape(plan, m.TOP_FIELDS, 'original completion plan')
+    if type(plan['plan_schema_version']) is not int or plan['plan_schema_version'] != m.PLAN_VERSION:
+        raise ValueError('unsupported original completion plan version')
+    home = _lexical_path(job['home'])
+    original = _lexical_path(job['original_plan_path'])
+    approved = backend._digest(job['approved_plan_file_sha256'])
+    authsha = backend._digest(job['authorization_sha256'])
+    if (plan['home'] != str(home) or type(plan['destinations']) is not dict
+            or not 1 <= len(plan['destinations']) <= MAX_DOMAINS
+            or set(plan['destinations']) != {'user', *plan['project_roots']}):
+        raise ValueError('original completion plan domain/home mismatch')
+    ready = job['initial_ready']
+    m._shape(ready, {'existed', 'raw_sha256', 'raw_blob'}, 'original readiness')
+    if type(ready['existed']) is not bool:
+        raise ValueError('invalid original readiness existence')
+    if ready['existed']:
+        digest = backend._digest(ready['raw_sha256'])
+        if _blob_reference(ready['raw_blob']) != digest:
+            raise ValueError('invalid original readiness reference')
+        ready_raw = load_blob(ready['raw_blob'])
+        if _sha(ready_raw) != digest:
+            raise ValueError('original readiness blob SHA256 mismatch')
+        _evidence_equal(_bounded_json(ready_raw, READY_BYTES), m.engine.USER_STORE_READY,
+                        'original readiness blob')
+    elif ready['raw_sha256'] is not None or ready['raw_blob'] is not None:
+        raise ValueError('invalid original readiness absence')
+    expected_job = _job(approved, authsha, home, original, plan,
+                        job['initial_directory_bindings'], ready)
+    _evidence_equal(job, expected_job, 'original C1 completion job')
+    evidence, baselines, _ = _decode_prearm(prepared_raw, plan, job, load_blob)
+    if evidence['destination'] != 'user':
+        raise ValueError('only original first USER completion representation is supported')
+    # The accepted decoder returns parsed claims after typed comparison, so
+    # nested object insertion order still belongs to the caller. Hash the actual
+    # shared C3a derivation from validated original baselines instead; leave the
+    # older decoder's return contract and the exact raw prepared digest intact.
+    derived: dict
+    derived, _ = _evidence(plan, job, baselines, evidence['destination'],
+        evidence['transaction_id'], evidence['expected_before']['journal']['target_identities'],
+        owned_directories=evidence['owned_directories'])
+    after = derived['expected_after']
+    revision = after['domain_revision']
+    clean = dict(inventory=after['inventory'], context_surfaces=after['context_surfaces'],
+                 domain_revision=revision)
+    return dict(schema_version=1, job_id=job['job_id'], destination='user',
+        prepared_sha256=_sha(prepared_raw), import_id=derived['import_id'],
+        domain_revision=revision, poststate_sha256=_sha(m.engine._json_bytes(clean)))
+
+
+def _decode_private_completion(raw, prepared_raw, plan, original_job, load_blob):
+    """Strict typed comparison to the same pure derivation; no IO fallback."""
+    actual = _bounded_json(raw, _EVIDENCE_BYTES)
+    expected = _derive_private_completion(prepared_raw, plan, original_job, load_blob)
+    _evidence_equal(actual, expected, 'private completion derivation')
+    return expected
+
+
 def _private_directory(path, allowed):
     _identity(path)
     if stat.S_IMODE(path.lstat().st_mode) != 0o700:
