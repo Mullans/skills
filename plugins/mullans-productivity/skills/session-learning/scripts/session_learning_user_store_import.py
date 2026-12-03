@@ -11,7 +11,10 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from session_learning_user_store_coordinator import _AuthorityInputs, _CompletedStorePrefix
 
 import session_learning_user_store_migrate as m
 
@@ -714,8 +717,8 @@ def _observe_committed_user_prefix(*, original_raw, approved_plan_file_sha256,
 
 class _CompletedPrefixObservation(NamedTuple):
     """Invocation-local observations, not permission for a future owner."""
-    inputs: object
-    state: object
+    inputs: _AuthorityInputs
+    state: _CompletedStorePrefix
     paths: dict
     bindings: dict
     completed: tuple
@@ -964,12 +967,19 @@ def _active_journal_body(*, plan, evidence, baselines, load_blob, destination,
 
 def _validate_prefix_prewrite(*, original_raw, approved, home, plan, job, baselines,
                               paths, user_evidence, project_owned, pins):
+    return _writing_prefix_prewrite(original_raw=original_raw, approved=approved,
+        home=home, plan=plan, baselines=baselines, completed=('user',),
+        evidence={'user': user_evidence}, destination=job['domain_order'][1],
+        project_owned=project_owned, pins=pins)
+
+
+def _writing_prefix_prewrite(*, original_raw, approved, home, plan, baselines,
+        completed, evidence, destination, project_owned, pins):
     """Positive USER-complete/PROJECT-original acquisition under actual owners.
 
     Every planner inventory/receipt/subroot query uses this same verified reader.
     Sources and all unrelated stores retain real IO and error channels.
     """
-    destination = job['domain_order'][1]
     store = Path(plan['destinations'][destination]['store'])
     owned_paths = {Path(row['path']) for row in project_owned}
     def verified_tree(root):
@@ -988,12 +998,13 @@ def _validate_prefix_prewrite(*, original_raw, approved, home, plan, job, baseli
             projected = [dict(path='.', kind='absent')]
         return projected, blobs, errors
     transition = dict(schema_version=1, kind='committed-prefix-v1',
-                      completed=['user'], baselines=baselines)
+                      completed=list(completed), baselines=baselines)
     m._validate_transition_world(original_raw, approved, transition,
         home_dir=home, _tree_reader=verified_tree, _active_domain=None)
     _physical_transition_world(plan, approved, transition, _canonical_tree_reader=verified_tree)
-    _domain_poststate_body(plan=plan, approved=approved, destination='user',
-                           evidence=user_evidence, baselines=baselines)
+    for name in completed:
+        _domain_poststate_body(plan=plan, approved=approved, destination=name,
+                               evidence=evidence[name], baselines=baselines)
     pins()
 
 
@@ -1047,14 +1058,61 @@ def _validate_prefix_clean(*, original_raw, approved, home, plan, job, baselines
                            paths, user_evidence, project_evidence, pins):
     """Ordinary public full-prefix C2 plus BOTH complete physical/domain proofs."""
     destination = job['domain_order'][1]
+    return _writing_prefix_clean(original_raw=original_raw, approved=approved,
+        home=home, plan=plan, baselines=baselines, completed=('user', destination),
+        evidence={'user': user_evidence, destination: project_evidence}, pins=pins)
+
+
+def _writing_prefix_clean(*, original_raw, approved, home, plan, baselines,
+                          completed, evidence, pins):
     transition = dict(schema_version=1, kind='committed-prefix-v1',
-                      completed=['user', destination], baselines=baselines)
+                      completed=list(completed), baselines=baselines)
     m._validate_transition(original_raw, approved, transition, home_dir=home)
     _physical_transition_inputs(plan, approved, transition)
-    for name, evidence in (('user', user_evidence), (destination, project_evidence)):
+    for name in completed:
         _domain_poststate_body(plan=plan, approved=approved, destination=name,
-                               evidence=evidence, baselines=baselines)
+                               evidence=evidence[name], baselines=baselines)
     pins()
+
+
+def _verify_next_store_active_journal(*, original_raw, approved_plan_file_sha256,
+        home_dir, destination, job_id, authorization_file, action, active_transaction):
+    """Fresh actual full prefix and exact own live journal at EVERY query."""
+    import session_learning_user_store_coordinator as c
+    authority = dict(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    inputs = c._revalidate_next_store_authority(**authority)
+    state = c._acquire_next_store_preparation(home_dir=home_dir, job_id=job_id)
+    if (type(original_raw) is not bytes or original_raw != inputs.original_raw
+            or state.closure[:3] != (inputs.job_raw, original_raw, inputs.authorization_raw)
+            or type(destination) is not str or state.selected != destination):
+        raise ValueError('fresh exact next project preparation authority required')
+    paths = c._locations(state.plan, c._path(home_dir), approved_plan_file_sha256,
+        c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
+    names = (*state.completed, destination)
+    def pins():
+        c._check_completed_store_bindings(state.plan, state.original_job, state.baselines,
+                                          paths, names, state.evidence)
+    def load(reference):
+        digest = c._blob_reference(reference)
+        raw = c._read(c._base(c._path(home_dir)) / 'jobs' / job_id / reference,
+                      c._EVIDENCE_BYTES, private=True)
+        if raw != state.blobs[digest]:
+            raise ValueError('active prefix blob changed during acquisition')
+        return raw
+    pins()
+    result = _active_journal_body(plan=state.plan, evidence=state.evidence[destination],
+        baselines=state.baselines, load_blob=load, destination=destination,
+        active_transaction=active_transaction, approved=approved_plan_file_sha256,
+        completed=list(names), pins=pins)
+    for name in state.completed:
+        _domain_poststate_body(plan=state.plan, approved=approved_plan_file_sha256,
+            destination=name, evidence=state.evidence[name], baselines=state.baselines)
+    if (c._revalidate_next_store_authority(**authority) != inputs
+            or c._acquire_next_store_preparation(home_dir=home_dir, job_id=job_id) != state):
+        raise ValueError('active full prefix authority or physical closure changed')
+    return result
 
 
 def _validate_active_domain(*, original_raw, approved_plan_file_sha256, home_dir,
@@ -1323,6 +1381,39 @@ def _publish_and_complete_first_project(*, original_raw, approved_plan_file_sha2
         if published:
             raise ValueError('canonical project publication completed; private completion not confirmed; '
                              'private phase may be prepared, partial or completed; maintenance required') from exc
+        raise
+
+
+def _publish_and_complete_next_store(*, original_raw, approved_plan_file_sha256,
+        home_dir, destination, job_id, authorization_file, action):
+    """Publish only the exact next writing project; never replay or adopt partials."""
+    import session_learning_user_store_coordinator as c
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    published = False
+    try:
+        with c._owned_next_project_completion(**request) as held:
+            evidence = c._closed_json(held.prepared_raw, c._EVIDENCE_BYTES)
+            confinement = c._path(evidence['confinement'])
+            def validate(transaction):
+                held.active(transaction)
+                return []
+            held.prewrite()
+            e._apply_guarded_file_transaction(confinement, dict(held.changes),
+                transaction_store=confinement / '.session-learning',
+                transaction_id=evidence['transaction_id'], active_validator=validate)
+            published = True
+            held.after_cleanup()
+            result = dict(status='published-recorded', destination=destination,
+                import_id=evidence['import_id'], transaction_id=evidence['transaction_id'],
+                domain_revision=evidence['expected_after']['domain_revision'],
+                job_private_state='applying-project-committed')
+        return result
+    except Exception as exc:
+        if published:
+            raise ValueError('canonical project publication completed; private completion not confirmed; '
+                             'earlier completed stores remain published; maintenance required') from exc
         raise
 
 
