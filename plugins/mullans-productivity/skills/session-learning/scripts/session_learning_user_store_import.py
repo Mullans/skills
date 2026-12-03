@@ -618,6 +618,133 @@ def _prepare_transition_domain(*, original_raw, approved_plan_file_sha256, trans
         encoded(physical))
 
 
+def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
+                           destination, job_id, authorization_file, action, active_transaction):
+    """Fresh evidence + live IO observation, never ownership or writer permission.
+
+    No locks are acquired here. The eventual controller must retain its actual
+    private -> checked canonical lock contexts through the core callback. A
+    constructible descriptor (or this return value) cannot establish a held FD.
+    """
+    import session_learning_user_store_coordinator as c
+    inputs = c._revalidate_forward_authority(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    if type(original_raw) is not bytes or original_raw != inputs.original_raw:
+        raise ValueError('supplied original raw bytes differ from immutable authority')
+    jobraw, rawplan, authraw, preparedraw = c._read_forward_inputs(home_dir=home_dir, job_id=job_id)
+    if (jobraw != inputs.job_raw or rawplan != original_raw or authraw != inputs.authorization_raw
+            or preparedraw is None):
+        raise ValueError('fresh armed authority changed or prearm missing')
+    plan = c._plan_input(rawplan, approved_plan_file_sha256, c._path(home_dir))
+    job = c._bounded_json(jobraw, c.JOB_BYTES)
+    jobpath = c._base(c._path(home_dir)) / 'jobs' / job_id
+    def load_blob(reference):
+        digest = c._blob_reference(reference)
+        raw = c._read(jobpath / reference, c._EVIDENCE_BYTES, private=True)
+        if c._sha(raw) != digest:
+            raise ValueError('private blob SHA256 mismatch')
+        return raw
+    evidence, baselines, _ = c._decode_prearm(preparedraw, plan, job, load_blob)
+    if type(destination) is not str or destination != evidence['destination']:
+        raise ValueError('active destination differs from exact armed domain')
+    paths = c._locations(plan, c._path(home_dir), approved_plan_file_sha256,
+        c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
+    c._check_bindings(job['initial_directory_bindings'], paths)
+    domain = plan['destinations'][destination]
+    root, store = Path(evidence['confinement']), Path(domain['store'])
+    parent = store / '.transactions'
+    txndir = parent / evidence['transaction_id']
+    active = active_transaction
+    try:
+        if (active.transaction_id != evidence['transaction_id'] or active.root != root
+                or active.transaction_store != store or active.transaction_dir != txndir):
+            raise ValueError('active transaction locator mismatch')
+        journal = load_blob(evidence['expected_after']['journal']['journal_blob'])
+        if type(active.journal_raw) is not bytes or active.journal_raw != journal:
+            raise ValueError('active journal differs from persisted engine bytes')
+        effective, identities, backups = [], [], {}
+        for row in evidence['changes']:
+            path = root / row['relative_to_confinement']
+            c._identity(path.parent)  # Existing parents only; no owned scaffolds.
+            after = None if row['after_blob'] is None else load_blob(row['after_blob'])
+            actual = c._read(path, c.PLAN_BYTES) if c._path(path).exists() else None
+            if actual != after:
+                raise ValueError('active candidate does not match exact derived postbytes')
+            if row['before_sha256'] != row['after_sha256']:
+                index = len(effective)
+                effective.append((path, after))
+                if row['before_blob'] is not None:
+                    backups[f'{index:04d}.bak'] = load_blob(row['before_blob'])
+        for row in evidence['expected_before']['journal']['target_identities']:
+            identity = None if row['device'] is None else (row['device'], row['inode'])
+            identities.append((root / row['relative_to_confinement'], identity))
+        if active.changes != tuple(effective) or active.target_identities != tuple(identities):
+            raise ValueError('active effective candidates or pre-replacement identities differ')
+        # Inodes in the descriptor are PRE replacement; comparing them with the
+        # current atomically replaced target inodes would reject valid execution.
+        for _, identity in active.target_identities:
+            if identity is not None and (type(identity) is not tuple or len(identity) != 2
+                    or any(type(number) is not int for number in identity)):
+                raise ValueError('invalid active target identity observation')
+    except (AttributeError, TypeError) as exc:
+        raise ValueError('malformed active transaction observation') from exc
+    directory_ids = {}
+    for path in (parent, txndir):
+        directory_ids[path] = c._identity(path)
+        mode = path.lstat().st_mode
+        if not mode & 0o444 or not mode & 0o111:
+            raise ValueError('unreadable active metadata directory')
+    if {p.name for p in parent.iterdir()} != {evidence['transaction_id']}:
+        raise ValueError('foreign or incomplete active transaction parent')
+    expected_files = {'journal.json': journal, **backups}
+    if {p.name for p in txndir.iterdir()} != set(expected_files):
+        raise ValueError('extra or missing active journal children')
+    file_ids = {}
+    for name, expected in expected_files.items():
+        raw, info = c._read_checked(txndir / name, c._EVIDENCE_BYTES, private=True)
+        if raw != expected:
+            raise ValueError('active journal or backup bytes differ from independent prearm')
+        file_ids[name] = (info.st_dev, info.st_ino)
+    # Prove the COMPLETE real store, not just the guarded target subset. The
+    # codec's afterinventory models cleanup; add only actual engine metadata to
+    # that derived inventory for this live comparison. No caller afterinventory.
+    metadata = '.transactions/' + evidence['transaction_id']
+    expected_inventory = list(evidence['expected_after']['inventory'])
+    expected_inventory.extend([dict(path='.transactions', kind='directory'),
+                               dict(path=metadata, kind='directory')])
+    expected_inventory.extend(dict(path=metadata + '/' + name, kind='file', sha256=c._sha(raw))
+                              for name, raw in expected_files.items())
+    actual_inventory, _, inventory_errors = m._tree(store)
+    if inventory_errors or actual_inventory != sorted(expected_inventory, key=lambda row: row['path']):
+        raise ValueError('active store differs from complete derived postinventory and exact metadata')
+    # Fresh physical source/other-domain checks use the shared C3b reader. The
+    # selected domain is the derived poststate, not a committed progress claim.
+    physical = dict(schema_version=1, kind='committed-prefix-v1',
+                    completed=[destination], baselines=baselines)
+    _physical_transition_inputs(plan, approved_plan_file_sha256, physical)
+    for path, identity in directory_ids.items():
+        if c._identity(path) != identity:
+            raise ValueError('active metadata directory changed during proof')
+    if ({p.name for p in parent.iterdir()} != {evidence['transaction_id']}
+            or {p.name for p in txndir.iterdir()} != set(expected_files)):
+        raise ValueError('active metadata layout changed during proof')
+    for name, identity in file_ids.items():
+        raw, info = c._read_checked(txndir / name, c._EVIDENCE_BYTES, private=True)
+        if (info.st_dev, info.st_ino) != identity or raw != expected_files[name]:
+            raise ValueError('active metadata file changed during proof')
+    c._check_bindings(job['initial_directory_bindings'], paths)
+    return plan, evidence, baselines
+
+
+def _validate_active_domain(*, original_raw, approved_plan_file_sha256, home_dir,
+                            destination, job_id, authorization_file, action, active_transaction):
+    """Read-only fresh callback observation; no publication, progress or locks."""
+    return m._validate_active_transition(original_raw, approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action, active_transaction=active_transaction)
+
+
 def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination,
                   expected_domain_revision=None):
     """Apply exactly one approved domain or verify an exact-poststate retry.

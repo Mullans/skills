@@ -74,6 +74,8 @@ Do not apply `JOB_BYTES`/`AUTH_BYTES` to plans, raw baseline blobs or prepared p
 
 ## C4b.2: prove metadata, then acquire every source/domain without waivers
 
+**Implementation cut C4b.2a (after accepted C4b.1 `07c3957b`):** first implement the read-only exact active-journal validator and complete private acquisition routing on already existing roots/parents, with `owned_directories=[]`. Exercise it inside actual guarded-core callbacks under actual checked lock contexts, without adding a publisher, lock acquisition inside the validator, private writes or recovery. Its standalone observations cannot prove a lock is held from a constructible tuple. C4b.2b must then add exclusive scaffold provenance and persistence/controller composition before absent-root publication is enabled. Pending other-domain and source-only foreign journals must be tested now; any combined already-committed-domain case requiring unavailable C5 job-owned progress remains explicitly unexecuted at that gate rather than faking receipts or adopted prefixes.
+
 Add these narrow internal seams; none treats a constructible return as permission:
 
 ```python

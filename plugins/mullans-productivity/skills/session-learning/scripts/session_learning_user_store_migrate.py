@@ -282,9 +282,9 @@ def _project_configuration(raw):
         raise ValueError('invalid project configuration executable')
 
 
-def _destination(root, store):
+def _destination(root, store, *, _tree_reader=None):
     _absolute(store.parent)
-    inventory, blobs, errors = _tree(store)
+    inventory, blobs, errors = (_tree if _tree_reader is None else _tree_reader)(store)
     for entry in inventory:
         if entry['path'] == '.':
             if entry['kind'] not in {'directory', 'absent'}:
@@ -903,12 +903,18 @@ def _historical_links(drafts, handoffs, receipts, records, home, origins):
 
 def build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED):
     """Return private JSON data only; never create a directory or output file."""
+    return _build_plan(home_dir=home_dir, project_roots=project_roots,
+                       source_project_roots=source_project_roots, _tree_reader=_tree)
+
+
+def _build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED, _tree_reader):
+    """One planner; only private active validation binds a verified acquisition."""
     projects = _project_roots({} if project_roots is None else project_roots)
     origins = _source_project_roots({} if source_project_roots is _OMITTED else source_project_roots)
     home = _absolute(home_dir)
     learning = home / '.agents/learning'
     _absolute(learning)
-    inventory, blobs, blockers = _tree(learning / 'projects')
+    inventory, blobs, blockers = _tree_reader(learning / 'projects')
     partitions = {item['path'] for item in inventory
                   if PARTITION.fullmatch(item['path']) and item['kind'] == 'directory'}
     if set(origins) - partitions:
@@ -919,9 +925,10 @@ def build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED):
             if child.name not in {'projects', 'user'}:
                 blockers.append('unknown learning layout')
     destinations = {}
-    destinations['user'], _ = _destination(home, learning / 'user')
+    destinations['user'], _ = _destination(home, learning / 'user', _tree_reader=_tree_reader)
     for name, root in projects.items():
-        destinations[name], _ = _destination(Path(root), Path(root) / '.session-learning')
+        destinations[name], _ = _destination(Path(root), Path(root) / '.session-learning',
+                                            _tree_reader=_tree_reader)
     if len({d['store'] for d in destinations.values()}) != len(destinations):
         raise ValueError('destination aliases')
     records, receipts, staged_drafts, handoffs = [], [], [], {}
@@ -1019,7 +1026,7 @@ def build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED):
                          if link['link_schema_version'] == CURRENT_LINK_VERSION
                          or (link['link_schema_version'] == UNFINALIZED_LINK_VERSION
                              and link['family'] != 'legacy-local-incoming-v1')} - destination_stores):
-        journal, _, journal_errors = _tree(Path(store) / '.transactions')
+        journal, _, journal_errors = _tree_reader(Path(store) / '.transactions')
         if journal_errors or any(entry['path'] != '.' for entry in journal) or journal[0]['kind'] not in {'absent', 'directory'}:
             blockers.append('pending current source journal requires reviewed maintenance')
     blockers.extend(link_errors)
@@ -1029,7 +1036,10 @@ def build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED):
         operation = receipt['identity']['operation_id']
         operations.setdefault(operation, []).append(receipt['identity'])
     for name, destination in destinations.items():
-        _, dest_blobs, _ = _tree(Path(destination['store']))
+        receipt_inventory, dest_blobs, receipt_errors = _tree_reader(Path(destination['store']))
+        if receipt_inventory != destination['inventory']:
+            raise ValueError('destination receipt inventory changed during acquisition')
+        blockers.extend(receipt_errors)
         for path, raw in dest_blobs.items():
             if path.startswith('receipts/'):
                 try:
@@ -1362,6 +1372,13 @@ def _validate_transition(original_raw, approved_plan_file_sha256, transition, *,
     Inflight journals, inverse/finalization states and caller poststates are not
     supported. No filesystem effects, source exemptions or snapshot overrides.
     """
+    return _validate_transition_world(original_raw, approved_plan_file_sha256,
+        transition, home_dir=home_dir, _tree_reader=None, _active_domain=None)
+
+
+def _validate_transition_world(original_raw, approved_plan_file_sha256, transition, *,
+                               home_dir, _tree_reader, _active_domain):
+    """Shared C2 protocol, original review and exact whole-world comparison."""
     from session_learning_user_store_import import _baseline_bytes, _digest, _prepare_domain
     try:
         _digest(approved_plan_file_sha256)
@@ -1397,7 +1414,9 @@ def _validate_transition(original_raw, approved_plan_file_sha256, transition, *,
         views = {name: _baseline_bytes(plan, name, baselines[name]) for name in order}
         files = {name: view[0] for name, view in views.items()}
         contexts = {name: view[1] for name, view in views.items()}
-        fresh = _fresh_plan(plan, home_dir)
+        fresh = (_fresh_plan(plan, home_dir) if _tree_reader is None else
+                 _build_plan(home_dir=home_dir, project_roots=plan['project_roots'],
+                     source_project_roots=plan['source_project_roots'], _tree_reader=_tree_reader))
         # Sources and their historical pins always come from fresh real IO.
         # Review uses original retained bytes, never today's newly imported IDs.
         review = _validate_original_review(plan, fresh, baseline_files=files, baseline_context=contexts)
@@ -1411,10 +1430,18 @@ def _validate_transition(original_raw, approved_plan_file_sha256, transition, *,
                 continue  # Original graph checked above; no marker or writes.
             prepared = _prepare_domain(plan, approved_plan_file_sha256, name,
                                        baseline=baselines[name])
-            if name not in completed:
+            if name not in completed and name != _active_domain:
                 continue
             domain = expected[name]
             domain['inventory'] = sorted(prepared['inventory'].values(), key=lambda row: row['path'])
+            if name == _active_domain:
+                # C3a's postinventory models engine cleanup (which removes the
+                # empty parent). While active, preserve an ORIGINAL empty parent
+                # in the acquisition; it is not an owned directory exception.
+                retained_parent = [row for row in destinations[name]['inventory']
+                                   if row['path'] == '.transactions']
+                domain['inventory'] = sorted(domain['inventory'] + retained_parent,
+                                              key=lambda row: row['path'])
             domain['revision'] = _hash(domain['inventory'])
             domain['context_surfaces'] = prepared['context_surfaces']
             domain['context_sha256'] = _hash(domain['context_surfaces'])
@@ -1422,6 +1449,66 @@ def _validate_transition(original_raw, approved_plan_file_sha256, transition, *,
         return _ValidatedTransition(original_raw, approved_plan_file_sha256, order, tuple(completed))
     except (KeyError, TypeError, AttributeError, IndexError, UnicodeError, RecursionError) as exc:
         raise ValueError('malformed transition protocol') from exc
+
+
+class _ValidatedActiveTransition(NamedTuple):
+    """Per-call observation only: active is deliberately NOT committed."""
+    original_raw: bytes
+    approved_plan_file_sha256: str
+    domain_order: tuple[str, ...]
+    completed: tuple[str, ...]
+    active_domain: str
+    transaction_id: str
+    authorization: str = 'not-granted'
+
+
+def _validate_active_transition(original_raw, approved_plan_file_sha256, *, home_dir,
+                                destination, job_id, authorization_file, action, active_transaction):
+    """Observe the original empty prefix with one exact prearmed live domain.
+
+    No caller-provided verified object, postinventory or tree reader is accepted.
+    Every acquisition is real; only independently proven own metadata is removed
+    before layout classification. The return value grants no writer authority.
+    """
+    from session_learning_user_store_import import _verify_active_journal
+    facts = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action, active_transaction=active_transaction)
+    plan, evidence, baselines = _verify_active_journal(**facts)
+    store = Path(plan['destinations'][destination]['store'])
+    parent = store / '.transactions'
+    prefix = '.transactions/' + evidence['transaction_id']
+    original_parent = any(row['path'] == '.transactions'
+                          for row in plan['destinations'][destination]['inventory'])
+
+    def verified_tree(root):
+        inventory, blobs, errors = _tree(root)
+        if root not in (store, parent):
+            return inventory, blobs, errors
+        # A tuple returned by a previous call is not permission to hide anything.
+        current = _verify_active_journal(**facts)
+        if current != (plan, evidence, baselines):
+            raise ValueError('active evidence changed between acquisitions')
+        if root == parent:
+            # The exact parent contains only the proven own ID, freshly checked.
+            inventory = [row for row in inventory if row['path'] == '.']
+            if not original_parent:
+                inventory = [dict(path='.', kind='absent')]
+            blobs = {}
+        else:
+            def retained(name):
+                return not (name == prefix or name.startswith(prefix + '/')
+                            or (name == '.transactions' and not original_parent))
+            inventory = [row for row in inventory if retained(row['path'])]
+            blobs = {name: raw for name, raw in blobs.items() if retained(name)}
+        return inventory, blobs, errors  # Never discard a real acquisition error.
+
+    transition = dict(schema_version=1, kind='committed-prefix-v1', completed=[], baselines=baselines)
+    validated = _validate_transition_world(original_raw, approved_plan_file_sha256, transition,
+        home_dir=home_dir, _tree_reader=verified_tree, _active_domain=destination)
+    _verify_active_journal(**facts)  # Close the fresh whole-world observation.
+    return _ValidatedActiveTransition(original_raw, approved_plan_file_sha256,
+        validated.domain_order, validated.completed, destination, evidence['transaction_id'])
 
 
 def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination,
