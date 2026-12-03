@@ -1308,7 +1308,8 @@ def _validate_project_file_map(files, *, original_plan_raw, original_job,
 
     Relative filenames map only to raw bytes; directories are implicit parents.
     No permissions, nlinks, inode/provenance, current-world, or lock assertion is
-    made. This result is not accepted by any production reader or writer.
+    made. The fixed physical P3 reader separately acquires its whole checked
+    tree; this result is never accepted as ownership or writer permission.
     """
     import copy
     if type(files) is not dict or any(type(k) is not str or type(v) is not bytes for k, v in files.items()):
@@ -1436,7 +1437,12 @@ def _read_domain_inputs(*, home_dir, job_id):
 
 
 def _close_domain_layout(home, job_id, referenced):
-    """Common private tree; leaf file allowlists remain fixed in each reader."""
+    """Fixed original USER layout; never admits a PROJECT phase."""
+    _close_private_domain_tree(home, job_id, referenced, ('user',))
+
+
+def _close_private_domain_tree(home, job_id, referenced, names):
+    """Shared physical directories; fixed readers select exact closed names."""
     base = _base(home)
     jobpath = base / 'jobs' / job_id
     # Do not widen the public C1 layout, even indirectly through a phase flag.
@@ -1455,7 +1461,7 @@ def _close_domain_layout(home, job_id, referenced):
             raise ValueError('private directory permissions must be 0700')
     _private_directory(jobpath, ['approved-plan.json', 'authorization.json', 'job.json', 'blobs', 'domains'])
     _private_directory(jobpath / 'blobs', referenced)
-    _private_directory(jobpath / 'domains', ['user'])
+    _private_directory(jobpath / 'domains', names)
 
 
 def _armed_summary(original, prepared_raw):
@@ -1793,39 +1799,9 @@ def _owned_domain_prearm_body(*, original_raw, approved_plan_file_sha256, transi
         required = _scaffold_paths(plan, job, baselines, destination, prepared)
         if not frozen.identities:
             raise ValueError('verified-no-write domain is not armed')
-        _, anchors = _original_directory_facts(plan, job, baselines)
-        owned = []
-
-        def creation_chain():
-            _check_directory_appearances(bindings, paths, owned)
-            for path, identity in anchors.items():
-                mode = _path(path).lstat().st_mode
-                if (not mode & 0o444 or not mode & 0o111 or _identity(path) != identity):
-                    raise ValueError('original creation anchor changed or unreadable')
-            recorded = {row['path'] for row in owned}
-            for path in required:
-                if str(path) not in recorded and _path(path).exists():
-                    raise ValueError('unowned required directory appeared')
-
-        def create(path):
-            creation_chain()
-            parent = _identity(path.parent)
-            if anchors.get(path.parent) != parent:
-                raise ValueError('unanchored canonical parent identity')
-            try:
-                path.mkdir(mode=0o700)  # EXCLUSIVE: never accept FileExistsError.
-            except FileExistsError as exc:
-                raise ValueError('canonical directory collision; no adoption') from exc
-            info = _path(path).lstat()
-            if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
-                    or _identity(path.parent) != parent):
-                raise ValueError('new directory or parent changed during creation')
-            owned.append(dict(path=str(path), device=info.st_dev, inode=info.st_ino,
-                parent_path=str(path.parent), parent_device=parent[0], parent_inode=parent[1]))
-            anchors[path] = (info.st_dev, info.st_ino)
-            _fsync_directory(path)
-            _fsync_directory(path.parent)
-            creation_chain()
+        creator = _DirectoryCreation(plan, job, baselines, destination, prepared, paths)
+        anchors, owned = creator.anchors, creator.owned
+        creation_chain, create = creator.check, creator.create
 
         lockpath = Path(bindings['canonical-lock:' + destination]['path'])
         # User's absent root must exist before its checked FD can be acquired;
@@ -1995,13 +1971,22 @@ def _write_prearm_files(*, home, jobpath, plan, job, value, blobs):
     It is not a public alternative to the owning persistence wrapper.
     """
     import copy
+    from types import MappingProxyType
+    # Reacquire the closed C1 before capturing its only possible blob reference.
+    # An absent initial-ready snapshot means the C1 blobs directory is absent,
+    # not an existing directory that this writer may repair or adopt.
+    _read_prepared_inputs(home_dir=home, job_id=job['job_id'])
+    known = {}
     destination = value['destination']
     raw = m.engine._json_bytes(value)
     _closed_json(raw, _EVIDENCE_BYTES)
     blobs = dict(blobs)
     if job['initial_ready']['existed']:
         reference = job['initial_ready']['raw_blob']
-        blobs[_blob_reference(reference)] = _read(jobpath / reference, READY_BYTES, private=True)
+        digest = _blob_reference(reference)
+        known[digest] = _read(jobpath / reference, READY_BYTES, private=True)
+        blobs[digest] = known[digest]
+    known_existing = MappingProxyType(known)
     summary = copy.deepcopy(job)
     summary['phase'], summary['sequence'] = 'applying', 1
     summary['domains'][destination]['state'] = 'prepared'
@@ -2012,14 +1997,11 @@ def _write_prearm_files(*, home, jobpath, plan, job, value, blobs):
     _decode_prearm(raw, plan, job, lambda reference: blobs[_blob_reference(reference)])
     for path in (jobpath / 'blobs', jobpath / 'domains', jobpath / 'domains' / destination):
         _path(path)
-    _mkdirs(jobpath / 'blobs')
-    for digest, content in sorted(blobs.items()):
-        path = jobpath / 'blobs' / digest
-        if path.exists():
-            if _read(path, _EVIDENCE_BYTES, private=True) != content:
-                raise ValueError('immutable shared blob differs')
-        else:
-            _exclusive(path, content)
+    if not job['initial_ready']['existed']:
+        (jobpath / 'blobs').mkdir(mode=0o700)
+        _fsync_directory(jobpath / 'blobs')
+        _fsync_directory(jobpath)
+    _write_missing_prearm_blobs(jobpath, blobs, known_existing=known_existing)
     _mkdirs(jobpath / 'domains' / destination)
     _exclusive(jobpath / 'domains' / destination / 'prepared.json', raw)
     temporary = jobpath / '.job.json.prearming'
@@ -2030,3 +2012,398 @@ def _write_prearm_files(*, home, jobpath, plan, job, value, blobs):
     if observed[3] != raw:
         raise ValueError('persisted prearm readback differs')
     return raw
+
+
+class _DirectoryCreation:
+    """Exclusive creator shared by the fixed USER and PROJECT owners.
+
+    Prefix rows are independently verified current claims; only own rows record
+    this invocation's creation. No consumer accepts this object as permission.
+    """
+    def __init__(self, plan, job, baselines, destination, prepared, paths, prefix_rows=()):
+        import copy
+        self.bindings, self.paths = job['initial_directory_bindings'], paths
+        self.required = _scaffold_paths(plan, job, baselines, destination, prepared)
+        _, self.anchors = _original_directory_facts(plan, job, baselines)
+        self.prefix_rows = tuple(copy.deepcopy(prefix_rows))
+        self.owned = []
+        for row in self.prefix_rows:
+            self.anchors[Path(row['path'])] = row['device'], row['inode']
+
+    def check(self):
+        _check_directory_appearances(self.bindings, self.paths, (*self.prefix_rows, *self.owned))
+        for path, identity in self.anchors.items():
+            mode = _path(path).lstat().st_mode
+            if not mode & 0o444 or not mode & 0o111 or _identity(path) != identity:
+                raise ValueError('original creation anchor changed or unreadable')
+        recorded = {row['path'] for row in self.owned}
+        for path in self.required:
+            if str(path) not in recorded and _path(path).exists():
+                raise ValueError('unowned required directory appeared')
+
+    def create(self, path):
+        self.check()
+        parent = _identity(path.parent)
+        if self.anchors.get(path.parent) != parent:
+            raise ValueError('unanchored canonical parent identity')
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError as exc:
+            raise ValueError('canonical directory collision; no adoption') from exc
+        info = _path(path).lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+                or _identity(path.parent) != parent):
+            raise ValueError('new directory or parent changed during creation')
+        self.owned.append(dict(path=str(path), device=info.st_dev, inode=info.st_ino,
+            parent_path=str(path.parent), parent_device=parent[0], parent_inode=parent[1]))
+        self.anchors[path] = info.st_dev, info.st_ino
+        _fsync_directory(path)
+        _fsync_directory(path.parent)
+        self.check()
+
+
+def _check_prefix_owned_bindings(plan, job, baselines, paths, user_rows, project_rows):
+    """EACH minimal domain closure first, then ALL-role validated union checks."""
+    destination = job['domain_order'][1]
+    _, anchors = _original_directory_facts(plan, job, baselines)
+    identities = {identity: path for path, identity in anchors.items()}
+    union = []
+    for name, rows in (('user', user_rows), (destination, project_rows)):
+        prepared = backend._prepare_domain(plan, job['approved_plan_file_sha256'], name,
+                                           baseline=baselines[name])
+        _owned_lock_binding(plan, job, baselines, name, prepared, rows)
+        for row in rows:
+            path, pair = Path(row['path']), (row['device'], row['inode'])
+            if path in anchors or pair in identities:
+                raise ValueError('cross-domain owned directory alias or overlap')
+            anchors[path], identities[pair] = pair, path
+            union.append(row)
+    _check_directory_appearances(job['initial_directory_bindings'], paths, union)
+    for path, pair in anchors.items():
+        mode = _path(path).lstat().st_mode
+        if not mode & 0o444 or not mode & 0o111 or _identity(path) != pair:
+            raise ValueError('original or owned prefix anchor changed or unreadable')
+
+
+class _ProjectPrefixState(NamedTuple):
+    closure: tuple
+    plan: dict
+    original_job: dict
+    user_evidence: dict
+    project_evidence: dict | None
+    baselines: dict
+    blobs: dict
+
+
+def _acquire_project_prefix(*, home_dir, job_id):
+    """Fixed physical U2/P3 closure, NEVER P0/A1/P4/partial adoption.
+
+    Reconstructed logical U2 is codec input ONLY, never historic RAW memory.
+    """
+    backend._digest(job_id)
+    home = _path(home_dir)
+    jobpath = _base(home) / 'jobs' / job_id
+    summary_raw = _read(jobpath / 'job.json', JOB_BYTES, private=True)
+    summary = _bounded_json(summary_raw, JOB_BYTES)
+    m._shape(summary, JOB_FIELDS, 'prefix job')
+    if (summary['phase'] != 'applying' or type(summary['sequence']) is not int
+            or summary['sequence'] not in (2, 3)):
+        raise ValueError('only actual U2 or first PROJECT P3 is supported')
+    # Bound physical fanout BEFORE reading any referenced blob collection.
+    for directory in (_base(home), _base(home) / 'jobs', jobpath,
+                      jobpath / 'blobs', jobpath / 'domains', jobpath / 'domains/user'):
+        _identity(directory)
+        if stat.S_IMODE(directory.lstat().st_mode) != 0o700:
+            raise ValueError('private directory permissions must be 0700')
+        if len(list(directory.iterdir())) > MAX_ITEMS:
+            raise ValueError('private prefix directory entry cap exceeded')
+    inputs, original, plan, referenced, load = _read_domain_inputs(home_dir=home, job_id=job_id)
+    if summary_raw != inputs[0]:
+        raise ValueError('prefix summary changed during acquisition')
+    user_commit = _read(jobpath / 'domains/user/committed.json', _EVIDENCE_BYTES, private=True)
+    _decode_private_completion(user_commit, inputs[3], plan, original, load)
+    user_evidence, baselines, _ = _decode_prearm(inputs[3], plan, original, load)
+    logical_user = _armed_summary(original, inputs[3])
+    logical_user['sequence'] = 2
+    logical_user['domains']['user'].update(state='committed', committed_sha256=_sha(user_commit))
+    if summary['sequence'] == 2:
+        closure = _read_completion_inputs(home_dir=home, job_id=job_id)
+        if closure != (*inputs, user_commit):
+            raise ValueError('U2 prefix changed during acquisition')
+        return _ProjectPrefixState((*closure, None), plan, original, user_evidence,
+                                   None, baselines, dict(referenced))
+    args = dict(plan=plan, original_job=original, baselines=baselines,
+        user_summary_raw=m.engine._json_bytes(logical_user), user_prepared_raw=inputs[3],
+        user_committed_raw=user_commit, load_blob=load)
+    # Validate safe literal domain spelling BEFORE putting it in a disk path.
+    _project_prefix_inputs(**args)
+    destination = original['domain_order'][1]
+    project_raw = _read(jobpath / 'domains' / destination / 'prepared.json',
+                        _EVIDENCE_BYTES, private=True)
+    project_evidence, _, _ = _decode_project_prearm(project_raw, **args)
+    files = {'job.json': summary_raw, 'approved-plan.json': inputs[1],
+        'authorization.json': inputs[2], 'domains/user/prepared.json': inputs[3],
+        'domains/user/committed.json': user_commit,
+        'domains/' + destination + '/prepared.json': project_raw}
+    files.update(('blobs/' + digest, raw) for digest, raw in referenced.items())
+    _validate_project_file_map(files, original_plan_raw=inputs[1], original_job=original,
+        original_plan_path=original['original_plan_path'],
+        user_summary_raw=m.engine._json_bytes(logical_user))
+    _close_private_domain_tree(home, job_id, referenced, ('user', destination))
+    _private_directory(jobpath / 'domains/user', ('prepared.json', 'committed.json'))
+    _private_directory(jobpath / 'domains' / destination, ('prepared.json',))
+    for directory in (_base(home), _base(home) / 'jobs', jobpath, jobpath / 'blobs',
+                      jobpath / 'domains', jobpath / 'domains/user', jobpath / 'domains' / destination):
+        if len(list(directory.iterdir())) > MAX_ITEMS:
+            raise ValueError('private prefix directory entry cap exceeded')
+    return _ProjectPrefixState((*inputs, user_commit, project_raw), plan, original,
+                               user_evidence, project_evidence, baselines, dict(referenced))
+
+
+def _read_prefix_inputs(*, home_dir, job_id):
+    return _acquire_project_prefix(home_dir=home_dir, job_id=job_id).closure
+
+
+def _revalidate_prefix_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                 authorization_file, action):
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward prefix action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_prefix_inputs)
+
+
+def _write_missing_prearm_blobs(jobpath, blobs, *, known_existing):
+    """Dedup only captured verified references, never existence observed at IO.
+
+    Both fixed controllers retain ownership and supply their complete captured
+    mapping. Missing members are faults, including references unused by this
+    domain; matching new collisions do not establish writer provenance.
+    """
+    known = dict(known_existing)
+    _private_directory(jobpath / 'blobs', known)
+    for digest, content in sorted(known.items()):
+        backend._digest(digest)
+        if (_sha(content) != digest
+                or _read(jobpath / 'blobs' / digest, _EVIDENCE_BYTES, private=True) != content):
+            raise ValueError('immutable captured shared blob differs')
+    for digest, content in sorted(blobs.items()):
+        backend._digest(digest)
+        if _sha(content) != digest:
+            raise ValueError('new private blob SHA256 mismatch')
+        if digest in known:
+            if content != known[digest]:
+                raise ValueError('immutable shared blob differs')
+        else:
+            _exclusive(jobpath / 'blobs' / digest, content)
+
+
+class _HeldProjectPrearm(NamedTuple):
+    """Internal facts/guards, not accepted by any production publisher."""
+    prepared_raw: bytes
+    changes: tuple
+    prewrite: object
+    active: object
+    after_cleanup: object
+
+
+@contextmanager
+def _owned_first_project_prearm(*, original_raw, approved_plan_file_sha256,
+                                home_dir, destination, job_id, authorization_file, action):
+    """Actual U2 -> P3 owner, NO payload publisher or PROJECT completion writer.
+
+    Only this real invocation captures the historical U2 RAW closure. Guards
+    close over that memory, expire on exit, and are not inputs to any publisher.
+    P3 retry/continuation, including canonical PROJECT-after, remains refused.
+    """
+    import copy
+    import uuid
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward PROJECT prearm action required')
+    home = _path(home_dir)
+    approved = backend._digest(approved_plan_file_sha256)
+    backend._digest(job_id)
+    if job_id != _job_id(approved, home):
+        raise ValueError('external job identity mismatch')
+    if type(original_raw) is not bytes or len(original_raw) > PLAN_BYTES or _sha(original_raw) != approved:
+        raise ValueError('approved original raw SHA256 mismatch or cap')
+    authpath = _path(authorization_file)
+    if _overlap(authpath, _base(home)):
+        raise ValueError('external assertion cannot be replaced by private job state')
+    authraw = _read(authpath, AUTH_BYTES)
+    assertion = _authorization(authraw, approved, home, job_id, action)
+    try:
+        exact = _read(_path(assertion['original_plan_path']), PLAN_BYTES) == original_raw
+    except FileNotFoundError:
+        exact = False
+    if not exact and (action != 'resume' or not assertion['retain_exact_copy_for_resume']):
+        raise ValueError('exact original plan required by explicit authority')
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved,
+        home_dir=home, job_id=job_id, authorization_file=authpath, action=action)
+    authority = {k: v for k, v in request.items() if k != 'original_raw'}
+    jobpath = _base(home) / 'jobs' / job_id
+    with _ownership(_base(home)):
+        inputs, closure, plan, user_job, user_evidence, baselines, paths, _ = \
+            backend._observe_committed_user_prefix(**request)
+        if inputs.authorization_raw != authraw:
+            raise ValueError('external assertion changed before private ownership')
+        if (len(user_job['domain_order']) < 2 or type(destination) is not str
+                or destination != user_job['domain_order'][1]):
+            raise ValueError('only the exact next PROJECT may be armed')
+        original_job = _job(approved, user_job['authorization_sha256'], home,
+            Path(inputs.original_plan_path), plan, user_job['initial_directory_bindings'],
+            user_job['initial_ready'])
+        memory = tuple(closure)
+        user_rows = copy.deepcopy(user_evidence['owned_directories'])
+        if not any(target['destination'] == destination for row in plan['records']
+                   for target in row['review']['targets']):
+            raise ValueError('verified-no-write domain is not armed')
+        prepared = backend._prepare_domain(plan, approved, destination, baseline=baselines[destination])
+        required = _scaffold_paths(plan, original_job, baselines, destination, prepared)
+        domain = plan['destinations'][destination]
+        confinement, store = Path(domain['root']), Path(domain['store'])
+        files, contexts = backend._baseline_bytes(plan, destination, baselines[destination])
+        before = {store / name: raw for name, raw in files.items()}
+        before.update({confinement / name: raw for name, raw in contexts.items()})
+        identities, observations = [], []
+        for path, after in sorted(prepared['changes'].items()):
+            try:
+                raw, info = _read_checked(path, PLAN_BYTES)
+            except FileNotFoundError:
+                raw, info = None, None
+            if raw != before.get(path):
+                raise ValueError('PROJECT target preimage differs from original baseline')
+            observations.append((path, raw, None if info is None else
+                                 (info.st_dev, info.st_ino, info.st_mode)))
+            if raw != after:
+                identities.append(dict(relative_to_confinement=path.relative_to(confinement).as_posix(),
+                    device=None if info is None else info.st_dev, inode=None if info is None else info.st_ino))
+        if not identities:
+            raise ValueError('verified-no-write domain is not armed')
+        _owned_lock_binding(plan, original_job, baselines, 'user',
+            backend._prepare_domain(plan, approved, 'user', baseline=baselines['user']), user_rows)
+        creator = _DirectoryCreation(plan, original_job, baselines, destination, prepared, paths, user_rows)
+        expected_summary, expected_prepared, alive = memory[0], None, True
+
+        def pins():
+            creator.check()
+            _check_prefix_owned_bindings(plan, original_job, baselines, paths, user_rows, creator.owned)
+
+        def same_prefix():
+            if not alive:
+                raise ValueError('PROJECT guard no longer belongs to a live invocation')
+            current = _revalidate_prefix_authority(**authority)
+            if current != inputs._replace(job_raw=expected_summary):
+                raise ValueError('whole prefix invocation authority or summary changed')
+            state = _acquire_project_prefix(home_dir=home, job_id=job_id)
+            if state.closure != (expected_summary, *memory[1:], expected_prepared):
+                raise ValueError('whole prefix invocation raw closure changed')
+            _evidence_equal(state.original_job, original_job, 'immutable original C1 prefix')
+            pins()
+            return state
+
+        def prewrite():
+            same_prefix()
+            backend._validate_prefix_prewrite(original_raw=original_raw, approved=approved,
+                home=home, plan=plan, job=original_job, baselines=baselines, paths=paths,
+                user_evidence=user_evidence, project_owned=creator.owned, pins=pins)
+            for path, expected, identity in observations:
+                try:
+                    raw, info = _read_checked(path, PLAN_BYTES)
+                except FileNotFoundError:
+                    raw, info = None, None
+                current = None if info is None else (info.st_dev, info.st_ino, info.st_mode)
+                if raw != expected or current != identity:
+                    raise ValueError('PROJECT invocation target preimage or descriptor identity changed')
+                _identity(path.parent)
+            same_prefix()
+
+        lockpath = Path(original_job['initial_directory_bindings']['canonical-lock:' + destination]['path'])
+        for path in required:
+            if path == lockpath or path in lockpath.parents:
+                creator.create(path)
+        creator.check()
+        with m.engine._checked_writer_lock(lockpath, expected_identity=creator.anchors[lockpath]):
+            for path in required:
+                if path not in creator.anchors:
+                    creator.create(path)
+            prewrite()
+            value, new_blobs = _project_evidence(plan=plan, original_job=original_job,
+                baselines=baselines, user_summary_raw=memory[0], user_prepared_raw=memory[3],
+                user_committed_raw=memory[4], load_blob=lambda ref: _read(jobpath / ref,
+                    _EVIDENCE_BYTES, private=True), destination=destination,
+                transaction_id=uuid.uuid4().hex, identities=identities, owned_directories=creator.owned)
+            raw = m.engine._json_bytes(value)
+            summary = copy.deepcopy(user_job)
+            summary['sequence'] = 3
+            summary['domains'][destination].update(state='prepared', prepared_sha256=_sha(raw))
+            summary_raw = m.engine._json_bytes(summary)
+            _bounded_json(summary_raw, JOB_BYTES)
+            _closed_json(raw, _EVIDENCE_BYTES)
+            state = same_prefix()
+            from types import MappingProxyType
+            known_existing = MappingProxyType(dict(state.blobs))
+            union = dict(state.blobs)
+            for digest, content in new_blobs.items():
+                if digest in union and union[digest] != content:
+                    raise ValueError('immutable shared prefix blob differs')
+                union[digest] = content
+            if len(union) > MAX_ITEMS:
+                raise ValueError('PROJECT prearm blob union entry cap exceeded')
+            prospective = {'job.json': summary_raw, 'approved-plan.json': memory[1],
+                'authorization.json': memory[2], 'domains/user/prepared.json': memory[3],
+                'domains/user/committed.json': memory[4],
+                'domains/' + destination + '/prepared.json': raw}
+            prospective.update(('blobs/' + digest, content) for digest, content in union.items())
+            _validate_project_file_map(prospective, original_plan_raw=original_raw,
+                original_job=original_job, original_plan_path=inputs.original_plan_path,
+                user_summary_raw=memory[0])
+            prewrite()
+            _write_missing_prearm_blobs(jobpath, new_blobs, known_existing=known_existing)
+            project_dir = jobpath / 'domains' / destination
+            project_dir.mkdir(mode=0o700)
+            _fsync_directory(project_dir)
+            _fsync_directory(project_dir.parent)
+            _exclusive(project_dir / 'prepared.json', raw)
+            temporary = jobpath / '.job.json.prearming'
+            _exclusive(temporary, summary_raw)
+            os.replace(temporary, jobpath / 'job.json')
+            _fsync_directory(jobpath)
+            expected_summary, expected_prepared = summary_raw, raw
+            same_prefix()
+            prewrite()
+
+            needs_clean_proof, clean_proven = False, False
+
+            def active(transaction):
+                nonlocal needs_clean_proof, clean_proven
+                needs_clean_proof, clean_proven = True, False
+                same_prefix()
+                backend._validate_prefix_active(**request, destination=destination,
+                                                active_transaction=transaction)
+                same_prefix()  # Inside the actual rollback boundary too.
+
+            def after_cleanup():
+                nonlocal needs_clean_proof, clean_proven
+                needs_clean_proof, clean_proven = True, False
+                same_prefix()
+                backend._validate_prefix_clean(original_raw=original_raw, approved=approved,
+                    home=home, plan=plan, job=original_job, baselines=baselines,
+                    paths=paths, user_evidence=user_evidence, project_evidence=value, pins=pins)
+                same_prefix()
+                clean_proven = True
+
+            try:
+                yield _HeldProjectPrearm(raw, tuple(sorted(prepared['changes'].items())),
+                                         prewrite, active, after_cleanup)
+                # Normal return must repeat REAL world proof while the checked
+                # PROJECT FD is held. Failed/missing clean proof never falls
+                # back to prewrite; exceptional rollback/unwind skips both.
+                if clean_proven:
+                    after_cleanup()
+                elif needs_clean_proof:
+                    raise ValueError('PROJECT normal exit requires successful cleanup proof')
+                else:
+                    prewrite()
+            finally:
+                alive = False

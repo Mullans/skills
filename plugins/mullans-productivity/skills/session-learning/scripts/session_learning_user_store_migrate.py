@@ -1475,6 +1475,29 @@ def _validate_active_transition(original_raw, approved_plan_file_sha256, *, home
         home_dir=home_dir, destination=destination, job_id=job_id,
         authorization_file=authorization_file, action=action, active_transaction=active_transaction)
     plan, evidence, baselines = _verify_active_journal(**facts)
+    return _active_transition_body(original_raw, approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, facts=facts,
+        plan=plan, evidence=evidence, baselines=baselines,
+        verify=_verify_active_journal, completed=[])
+
+
+def _validate_prefix_active_transition(original_raw, approved_plan_file_sha256, *,
+        home_dir, destination, job_id, authorization_file, action, active_transaction):
+    """Fixed P3 acquisition only: USER complete, exact first PROJECT active."""
+    from session_learning_user_store_import import _verify_prefix_active_journal
+    facts = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action, active_transaction=active_transaction)
+    plan, evidence, baselines = _verify_prefix_active_journal(**facts)
+    return _active_transition_body(original_raw, approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, facts=facts,
+        plan=plan, evidence=evidence, baselines=baselines,
+        verify=_verify_prefix_active_journal, completed=['user'])
+
+
+def _active_transition_body(original_raw, approved_plan_file_sha256, *, home_dir,
+        destination, facts, plan, evidence, baselines, verify, completed):
+    """Same positive own-journal acquisition at EVERY planner query site."""
     store = Path(plan['destinations'][destination]['store'])
     parent = store / '.transactions'
     prefix = '.transactions/' + evidence['transaction_id']
@@ -1486,7 +1509,7 @@ def _validate_active_transition(original_raw, approved_plan_file_sha256, *, home
         if root not in (store, parent):
             return inventory, blobs, errors
         # A tuple returned by a previous call is not permission to hide anything.
-        current = _verify_active_journal(**facts)
+        current = verify(**facts)
         if current != (plan, evidence, baselines):
             raise ValueError('active evidence changed between acquisitions')
         if root == parent:
@@ -1512,10 +1535,10 @@ def _validate_active_transition(original_raw, approved_plan_file_sha256, *, home
                         raise ValueError('owned output parent missing from active acquisition')
         return inventory, blobs, errors  # Never discard a real acquisition error.
 
-    transition = dict(schema_version=1, kind='committed-prefix-v1', completed=[], baselines=baselines)
+    transition = dict(schema_version=1, kind='committed-prefix-v1', completed=completed, baselines=baselines)
     validated = _validate_transition_world(original_raw, approved_plan_file_sha256, transition,
         home_dir=home_dir, _tree_reader=verified_tree, _active_domain=destination)
-    _verify_active_journal(**facts)  # Close the fresh whole-world observation.
+    verify(**facts)  # Close the fresh whole-world observation.
     return _ValidatedActiveTransition(original_raw, approved_plan_file_sha256,
         validated.domain_order, validated.completed, destination, evidence['transaction_id'])
 

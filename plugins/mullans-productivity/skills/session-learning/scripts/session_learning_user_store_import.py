@@ -799,6 +799,18 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
         original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
         home_dir=home_dir, destination=destination, job_id=job_id,
         authorization_file=authorization_file, action=action)
+    def pins():
+        c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
+                                destination, evidence['owned_directories'])
+    return _active_journal_body(plan=plan, evidence=evidence, baselines=baselines,
+        load_blob=load_blob, destination=destination, active_transaction=active_transaction,
+        approved=approved_plan_file_sha256, completed=[destination], pins=pins)
+
+
+def _active_journal_body(*, plan, evidence, baselines, load_blob, destination,
+                         active_transaction, approved, completed, pins):
+    """Actual journal/backup/candidate/topology algorithm shared by fixed gates."""
+    import session_learning_user_store_coordinator as c
     domain = plan['destinations'][destination]
     root, store = Path(evidence['confinement']), Path(domain['store'])
     parent = store / '.transactions'
@@ -869,8 +881,8 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
     # Fresh physical source/other-domain checks use the shared C3b reader. The
     # selected domain is the derived poststate, not a committed progress claim.
     physical = dict(schema_version=1, kind='committed-prefix-v1',
-                    completed=[destination], baselines=baselines)
-    _physical_transition_inputs(plan, approved_plan_file_sha256, physical)
+                    completed=completed, baselines=baselines)
+    _physical_transition_inputs(plan, approved, physical)
     for path, identity in directory_ids.items():
         if c._identity(path) != identity:
             raise ValueError('active metadata directory changed during proof')
@@ -881,9 +893,103 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
         raw, info = c._read_checked(txndir / name, c._EVIDENCE_BYTES, private=True)
         if (info.st_dev, info.st_ino) != identity or raw != expected_files[name]:
             raise ValueError('active metadata file changed during proof')
-    c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
-                            destination, evidence['owned_directories'])
+    pins()
     return plan, evidence, baselines
+
+
+def _validate_prefix_prewrite(*, original_raw, approved, home, plan, job, baselines,
+                              paths, user_evidence, project_owned, pins):
+    """Positive USER-complete/PROJECT-original acquisition under actual owners.
+
+    Every planner inventory/receipt/subroot query uses this same verified reader.
+    Sources and all unrelated stores retain real IO and error channels.
+    """
+    destination = job['domain_order'][1]
+    store = Path(plan['destinations'][destination]['store'])
+    owned_paths = {Path(row['path']) for row in project_owned}
+    def verified_tree(root):
+        inventory, blobs, errors = m._tree(root)
+        pins()
+        if root != store:
+            return inventory, blobs, errors
+        for entry in inventory:
+            path = root if entry['path'] == '.' else root / entry['path']
+            if any(path == own or own in path.parents for own in owned_paths):
+                if path not in owned_paths or entry['kind'] != 'directory':
+                    raise ValueError('PROJECT prewrite subtree is not exclusively empty own scaffolds')
+        projected = [entry for entry in inventory
+            if (root if entry['path'] == '.' else root / entry['path']) not in owned_paths]
+        if root in owned_paths and not projected:
+            projected = [dict(path='.', kind='absent')]
+        return projected, blobs, errors
+    transition = dict(schema_version=1, kind='committed-prefix-v1',
+                      completed=['user'], baselines=baselines)
+    m._validate_transition_world(original_raw, approved, transition,
+        home_dir=home, _tree_reader=verified_tree, _active_domain=None)
+    _physical_transition_world(plan, approved, transition, _canonical_tree_reader=verified_tree)
+    _domain_poststate_body(plan=plan, approved=approved, destination='user',
+                           evidence=user_evidence, baselines=baselines)
+    pins()
+
+
+def _verify_prefix_active_journal(*, original_raw, approved_plan_file_sha256,
+        home_dir, destination, job_id, authorization_file, action, active_transaction):
+    """Fixed first-PROJECT closed P3 + exact real journal; no ownership grant."""
+    import session_learning_user_store_coordinator as c
+    authority = dict(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    inputs = c._revalidate_prefix_authority(**authority)
+    state = c._acquire_project_prefix(home_dir=home_dir, job_id=job_id)
+    if (type(original_raw) is not bytes or original_raw != inputs.original_raw
+            or state.closure[:3] != (inputs.job_raw, original_raw, inputs.authorization_raw)
+            or state.project_evidence is None):
+        raise ValueError('fresh first PROJECT P3 authority required')
+    plan, job, evidence, baselines = state.plan, state.original_job, state.project_evidence, state.baselines
+    if type(destination) is not str or destination != job['domain_order'][1]:
+        raise ValueError('only exact armed first PROJECT active domain supported')
+    paths = c._locations(plan, c._path(home_dir), approved_plan_file_sha256,
+        c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
+    def pins():
+        c._check_prefix_owned_bindings(plan, job, baselines, paths,
+            state.user_evidence['owned_directories'], evidence['owned_directories'])
+    def load(reference):
+        digest = c._blob_reference(reference)
+        raw = c._read(c._base(c._path(home_dir)) / 'jobs' / job_id / reference,
+                      c._EVIDENCE_BYTES, private=True)
+        if raw != state.blobs[digest]:
+            raise ValueError('active prefix blob changed during acquisition')
+        return raw
+    pins()
+    result = _active_journal_body(plan=plan, evidence=evidence, baselines=baselines,
+        load_blob=load, destination=destination, active_transaction=active_transaction,
+        approved=approved_plan_file_sha256, completed=['user', destination], pins=pins)
+    _domain_poststate_body(plan=plan, approved=approved_plan_file_sha256, destination='user',
+                           evidence=state.user_evidence, baselines=baselines)
+    if c._revalidate_prefix_authority(**authority) != inputs:
+        raise ValueError('active prefix authority changed during acquisition')
+    return result
+
+
+def _validate_prefix_active(*, original_raw, approved_plan_file_sha256, home_dir,
+        destination, job_id, authorization_file, action, active_transaction):
+    return m._validate_prefix_active_transition(original_raw, approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action, active_transaction=active_transaction)
+
+
+def _validate_prefix_clean(*, original_raw, approved, home, plan, job, baselines,
+                           paths, user_evidence, project_evidence, pins):
+    """Ordinary public full-prefix C2 plus BOTH complete physical/domain proofs."""
+    destination = job['domain_order'][1]
+    transition = dict(schema_version=1, kind='committed-prefix-v1',
+                      completed=['user', destination], baselines=baselines)
+    m._validate_transition(original_raw, approved, transition, home_dir=home)
+    _physical_transition_inputs(plan, approved, transition)
+    for name, evidence in (('user', user_evidence), (destination, project_evidence)):
+        _domain_poststate_body(plan=plan, approved=approved, destination=name,
+                               evidence=evidence, baselines=baselines)
+    pins()
 
 
 def _validate_active_domain(*, original_raw, approved_plan_file_sha256, home_dir,
@@ -969,6 +1075,20 @@ def _clean_user_poststate_body(*, original_raw, approved_plan_file_sha256, home_
                      completed=['user'], baselines=baselines)
     m._validate_transition(original_raw, approved_plan_file_sha256, completed, home_dir=home_dir)
     _physical_transition_inputs(plan, approved_plan_file_sha256, completed)
+    revision = _domain_poststate_body(plan=plan, approved=approved_plan_file_sha256,
+                                     destination=destination, evidence=evidence, baselines=baselines)
+    c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
+                            destination, evidence['owned_directories'])
+    return revision
+
+
+def _domain_poststate_body(*, plan, approved, destination, evidence, baselines):
+    """Shared actual complete domain proof, deliberately WITHOUT whole-world C2.
+
+    Fixed old wrappers supply ordinary C2; the actual prefix owner supplies its
+    positive combined acquisition. This body alone grants no world exception.
+    """
+    import session_learning_user_store_coordinator as c
     store = Path(plan['destinations'][destination]['store'])
     domain, _ = m._destination(Path(plan['destinations'][destination]['root']), store)
     after = evidence['expected_after']
@@ -976,7 +1096,7 @@ def _clean_user_poststate_body(*, original_raw, approved_plan_file_sha256, home_
             or domain['context_surfaces'] != after['context_surfaces']
             or _revision(domain) != after['domain_revision']):
         raise ValueError('postcleanup whole-domain inventory/context/revision differs')
-    prepared = _prepare_domain(plan, approved_plan_file_sha256, destination,
+    prepared = _prepare_domain(plan, approved, destination,
                                baseline=baselines[destination])
     marker_path = store / '.import-completions' / (evidence['import_id'] + '.json')
     marker_raw = c._read(marker_path, 1048576)
@@ -984,8 +1104,6 @@ def _clean_user_poststate_body(*, original_raw, approved_plan_file_sha256, home_
             or m._completion_marker(marker_raw, marker_path.name) != prepared['marker']):
         raise ValueError('postcleanup marker differs from original approval')
     _snapshot(plan, destination)
-    c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
-                            destination, evidence['owned_directories'])
     return _revision(domain)
 
 
