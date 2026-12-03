@@ -300,7 +300,15 @@ def _bindings(paths):
 
 
 def _binding_claims(bindings, paths):
-    """Closed retained binding shape, independent of today's filesystem."""
+    """Retained shape plus the old live absent-parent path safety check."""
+    _closed_binding_claims(bindings, paths)
+    for value in bindings.values():
+        if not value['existed']:
+            _path(value['parent_path'])
+
+
+def _closed_binding_claims(bindings, paths):
+    """Shared closed binding codec; no filesystem acquisition or permissions."""
     m._shape(bindings, set(paths), 'directory bindings')
     for role, value in bindings.items():
         m._shape(value, BINDING_FIELDS, 'directory binding')
@@ -317,7 +325,7 @@ def _binding_claims(bindings, paths):
         else:
             if value['device'] is not None or value['inode'] is not None:
                 raise ValueError('invalid absent directory binding')
-            parent = _path(value['parent_path'])
+            parent = _lexical_path(value['parent_path'])
             path = paths[role]
             if (str(parent) != value['parent_path'] or parent not in path.parents
                     or value['parent_device'] is None or value['parent_inode'] is None
@@ -704,7 +712,170 @@ def _blob_reference(value):
     return digest
 
 
-def _evidence(plan, job, baselines, destination, transaction_id, identities):
+def _lexical_path(value):
+    """Strict absolute spelling only; never resolve/stat or repair input tokens."""
+    if not isinstance(value, (str, Path)):
+        raise ValueError('normalized absolute path required')
+    token = str(value)
+    path = Path(token)
+    if (not token or len(token) > MAX_STRING or '\x00' in token
+            or not path.is_absolute() or str(path) != token or '..' in path.parts
+            or token.startswith('//')):
+        raise ValueError('normalized absolute path required')
+    return path
+
+
+def _original_directory_facts(plan, job, baselines):
+    """Closed logical nodes and ONLY original C1 physical anchors, without IO."""
+    m._shape(baselines, set(plan['destinations']), 'original baselines')
+    nodes, anchors, identities = {}, {}, {}
+    def node(path, kind):
+        if path in nodes and nodes[path] != kind:
+            raise ValueError('contradictory original directory facts')
+        nodes[path] = kind
+    def anchor(path, device, inode):
+        pair = (device, inode)
+        if path in anchors and anchors[path] != pair:
+            raise ValueError('contradictory original directory identity')
+        if pair in identities and identities[pair] != path:
+            raise ValueError('aliased original directory identity')
+        anchors[path], identities[pair] = pair, path
+        node(path, 'directory')
+    bindings = job['initial_directory_bindings']
+    _closed_binding_claims(bindings, {role: _lexical_path(row['path']) for role, row in bindings.items()})
+    for binding in bindings.values():
+        path = _lexical_path(binding['path'])
+        if binding['existed']:
+            anchor(path, binding['device'], binding['inode'])
+        else:
+            parent = _lexical_path(binding['parent_path'])
+            anchor(parent, binding['parent_device'], binding['parent_inode'])
+            for item in binding['scaffolding']:
+                node(_lexical_path(item), 'absent')
+    for name, domain in plan['destinations'].items():
+        backend._baseline_bytes(plan, name, baselines[name])
+        store, root = _lexical_path(domain['store']), _lexical_path(domain['root'])
+        lock = store if name == 'user' else root
+        for role, expected in [('canonical:' + name, store), ('canonical-lock:' + name, lock)]:
+            if bindings[role]['path'] != str(expected):
+                raise ValueError('original canonical binding path mismatch')
+        for row in domain['inventory']:
+            path = store if row['path'] == '.' else store / row['path']
+            node(path, row['kind'])
+        for path, digest in domain['context_surfaces']:
+            node(root / path, 'absent' if digest is None else 'file')
+    for path, kind in nodes.items():
+        if any(nodes.get(parent) in {'file', 'absent'} for parent in path.parents):
+            # An absent role chain legitimately records absent descendants.
+            if kind != 'absent' or any(nodes.get(parent) == 'file' for parent in path.parents):
+                raise ValueError('contradictory original ancestor facts')
+    return nodes, anchors
+
+
+def _scaffold_paths(plan, job, baselines, destination, prepared):
+    """Minimal missing output-parent + actual lock-root closure from originals.
+
+    This is a derivation of required paths, NEVER an observation of creation.
+    All candidate constraints apply even to absent deletes/unchanged guards.
+    """
+    nodes, anchors = _original_directory_facts(plan, job, baselines)
+    domain = plan['destinations'][destination]
+    store, root = _lexical_path(domain['store']), _lexical_path(domain['root'])
+    confinement = store if destination == 'user' else root
+    stores = [_lexical_path(d['store']) for d in plan['destinations'].values()]
+    if any(_overlap(store, other) for other in stores if other != store) or len(stores) != len(set(stores)):
+        raise ValueError('nested or aliased canonical stores')
+    home = _lexical_path(plan['home'])
+    protected = [_base(home), home / '.agents/learning/projects']
+    protected.extend(other for other in stores if other != store)
+    protected.extend(_lexical_path(p) for p in [*plan['project_roots'].values(),
+                                               *plan['source_project_roots'].values()] if Path(p) != root)
+    if any(_overlap(store, path) for path in protected):
+        raise ValueError('canonical overlap with protected original location')
+    files, context = backend._baseline_bytes(plan, destination, baselines[destination])
+    original = {store / name: raw for name, raw in files.items()}
+    original.update({root / name: raw for name, raw in context.items()})
+    candidates, required = set(), set()
+    def kind(path):
+        if path in nodes:
+            return nodes[path]
+        if path.is_relative_to(store):
+            # Complete original inventory establishes every unlisted child absent.
+            return 'absent'
+        raise ValueError('unanchored original ancestor absence')
+    def need(path):
+        missing = False
+        while kind(path) == 'absent':
+            missing = True
+            if any(_overlap(path, item) for item in protected):
+                raise ValueError('scaffold overlaps protected original location')
+            required.add(path)
+            path = path.parent
+        if kind(path) != 'directory':
+            raise ValueError('non-directory original candidate parent')
+        if missing and path not in anchors:
+            raise ValueError('missing original C1 parent identity anchor')
+    for token, after in prepared['changes'].items():
+        path = _lexical_path(token)
+        if (path == confinement or not path.is_relative_to(confinement)
+                or (not path.is_relative_to(store) and path not in {root / 'AGENTS.md', root / 'CLAUDE.md'})
+                or any(_overlap(path, item) for item in protected)
+                or (path.is_relative_to(store) and path.relative_to(store).parts[0] == '.transactions')
+                or path in candidates or after is not None and type(after) is not bytes):
+            raise ValueError('unconfined or aliased prearm candidate')
+        if any(_overlap(path, other) for other in candidates):
+            raise ValueError('nested prearm candidates')
+        candidates.add(path)
+        if nodes.get(path) == 'directory' or any(nodes.get(p) == 'file' for p in path.parents):
+            raise ValueError('candidate contradicts original node kind')
+        if original.get(path) != after and after is not None:
+            need(confinement)
+            need(path.parent)
+    return tuple(sorted(required, key=lambda path: (len(path.parts), str(path))))
+
+
+def _owned_lock_binding(plan, job, baselines, destination, prepared, owned_directories):
+    """Validate exact closed owned CLAIMS and derive a lock identity from facts.
+
+    Claimed inode chains are representational inputs, not live provenance.
+    Production decoding separately rejects every nonempty owned record list.
+    """
+    import copy
+    if type(owned_directories) not in (list, tuple):
+        raise ValueError('owned directory rows required')
+    required = _scaffold_paths(plan, job, baselines, destination, prepared)
+    if len(owned_directories) != len(required):
+        raise ValueError('owned directory closure mismatch')
+    _, anchors = _original_directory_facts(plan, job, baselines)
+    identities = {pair: path for path, pair in anchors.items()}
+    rows = []
+    for path, row in zip(required, owned_directories):
+        m._shape(row, {'path', 'device', 'inode', 'parent_path', 'parent_device', 'parent_inode'},
+                 'owned directory')
+        if (type(row['path']) is not str or type(row['parent_path']) is not str
+                or _lexical_path(row['path']) != path or _lexical_path(row['parent_path']) != path.parent):
+            raise ValueError('owned directory order/path/parent mismatch')
+        for key in ('device', 'inode', 'parent_device', 'parent_inode'):
+            if type(row[key]) is not int or row[key] < 0:
+                raise ValueError('invalid owned directory identity')
+        parent = (row['parent_device'], row['parent_inode'])
+        pair = (row['device'], row['inode'])
+        if anchors.get(path.parent) != parent or pair in identities or path in anchors:
+            raise ValueError('unanchored or aliased owned directory identity')
+        anchors[path], identities[pair] = pair, path
+        rows.append(copy.deepcopy(row))
+    binding = job['initial_directory_bindings']['canonical-lock:' + destination]
+    path = _lexical_path(binding['path'])
+    if binding['existed']:
+        pair = binding['device'], binding['inode']
+    else:
+        if path not in required or path not in anchors:
+            raise ValueError('canonical scaffolding requires C4b.2 exclusive ownership')
+        pair = anchors[path]
+    return dict(path=str(path), device=pair[0], inode=pair[1]), rows
+
+
+def _evidence(plan, job, baselines, destination, transaction_id, identities, *, owned_directories=()):
     """Deterministic closed C3a evidence; no live acquisition or write authority.
 
     The sole physical input is a checked pre-replacement effective-target inode
@@ -742,9 +913,7 @@ def _evidence(plan, job, baselines, destination, transaction_id, identities):
                                        baseline=baselines[destination])
     store, root = Path(domain['store']), Path(domain['root'])
     confinement = store if destination == 'user' else root
-    binding = job['initial_directory_bindings']['canonical-lock:' + destination]
-    if not binding['existed'] or binding['path'] != str(confinement):
-        raise ValueError('canonical scaffolding requires C4b.2 exclusive ownership')
+    binding, owned = _owned_lock_binding(plan, job, baselines, destination, prepared, owned_directories)
     files, context = backend._baseline_bytes(plan, destination, baselines[destination])
     original = {store / path: raw for path, raw in files.items()}
     original.update({root / path: raw for path, raw in context.items()})
@@ -811,7 +980,7 @@ def _evidence(plan, job, baselines, destination, transaction_id, identities):
         baseline_revision=backend._revision(domain),
         expected_before=expected(before_inventory, domain['context_surfaces'], 'absent', []),
         expected_after=expected(after_inventory, prepared['context_surfaces'], 'active', [destination]),
-        changes=changes, owned_directories=[])
+        changes=changes, owned_directories=owned)
     return value, blobs
 
 
@@ -821,6 +990,19 @@ def _decode_prearm(raw, plan, job, load_blob):
     m._shape(value, _PREARM_FIELDS, 'domain prearm')
     if type(value['owned_directories']) is not list or value['owned_directories']:
         raise ValueError('C4b.1 has no exclusive canonical creation provenance')
+    return _derive_closed_prearm(raw, plan, job, load_blob)
+
+
+def _derive_closed_prearm(raw, plan, job, load_blob):
+    """Shared pure codec for empty production evidence and future owned claims.
+
+    Acceptance here proves only closed derivation, never physical creation,
+    held ownership, forward reader acceptance, or permission to project a tree.
+    """
+    value = _closed_json(raw, _EVIDENCE_BYTES)
+    m._shape(value, _PREARM_FIELDS, 'domain prearm')
+    if type(value['owned_directories']) is not list:
+        raise ValueError('owned directory list required')
     expected = value['expected_before']
     m._shape(expected, {'inventory', 'context_surfaces', 'domain_revision',
                        'directory_bindings', 'journal', 'transition_blob'}, 'expected before')
@@ -853,7 +1035,8 @@ def _decode_prearm(raw, plan, job, load_blob):
     journal = expected['journal']
     m._shape(journal, {'state', 'transaction_id', 'journal_blob', 'target_identities'}, 'prearm journal')
     derived, blobs = _evidence(plan, job, baselines, value['destination'],
-                              value['transaction_id'], journal['target_identities'])
+                              value['transaction_id'], journal['target_identities'],
+                              owned_directories=value['owned_directories'])
     _evidence_equal(value, derived, 'domain prearm derivation')
     for digest, content in blobs.items():
         if load_blob('blobs/' + digest) != content:
@@ -936,9 +1119,23 @@ def _read_forward_inputs(*, home_dir, job_id):
     return jobraw, rawplan, authraw, preparedraw
 
 
-def _fresh_prearm(*, original_raw, approved_plan_file_sha256, transition, home_dir,
-                  destination, job_id, authorization_file, action):
-    """Fresh clean IO, including original baseline acquisition; never a grant."""
+class _OriginalPrearm(NamedTuple):
+    """Copied original facts, not creation provenance or a lock capability."""
+    inputs: _AuthorityInputs
+    plan: dict
+    job: dict
+    baselines: dict
+    identities: list
+    prepared: dict
+
+
+def _capture_original_prearm(*, original_raw, approved_plan_file_sha256, transition, home_dir,
+                             destination, job_id, authorization_file, action):
+    """Fresh original clean IO, before any canonical-parent existence gate.
+
+    All maps are private copies. Missing canonical directories remain absent;
+    this observation neither permits their creation nor waives a future check.
+    """
     import copy
     inputs = _revalidate_forward_authority(home_dir=home_dir, job_id=job_id,
         approved_plan_file_sha256=approved_plan_file_sha256,
@@ -976,18 +1173,14 @@ def _fresh_prearm(*, original_raw, approved_plan_file_sha256, transition, home_d
     prepared = backend._prepare_domain(plan, approved_plan_file_sha256, destination,
                                        baseline=baselines[destination])
     confinement = Path(domain['store'] if destination == 'user' else domain['root'])
-    binding = job['initial_directory_bindings']['canonical-lock:' + destination]
-    if not binding['existed']:
-        raise ValueError('canonical scaffolding requires C4b.2 exclusive ownership')
     files, context = backend._baseline_bytes(plan, destination, baselines[destination])
     originals = {Path(domain['store']) / name: raw for name, raw in files.items()}
     originals.update({Path(domain['root']) / name: raw for name, raw in context.items()})
     identities = []
+    # The same pure closure checks ALL candidates, including ineffective guards.
+    _scaffold_paths(plan, job, baselines, destination, prepared)
     for path, after in sorted(prepared['changes'].items()):
         _path(path)
-        # All candidate parents must already exist, including unchanged guards;
-        # no private artifacts are written before this entire preflight passes.
-        _identity(path.parent)
         try:
             before, info = _read_checked(path, PLAN_BYTES)
         except FileNotFoundError:
@@ -998,7 +1191,22 @@ def _fresh_prearm(*, original_raw, approved_plan_file_sha256, transition, home_d
             identities.append(dict(relative_to_confinement=path.relative_to(confinement).as_posix(),
                 device=None if info is None else info.st_dev,
                 inode=None if info is None else info.st_ino))
-    return inputs, plan, job, baselines, identities
+    return _OriginalPrearm(inputs, plan, job, baselines, identities, prepared)
+
+
+def _fresh_prearm(*, original_raw, approved_plan_file_sha256, transition, home_dir,
+                  destination, job_id, authorization_file, action):
+    """Old existing-root/all-candidate-parent preflight, without canonical effects."""
+    observed = _capture_original_prearm(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, transition=transition,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    binding = observed.job['initial_directory_bindings']['canonical-lock:' + destination]
+    if not binding['existed']:
+        raise ValueError('canonical scaffolding requires C4b.2 exclusive ownership')
+    for path in observed.prepared['changes']:
+        _identity(path.parent)
+    return observed[:5]
 
 
 def _persist_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
@@ -1033,34 +1241,49 @@ def _persist_domain_prearm(*, original_raw, approved_plan_file_sha256, transitio
             if raw != existing:
                 raise ValueError('fresh prearm differs from immutable persisted evidence')
             return existing
-        if job['initial_ready']['existed']:
-            reference = job['initial_ready']['raw_blob']
-            blobs[_blob_reference(reference)] = _read(jobpath / reference, READY_BYTES, private=True)
-        summary = copy.deepcopy(job)
-        summary['phase'], summary['sequence'] = 'applying', 1
-        summary['domains'][destination]['state'] = 'prepared'
-        summary['domains'][destination]['prepared_sha256'] = _sha(raw)
-        summaryraw = m.engine._json_bytes(summary)
-        _bounded_json(summaryraw, JOB_BYTES)
-        # Serialize and validate every reference before even private creation.
-        _decode_prearm(raw, plan, job, lambda reference: blobs[_blob_reference(reference)])
-        for path in (jobpath / 'blobs', jobpath / 'domains', jobpath / 'domains' / destination):
-            _path(path)
-        _mkdirs(jobpath / 'blobs')
-        for digest, content in sorted(blobs.items()):
-            path = jobpath / 'blobs' / digest
-            if path.exists():
-                if _read(path, _EVIDENCE_BYTES, private=True) != content:
-                    raise ValueError('immutable shared blob differs')
-            else:
-                _exclusive(path, content)
-        _mkdirs(jobpath / 'domains' / destination)
-        _exclusive(jobpath / 'domains' / destination / 'prepared.json', raw)
-        temporary = jobpath / '.job.json.prearming'
-        _exclusive(temporary, summaryraw)
-        os.replace(temporary, jobpath / 'job.json')
-        _fsync_directory(jobpath)
-        observed = _read_forward_inputs(home_dir=home, job_id=job_id)
-        if observed[3] != raw:
-            raise ValueError('persisted prearm readback differs')
-        return raw
+        return _write_prearm_files(home=home, jobpath=jobpath, plan=plan, job=job,
+                                   value=value, blobs=blobs)
+
+
+def _write_prearm_files(*, home, jobpath, plan, job, value, blobs):
+    """One private IO body. Caller retains ownership and finishes fresh preflight.
+
+    This function neither acquires ownership nor creates canonical directories.
+    It is not a public alternative to the owning persistence wrapper.
+    """
+    import copy
+    destination = value['destination']
+    raw = m.engine._json_bytes(value)
+    _closed_json(raw, _EVIDENCE_BYTES)
+    blobs = dict(blobs)
+    if job['initial_ready']['existed']:
+        reference = job['initial_ready']['raw_blob']
+        blobs[_blob_reference(reference)] = _read(jobpath / reference, READY_BYTES, private=True)
+    summary = copy.deepcopy(job)
+    summary['phase'], summary['sequence'] = 'applying', 1
+    summary['domains'][destination]['state'] = 'prepared'
+    summary['domains'][destination]['prepared_sha256'] = _sha(raw)
+    summaryraw = m.engine._json_bytes(summary)
+    _bounded_json(summaryraw, JOB_BYTES)
+    # Serialize and validate every reference before even private creation.
+    _decode_prearm(raw, plan, job, lambda reference: blobs[_blob_reference(reference)])
+    for path in (jobpath / 'blobs', jobpath / 'domains', jobpath / 'domains' / destination):
+        _path(path)
+    _mkdirs(jobpath / 'blobs')
+    for digest, content in sorted(blobs.items()):
+        path = jobpath / 'blobs' / digest
+        if path.exists():
+            if _read(path, _EVIDENCE_BYTES, private=True) != content:
+                raise ValueError('immutable shared blob differs')
+        else:
+            _exclusive(path, content)
+    _mkdirs(jobpath / 'domains' / destination)
+    _exclusive(jobpath / 'domains' / destination / 'prepared.json', raw)
+    temporary = jobpath / '.job.json.prearming'
+    _exclusive(temporary, summaryraw)
+    os.replace(temporary, jobpath / 'job.json')
+    _fsync_directory(jobpath)
+    observed = _read_forward_inputs(home_dir=home, job_id=job['job_id'])
+    if observed[3] != raw:
+        raise ValueError('persisted prearm readback differs')
+    return raw
