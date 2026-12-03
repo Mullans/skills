@@ -1287,6 +1287,92 @@ def _persist_domain_prearm(*, original_raw, approved_plan_file_sha256, transitio
                                    value=value, blobs=blobs)
 
 
+def _fresh_owned_prewrite(*, frozen, owned, transition, authority):
+    """Shared actual prewrite proof; no acquisition, recapture, or write grant.
+
+    Controller passes original memory-owned facts. The private publisher may
+    reconstruct facts only from its exact persisted closed prearm while that
+    SAME actual context remains held. No arbitrary tree-reader injection.
+    """
+    original_raw = frozen.inputs.original_raw
+    approved_plan_file_sha256 = frozen.inputs.approved_plan_file_sha256
+    home = _path(frozen.inputs.home)
+    plan, job, baselines, prepared = frozen.plan, frozen.job, frozen.baselines, frozen.prepared
+    destination = job['domain_order'][0]
+    bindings = job['initial_directory_bindings']
+    paths = _locations(plan, home, approved_plan_file_sha256,
+        _path(frozen.inputs.original_plan_path), _path(frozen.inputs.authorization_file))
+
+    def checked_bindings():
+        _check_owned_bindings(bindings, paths, plan, baselines, destination, owned)
+        _, anchors = _original_directory_facts(plan, job, baselines)
+        for path, identity in anchors.items():
+            mode = _path(path).lstat().st_mode
+            if not mode & 0o444 or not mode & 0o111 or _identity(path) != identity:
+                raise ValueError('original creation anchor changed or unreadable')
+
+    def verified_owned_tree(root):
+        # Never expected-inventory substitution: start with actual IO,
+        # reject errors/foreign descendants, remove exact own EMPTY nodes.
+        inventory, blobs, errors = m._tree(root)
+        checked_bindings()
+        if root != Path(plan['destinations'][destination]['store']):
+            return inventory, blobs, errors
+        owned_paths = {Path(row['path']) for row in owned}
+        for entry in inventory:
+            path = root if entry['path'] == '.' else root / entry['path']
+            if any(path == own or own in path.parents for own in owned_paths):
+                if path not in owned_paths or entry['kind'] != 'directory':
+                    raise ValueError('owned prewrite subtree is not exclusively empty scaffold')
+        projected = [entry for entry in inventory
+                     if (root if entry['path'] == '.' else root / entry['path']) not in owned_paths]
+        if root in owned_paths and not projected:
+            projected = [dict(path='.', kind='absent')]
+        return projected, blobs, errors
+
+    inputs = _revalidate_forward_authority(**authority)
+    if (inputs.original_raw != frozen.inputs.original_raw
+            or inputs.authorization_raw != frozen.inputs.authorization_raw
+            or inputs.original_plan_path != frozen.inputs.original_plan_path):
+        raise ValueError('forward authority changed under canonical ownership')
+    checked_bindings()
+    m._validate_transition_world(original_raw, approved_plan_file_sha256, transition,
+        home_dir=home, _tree_reader=verified_owned_tree, _active_domain=None)
+    backend._physical_transition_world(plan, approved_plan_file_sha256, transition,
+                                       _canonical_tree_reader=verified_owned_tree)
+    # Every original file/context/preimage is reacquired, never a
+    # second baseline capture, including non-effective candidates.
+    for name, domain in plan['destinations'].items():
+        files, contexts = backend._baseline_bytes(plan, name, baselines[name])
+        for root, view in [(Path(domain['store']), files), (Path(domain['root']), contexts)]:
+            for relative, expected in view.items():
+                path = _path(root / relative)
+                actual = _read(path, PLAN_BYTES) if path.exists() else None
+                if actual != expected:
+                    raise ValueError('original baseline bytes changed under ownership')
+    identities = []
+    domain = plan['destinations'][destination]
+    confinement = Path(domain['store'] if destination == 'user' else domain['root'])
+    files, contexts = backend._baseline_bytes(plan, destination, baselines[destination])
+    before = {Path(domain['store']) / name: raw for name, raw in files.items()}
+    before.update({Path(domain['root']) / name: raw for name, raw in contexts.items()})
+    for path, after in sorted(prepared['changes'].items()):
+        try:
+            raw, info = _read_checked(path, PLAN_BYTES)
+        except FileNotFoundError:
+            raw, info = None, None
+        if raw != before.get(path):
+            raise ValueError('actual target preimage changed under ownership')
+        _identity(path.parent)
+        if raw != after:
+            identities.append(dict(relative_to_confinement=path.relative_to(confinement).as_posix(),
+                device=None if info is None else info.st_dev,
+                inode=None if info is None else info.st_ino))
+    if identities != frozen.identities:
+        raise ValueError('original target descriptor identity changed')
+    checked_bindings()
+
+
 @contextmanager
 def _owned_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
                          home_dir, destination, job_id, authorization_file, action):
@@ -1404,67 +1490,11 @@ def _owned_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
                 creation_chain()
                 _check_owned_bindings(bindings, paths, plan, baselines, destination, owned)
 
-            def verified_owned_tree(root):
-                # Never expected-inventory substitution: start with actual IO,
-                # reject errors/foreign descendants, remove exact own EMPTY nodes.
-                inventory, blobs, errors = m._tree(root)
-                checked_bindings()
-                if root != Path(plan['destinations'][destination]['store']):
-                    return inventory, blobs, errors
-                owned_paths = {Path(row['path']) for row in owned}
-                for entry in inventory:
-                    path = root if entry['path'] == '.' else root / entry['path']
-                    if any(path == own or own in path.parents for own in owned_paths):
-                        if path not in owned_paths or entry['kind'] != 'directory':
-                            raise ValueError('owned prewrite subtree is not exclusively empty scaffold')
-                projected = [entry for entry in inventory
-                             if (root if entry['path'] == '.' else root / entry['path']) not in owned_paths]
-                if root in owned_paths and not projected:
-                    projected = [dict(path='.', kind='absent')]
-                return projected, blobs, errors
-
             def fresh():
-                inputs = _revalidate_forward_authority(**authority)
-                if (inputs.original_raw != frozen.inputs.original_raw
-                        or inputs.authorization_raw != frozen.inputs.authorization_raw
-                        or inputs.original_plan_path != frozen.inputs.original_plan_path):
-                    raise ValueError('forward authority changed under canonical ownership')
-                checked_bindings()
-                m._validate_transition_world(original_raw, approved_plan_file_sha256, transition,
-                    home_dir=home, _tree_reader=verified_owned_tree, _active_domain=None)
-                backend._physical_transition_world(plan, approved_plan_file_sha256, transition,
-                                                   _canonical_tree_reader=verified_owned_tree)
-                # Every original file/context/preimage is reacquired, never a
-                # second baseline capture, including non-effective candidates.
-                for name, domain in plan['destinations'].items():
-                    files, contexts = backend._baseline_bytes(plan, name, baselines[name])
-                    for root, view in [(Path(domain['store']), files), (Path(domain['root']), contexts)]:
-                        for relative, expected in view.items():
-                            path = _path(root / relative)
-                            actual = _read(path, PLAN_BYTES) if path.exists() else None
-                            if actual != expected:
-                                raise ValueError('original baseline bytes changed under ownership')
-                identities = []
-                domain = plan['destinations'][destination]
-                confinement = Path(domain['store'] if destination == 'user' else domain['root'])
-                files, contexts = backend._baseline_bytes(plan, destination, baselines[destination])
-                before = {Path(domain['store']) / name: raw for name, raw in files.items()}
-                before.update({Path(domain['root']) / name: raw for name, raw in contexts.items()})
-                for path, after in sorted(prepared['changes'].items()):
-                    try:
-                        raw, info = _read_checked(path, PLAN_BYTES)
-                    except FileNotFoundError:
-                        raw, info = None, None
-                    if raw != before.get(path):
-                        raise ValueError('actual target preimage changed under ownership')
-                    _identity(path.parent)
-                    if raw != after:
-                        identities.append(dict(relative_to_confinement=path.relative_to(confinement).as_posix(),
-                            device=None if info is None else info.st_dev,
-                            inode=None if info is None else info.st_ino))
-                if identities != frozen.identities:
-                    raise ValueError('original target descriptor identity changed')
-                checked_bindings()
+                creation_chain()
+                _fresh_owned_prewrite(frozen=frozen, owned=owned,
+                                     transition=transition, authority=authority)
+                creation_chain()
 
             fresh()
             value, blobs = _evidence(plan, job, baselines, destination, uuid.uuid4().hex,

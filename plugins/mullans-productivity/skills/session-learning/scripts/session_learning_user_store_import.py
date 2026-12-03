@@ -635,13 +635,11 @@ def _prepare_transition_domain(*, original_raw, approved_plan_file_sha256, trans
         encoded(physical))
 
 
-def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
-                           destination, job_id, authorization_file, action, active_transaction):
-    """Fresh evidence + live IO observation, never ownership or writer permission.
+def _read_armed_domain(*, original_raw, approved_plan_file_sha256, home_dir,
+                       destination, job_id, authorization_file, action):
+    """One real closed authority/prearm acquisition shared with active proof.
 
-    No locks are acquired here. The eventual controller must retain its actual
-    private -> checked canonical lock contexts through the core callback. A
-    constructible descriptor (or this return value) cannot establish a held FD.
+    Read-only observations, not caller-supplied permission or held ownership.
     """
     import session_learning_user_store_coordinator as c
     inputs = c._revalidate_forward_authority(home_dir=home_dir, job_id=job_id,
@@ -669,6 +667,22 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
         c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
     c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
                             destination, evidence['owned_directories'])
+    return inputs, plan, job, evidence, baselines, load_blob, preparedraw, paths
+
+
+def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
+                           destination, job_id, authorization_file, action, active_transaction):
+    """Fresh evidence + live IO observation, never ownership or writer permission.
+
+    No locks are acquired here. The eventual controller must retain its actual
+    private -> checked canonical lock contexts through the core callback. A
+    constructible descriptor (or this return value) cannot establish a held FD.
+    """
+    import session_learning_user_store_coordinator as c
+    inputs, plan, job, evidence, baselines, load_blob, _, paths = _read_armed_domain(
+        original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
     domain = plan['destinations'][destination]
     root, store = Path(evidence['confinement']), Path(domain['store'])
     parent = store / '.transactions'
@@ -762,6 +776,99 @@ def _validate_active_domain(*, original_raw, approved_plan_file_sha256, home_dir
     return m._validate_active_transition(original_raw, approved_plan_file_sha256,
         home_dir=home_dir, destination=destination, job_id=job_id,
         authorization_file=authorization_file, action=action, active_transaction=active_transaction)
+
+
+def _publish_transition_domain(*, original_raw, approved_plan_file_sha256, transition,
+                               home_dir, destination, job_id, authorization_file, action):
+    """Publish ONLY first writing USER, leaving private ARMED/PREPARED evidence.
+
+    Exact C1 authority is checked by the actual owning context before effects.
+    Return follows successful postcleanup validation AND normal context exit.
+    Result is an observation in import_domain's dict style, not completion or a
+    replay capability. No progress, readiness, recovery or lost-return adoption.
+
+    Pre-entry refusal may leave owned scaffolds/prearm. Callback failure uses
+    the guarded core's rollback. After core cleanup an error MUST NOT trigger
+    compensating rollback: canonical postbytes and private evidence remain for
+    fail-closed maintenance, never an automatic retry or success claim.
+    """
+    import session_learning_user_store_coordinator as c
+    if type(destination) is not str or destination != 'user':
+        raise ValueError('only first writing USER publication is supported')
+    transition = copy.deepcopy(transition)
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        transition=transition, home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    locators = {key: value for key, value in request.items() if key != 'transition'}
+    published = False
+    try:
+        with c._owned_domain_prearm(**request) as prepared_raw:
+            inputs, plan, job, evidence, baselines, load_blob, observed_raw, paths = _read_armed_domain(**locators)
+            if observed_raw != prepared_raw:
+                raise ValueError('exact held prearm differs from independently persisted bytes')
+            confinement = c._path(evidence['confinement'])
+            store = c._path(plan['destinations'][destination]['store'])
+            # The codec rederives the complete 13-field claim and every blob.
+            # Hydrate ALL candidates, including ineffective absence guards, from
+            # those independently persisted raw afterblobs, not caller maps.
+            changes = {confinement / _relative(row['relative_to_confinement']):
+                       None if row['after_blob'] is None else load_blob(row['after_blob'])
+                       for row in evidence['changes']}
+            prepared = _prepare_domain(plan, approved_plan_file_sha256, destination,
+                                       baseline=baselines[destination])
+            if prepared['changes'] != changes:
+                raise ValueError('persisted candidates differ from original derivation')
+            original_transition = dict(schema_version=1, kind='committed-prefix-v1',
+                                       completed=[], baselines=baselines)
+            frozen = c._OriginalPrearm(inputs, plan, job, baselines,
+                evidence['expected_before']['journal']['target_identities'], prepared)
+
+            def validate(active_transaction):
+                _validate_active_domain(**locators, active_transaction=active_transaction)
+                return []  # Proof observation is NOT an engine error collection.
+
+            c._fresh_owned_prewrite(frozen=frozen, owned=evidence['owned_directories'],
+                                   transition=original_transition,
+                                   authority={key: value for key, value in locators.items()
+                                              if key not in {'original_raw', 'destination'}})
+            if c._read_forward_inputs(home_dir=home_dir, job_id=job_id)[3] != prepared_raw:
+                raise ValueError('exact held prearm changed immediately before core entry')
+            e._apply_guarded_file_transaction(confinement, changes,
+                transaction_id=evidence['transaction_id'], active_validator=validate,
+                transaction_store=store)
+            published = True
+            # Journal is already gone. Every following failure is deliberately
+            # committed-but-unrecorded; no generic recover/delete/rollback here.
+            current = _read_armed_domain(**locators)
+            if current[6] != prepared_raw:
+                raise ValueError('exact held prearm changed after canonical cleanup')
+            completed = dict(original_transition, completed=['user'])
+            m._validate_transition(original_raw, approved_plan_file_sha256, completed,
+                                   home_dir=home_dir)
+            _physical_transition_inputs(plan, approved_plan_file_sha256, completed)
+            domain, _ = m._destination(Path(plan['destinations'][destination]['root']), store)
+            after = evidence['expected_after']
+            if (domain['inventory'] != after['inventory']
+                    or domain['context_surfaces'] != after['context_surfaces']
+                    or _revision(domain) != after['domain_revision']):
+                raise ValueError('postcleanup whole-domain inventory/context/revision differs')
+            marker_path = store / '.import-completions' / (evidence['import_id'] + '.json')
+            if m._completion_marker(c._read(marker_path, 1048576), marker_path.name) != prepared['marker']:
+                raise ValueError('postcleanup marker differs from original approval')
+            _snapshot(plan, destination)
+            c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
+                                    destination, evidence['owned_directories'])
+            result = dict(status='published-unrecorded', destination=destination,
+                import_id=evidence['import_id'], transaction_id=evidence['transaction_id'],
+                domain_revision=_revision(domain), job_private_state='applying-prepared')
+        # Do NOT return from inside the context: its existing finally checks and
+        # actual canonical FD/private ownership release must first succeed.
+        return result
+    except (ValueError, OSError) as exc:
+        if published:
+            raise ValueError('canonical publication completed; private state remains unrecorded; '
+                             'maintenance required after postcleanup failure') from exc
+        raise
 
 
 def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination,
