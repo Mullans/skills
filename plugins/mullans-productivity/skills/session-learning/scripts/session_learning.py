@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator
 import uuid
 
@@ -698,12 +699,14 @@ def _validate_string_list(record: dict[str, Any], field: str, label: str) -> lis
     return []
 
 
-def _validate_relative_path(root: Path, value: Any, label: str) -> list[str]:
+def _validate_relative_path(root: Path, value: Any, label: str, *, _closed: bool = False) -> list[str]:
     if not isinstance(value, str) or not value.strip():
         return [f"{label}: path must be a non-empty relative path"]
     candidate = Path(value)
     if candidate.is_absolute() or ".." in candidate.parts:
         return [f"{label}: path must stay within the project root"]
+    if _closed:
+        return []  # Lexical paths in a complete pinned view; no current symlink sampling.
     try:
         (root / candidate).resolve().relative_to(root.resolve())
     except ValueError:
@@ -3729,6 +3732,40 @@ def handle_hook_event(
         return {}
 
 
+class _ClosedSnapshotFiles:
+    """Internal exhaustive byte reader, not approval or a filesystem guard.
+
+    Missing keys are malformed views, never permission to consult live files.
+    None is explicit absence. Copy the map so later caller edits cannot alter it.
+    """
+    def __init__(self, files):
+        if not isinstance(files, dict) or any(
+            not isinstance(path, Path) or not path.is_absolute()
+            or (raw is not None and type(raw) is not bytes)
+            for path, raw in files.items()
+        ):
+            raise ValueError('invalid closed snapshot files')
+        self._files = MappingProxyType(dict(files))
+
+    def exists(self, path):
+        if path not in self._files:
+            raise ValueError('incomplete closed snapshot files')
+        return self._files[path] is not None
+
+    def read(self, path):
+        if not self.exists(path):
+            raise FileNotFoundError(path)
+        return self._files[path]
+
+
+def _projection_text(path, *, closed=None, partial=None):
+    if closed is not None:
+        return closed.read(path).decode("utf-8")
+    if partial is not None and path in partial:
+        return partial[path].decode("utf-8")
+    return path.read_text(encoding="utf-8")
+
+
 def _validate_delivery(
     root: Path,
     value: Any,
@@ -3739,6 +3776,7 @@ def _validate_delivery(
     authority: str = "project",
     *, check_projections: bool = True,
     surfaces: dict[Path, bytes] | None = None,
+    _closed_files: _ClosedSnapshotFiles | None = None,
 ) -> list[str]:
     if not isinstance(value, dict):
         return [f"{label}: delivery must be an object"]
@@ -3781,9 +3819,7 @@ def _validate_delivery(
     if check_projections and authority == "project" and status != "active":
         for instruction in (root / "AGENTS.md", root / "CLAUDE.md"):
             try:
-                content = (surfaces[instruction].decode("utf-8")
-                           if surfaces is not None and instruction in surfaces
-                           else instruction.read_text(encoding="utf-8"))
+                content = _projection_text(instruction, closed=_closed_files, partial=surfaces)
             except OSError:
                 continue
             if marker in content:
@@ -3796,13 +3832,11 @@ def _validate_delivery(
             if instruction_path is not None:
                 errors.append(f"{label}: local dynamic delivery must not set instruction_path")
         else:
-            errors.extend(_validate_relative_path(root, instruction_path, f"{label}: delivery.instruction_path"))
+            errors.extend(_validate_relative_path(root, instruction_path, f"{label}: delivery.instruction_path", _closed=_closed_files is not None))
         if check_projections and authority == "project" and isinstance(instruction_path, str) and not errors:
             pointer = root / instruction_path
             try:
-                content = (surfaces[pointer].decode("utf-8")
-                           if surfaces is not None and pointer in surfaces
-                           else pointer.read_text(encoding="utf-8"))
+                content = _projection_text(pointer, closed=_closed_files, partial=surfaces)
             except OSError:
                 errors.append(f"{label}: dynamic index pointer is missing at {instruction_path}")
             else:
@@ -3811,7 +3845,7 @@ def _validate_delivery(
     elif mode in {"static", "workflow"}:
         if host not in {"codex", "claude"}:
             errors.append(f"{label}: {mode} delivery requires a codex or claude host")
-        errors.extend(_validate_relative_path(root, path_value, f"{label}: delivery.path"))
+        errors.extend(_validate_relative_path(root, path_value, f"{label}: delivery.path", _closed=_closed_files is not None))
         if instruction_path is not None or enforcement_target is not None:
             errors.append(f"{label}: {mode} delivery has incompatible fields")
         if isinstance(path_value, str):
@@ -3829,7 +3863,7 @@ def _validate_delivery(
             projection = root / path_value
             if check_projections and status == "active":
                 try:
-                    content = projection.read_text(encoding="utf-8")
+                    content = _projection_text(projection, closed=_closed_files)
                 except OSError:
                     errors.append(f"{label}: active projection is missing at {path_value}")
                 else:
@@ -3837,15 +3871,19 @@ def _validate_delivery(
                         errors.append(f"{label}: active projection is missing projection marker {marker}")
                     if mode == "workflow" and not _has_skill_frontmatter(content):
                         errors.append(f"{label}: workflow projection lacks valid SKILL.md frontmatter")
-            elif check_projections and projection.exists() and marker in projection.read_text(encoding="utf-8"):
+            elif (check_projections
+                  and (_closed_files.exists(projection) if _closed_files is not None else projection.exists())
+                  and marker in _projection_text(projection, closed=_closed_files)):
                 errors.append(f"{label}: inactive lesson remains projected with marker {marker}")
     elif mode == "automation":
         if any(item is not None for item in (host, path_value, instruction_path)):
             errors.append(f"{label}: automation delivery only accepts enforcement_target")
         errors.extend(
-            _validate_relative_path(root, enforcement_target, f"{label}: delivery.enforcement_target")
+            _validate_relative_path(root, enforcement_target, f"{label}: delivery.enforcement_target", _closed=_closed_files is not None)
         )
-        if check_projections and isinstance(enforcement_target, str) and not (root / enforcement_target).exists():
+        if (check_projections and isinstance(enforcement_target, str)
+                and not (_closed_files.exists(root / enforcement_target) if _closed_files is not None
+                         else (root / enforcement_target).exists())):
             errors.append(f"{label}: automation target is missing at {enforcement_target}")
     elif mode == "none":
         if any(item is not None for item in (host, path_value, instruction_path, enforcement_target)):
@@ -3856,6 +3894,7 @@ def _validate_delivery(
 def _validate_current_lesson_record(
     record: dict[str, Any], path: Path, root: Path, *, check_projections: bool = True,
     surfaces: dict[Path, bytes] | None = None,
+    _closed_files: _ClosedSnapshotFiles | None = None,
 ) -> list[str]:
     label = str(path)
     errors = _require_fields(
@@ -3984,7 +4023,7 @@ def _validate_current_lesson_record(
             record.get("id"),
             label,
             str(authority),
-            check_projections=check_projections, surfaces=surfaces,
+            check_projections=check_projections, surfaces=surfaces, _closed_files=_closed_files,
         )
     )
     return errors
@@ -4119,15 +4158,16 @@ def render_retrieval_catalog(lessons: list[dict[str, Any]]) -> bytes:
 
 
 def _derived_changes(
-    store: Path, lessons: list[dict[str, Any]], *, authority: str
+    store: Path, lessons: list[dict[str, Any]], *, authority: str,
+    _closed_files: _ClosedSnapshotFiles | None = None,
 ) -> dict[Path, bytes | None]:
     index_path = store / "index.md"
     catalog_path = store / "retrieval.json"
     if not lessons:
         changes: dict[Path, bytes | None] = {}
-        if index_path.exists():
+        if _closed_files.exists(index_path) if _closed_files is not None else index_path.exists():
             changes[index_path] = None
-        if catalog_path.exists():
+        if _closed_files.exists(catalog_path) if _closed_files is not None else catalog_path.exists():
             changes[catalog_path] = None
         return changes
     compatible = [
@@ -4229,6 +4269,7 @@ def _validate_store_snapshot(
     _preloaded: Any = None,
     _derived: dict[Path, bytes | None] | None = None,
     _surfaces: dict[Path, bytes] | None = None,
+    _closed_files: _ClosedSnapshotFiles | None = None,
 ) -> list[str]:
     """Complete internal graph validator; no readiness IO or writer locking.
 
@@ -4237,7 +4278,9 @@ def _validate_store_snapshot(
     Import may supply approved prospective instruction bytes; ordinary validation
     reads actual files. Projection checking is never disabled by this seam.
     """
-    root_path = Path(root).resolve()
+    if _closed_files is not None and (not isinstance(_closed_files, _ClosedSnapshotFiles) or _preloaded is None):
+        raise ValueError("closed snapshot requires complete preloaded records and files")
+    root_path = Path(root) if _closed_files is not None else Path(root).resolve()
     if _preloaded is None:
         lessons, lesson_load_errors = _load_records(store, "lessons")
         evidence_records, evidence_load_errors = _load_records(store, "evidence")
@@ -4268,7 +4311,7 @@ def _validate_store_snapshot(
                 path,
                 project_root=root_path,
                 home_dir=(
-                    Path(home_dir).expanduser().resolve()
+                    (Path(home_dir) if _closed_files is not None else Path(home_dir).expanduser().resolve())
                     if home_dir is not None
                     else Path.home()
                 ),
@@ -4285,7 +4328,7 @@ def _validate_store_snapshot(
             errors.append(f"{path}: {exc}")
             continue
         normalized["_path"] = item["_path"]
-        errors.extend(_validate_current_lesson_record(normalized, path, root_path, surfaces=_surfaces))
+        errors.extend(_validate_current_lesson_record(normalized, path, root_path, surfaces=_surfaces, _closed_files=_closed_files))
         normalized_lessons.append(normalized)
     lessons = normalized_lessons
     for item in cases:
@@ -4397,7 +4440,9 @@ def _validate_store_snapshot(
         expected = render_index(lessons)
         index_path = store / "index.md"
         try:
-            if _derived is not None and index_path in _derived:
+            if _closed_files is not None:
+                actual = _closed_files.read(index_path).decode("utf-8")
+            elif _derived is not None and index_path in _derived:
                 index_bytes = _derived[index_path]
                 if index_bytes is None:
                     raise FileNotFoundError(index_path)
@@ -4411,7 +4456,9 @@ def _validate_store_snapshot(
                 errors.append(f"{index_path}: index.md is stale; run rebuild-index")
         catalog_path = store / "retrieval.json"
         try:
-            if _derived is not None and catalog_path in _derived:
+            if _closed_files is not None:
+                catalog_actual = _closed_files.read(catalog_path)
+            elif _derived is not None and catalog_path in _derived:
                 catalog_actual = _derived[catalog_path]
             else:
                 if catalog_path.stat().st_size > MAX_RETRIEVAL_BYTES:
@@ -4427,7 +4474,8 @@ def _validate_store_snapshot(
         else:
             if catalog_actual != catalog_expected:
                 errors.append(f"{catalog_path}: retrieval catalog is stale; run rebuild-index")
-    elif (store / "index.md").exists():
+    elif (_closed_files.exists(store / "index.md") if _closed_files is not None
+          else (store / "index.md").exists()):
         errors.append(f"{store / 'index.md'}: index exists without lesson records")
     return sorted(set(errors))
 

@@ -16,6 +16,7 @@ import session_learning_user_store_migrate as m
 e = m.engine
 HEX = re.compile(r'[0-9a-f]{64}')
 FOLDERS = {kind: folder for folder, kind in m.CANONICAL.items()}
+_LIVE_BASELINE = object()
 
 
 def _digest(value):
@@ -44,7 +45,7 @@ def _request(plan_file, approved, home, destination):
     return plan
 
 
-def _marker(plan, approved, destination):
+def _marker(plan, approved, destination) -> dict:
     targets = {}
     for row in plan['records']:
         for target in row['review']['targets']:
@@ -70,7 +71,7 @@ def _revision(destination):
                 domain_id=m._hash([destination['root'], destination['store']]))
 
 
-def _project_surfaces(plan, destination, *, retry=False):
+def _project_surfaces(plan, destination, *, retry=False, _baseline_context=None):
     """Derive only approved standard pointers, retaining every pinned prefix byte.
 
     Plans pin hashes, not plaintext. On retry the deterministic append is
@@ -101,7 +102,8 @@ def _project_surfaces(plan, destination, *, retry=False):
     for name in sorted(names):
         path = Path(domain['root']) / name
         original = context[name]
-        raw = m._read(path) if path.exists() or path.is_symlink() else None
+        raw = (_baseline_context[name] if _baseline_context is not None
+               else m._read(path) if path.exists() or path.is_symlink() else None)
         if original is None:
             if raw is not None and (not retry or raw != block):
                 raise ValueError('destination instruction context changed')
@@ -160,39 +162,259 @@ def _source_guards(plan, fresh, destination, *, expected_inventory=None, expecte
         raise ValueError('unsupported or interrupted current layout')
 
 
-def _snapshot(plan, destination, *, importing):
+def _relative(name):
+    if (not isinstance(name, str) or not name or name == '.' or '\\' in name
+            or Path(name).is_absolute() or any(part in {'', '.', '..'} for part in name.split('/'))):
+        raise ValueError('invalid baseline relative path')
+    return name
+
+
+def _capture_baseline(plan, destination):
+    """Read-only live acquisition; preparation itself only consumes pinned bytes."""
+    domain = plan['destinations'][destination]
+    inventory, files, errors = m._tree(m._absolute(domain['store']))
+    if errors or inventory != domain['inventory']:
+        raise ValueError('destination baseline inventory changed')
+    context = []
+    for name, digest in domain['context_surfaces']:
+        path = m._absolute(Path(domain['root']) / _relative(name))
+        raw = m._read(path) if path.exists() or path.is_symlink() else None
+        context.append(dict(path=name, raw=raw))
+    return dict(schema_version=1, destination=destination, store=domain['store'],
+                files=[dict(path=name, raw=raw) for name, raw in files.items()], context=context)
+
+
+def _baseline_bytes(plan, destination, baseline):
+    """Verify a complete original preimage envelope, never caller postinventory.
+
+    Inventory absence is closed-world: absent child names under an inventoried
+    directory (or an absent root) are absent. Every pinned context name instead
+    has its own explicit bytes-or-None entry. No input collection is retained.
+    """
+    m._shape(baseline, {'schema_version', 'destination', 'store', 'files', 'context'}, 'baseline')
+    if type(baseline['schema_version']) is not int or baseline['schema_version'] != 1:
+        raise ValueError('unsupported baseline version')
+    domain = plan['destinations'][destination]
+    if baseline['destination'] != destination or baseline['store'] != domain['store']:
+        raise ValueError('baseline domain mismatch')
+    m._shape(domain, {'root', 'store', 'inventory', 'revision', 'context_sha256',
+                      'context_surfaces', 'blockers'}, 'baseline domain')
+    for key in ('root', 'store'):
+        value = domain[key]
+        if not isinstance(value, str) or not Path(value).is_absolute() or str(Path(value)) != value or '..' in Path(value).parts:
+            raise ValueError('invalid baseline domain path')
+    if domain['blockers'] != []:
+        raise ValueError('unsupported baseline layout')
+    inventory = domain['inventory']
+    if not isinstance(inventory, list) or not inventory or m._hash(inventory) != domain['revision']:
+        raise ValueError('invalid baseline inventory revision')
+    entries = {}
+    for entry in inventory:
+        if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
+            raise ValueError('invalid baseline inventory entry')
+        name, kind = entry['path'], entry.get('kind')
+        if name != '.': _relative(name)
+        if not isinstance(kind, str) or kind not in {'file', 'directory', 'absent'} or name in entries:
+            raise ValueError('invalid or duplicate baseline inventory entry')
+        m._shape(entry, {'path', 'kind', 'sha256'} if kind == 'file' else {'path', 'kind'}, 'baseline inventory entry')
+        if kind == 'file': _digest(entry['sha256'])
+        if kind == 'absent' and name != '.':
+            raise ValueError('invalid baseline absence')
+        entries[name] = entry
+    if '.' not in entries or entries['.']['kind'] not in {'directory', 'absent'}:
+        raise ValueError('invalid baseline root')
+    for name, entry in entries.items():
+        if name == '.': continue
+        parent = str(Path(name).parent)
+        if parent not in entries or entries[parent]['kind'] != 'directory':
+            raise ValueError('incomplete baseline directory inventory')
+        top = name.split('/')[0]
+        if top not in {*m.CANONICAL, 'receipts', '.import-completions', '.transactions',
+                       'index.md', 'retrieval.json', e.USER_STORE_MARKER, 'config.json', 'config.local.json'}:
+            raise ValueError('unsupported baseline layout')
+        if entry['kind'] == 'directory' and (name != top or top not in {*m.CANONICAL, 'receipts', '.import-completions', '.transactions'}):
+            raise ValueError('unsupported baseline directory')
+        if top == '.transactions' and name != top:
+            raise ValueError('pending baseline journal')
+        if entry['kind'] == 'file':
+            parts = name.split('/')
+            if top in {*m.CANONICAL, 'receipts', '.import-completions'}:
+                if len(parts) != 2 or not parts[-1].endswith('.json'):
+                    raise ValueError('invalid baseline canonical filename')
+            elif len(parts) != 1 or top == '.transactions':
+                raise ValueError('unsupported baseline file')
+    files = _preimage_rows(baseline['files'], {name: entry['sha256'] for name, entry in entries.items()
+                                            if entry['kind'] == 'file'}, 'files')
+    for name, raw in files.items():
+        top = name.split('/')[0]
+        if top in {'config.json', 'config.local.json'}:
+            if destination == 'user' or len(raw) > 65536:
+                raise ValueError('invalid baseline configuration cap or domain')
+            m._project_configuration(raw)
+        elif top == e.USER_STORE_MARKER:
+            if len(raw) > e.USER_STORE_READY_MAX_BYTES:
+                raise ValueError('baseline readiness exceeds protocol cap')
+            ready = m._json(raw)
+            if ready != e.USER_STORE_READY or type(ready.get('schema_version')) is not int:
+                raise ValueError('invalid baseline readiness')
+        elif top == '.import-completions':
+            if len(raw) > 1048576:
+                raise ValueError('baseline completion exceeds protocol cap')
+            m._completion_marker(raw, Path(name).name)
+        elif top == 'receipts':
+            m._receipt(raw, Path(name).name)
+        elif top == 'retrieval.json' and len(raw) > e.MAX_RETRIEVAL_BYTES:
+            raise ValueError('baseline catalog exceeds protocol cap')
+    pinned = domain['context_surfaces']
+    if not isinstance(pinned, list) or m._hash(pinned) != domain['context_sha256']:
+        raise ValueError('invalid baseline context revision')
+    context_hashes = {}
+    for row in pinned:
+        if not isinstance(row, list) or len(row) != 2:
+            raise ValueError('invalid baseline context entry')
+        name, digest = row
+        _relative(name)
+        if name in context_hashes:
+            raise ValueError('duplicate baseline context path')
+        if digest is not None: _digest(digest)
+        context_hashes[name] = digest
+    if not {'AGENTS.md', 'CLAUDE.md'} <= context_hashes.keys():
+        raise ValueError('incomplete baseline standard context')
+    context = _preimage_rows(baseline['context'], context_hashes, 'context')
+    return files, context
+
+
+def _preimage_rows(rows, expected, label):
+    if not isinstance(rows, list):
+        raise ValueError('invalid baseline ' + label)
+    result = {}
+    for row in rows:
+        m._shape(row, {'path', 'raw'}, 'baseline preimage')
+        name, raw = row['path'], row['raw']
+        _relative(name)
+        if name in result or name not in expected:
+            raise ValueError('extra or duplicate baseline ' + label + ' path')
+        digest = expected[name]
+        if ((raw is not None and type(raw) is not bytes)
+                or (digest is None and raw is not None)
+                or (digest is not None and (raw is None or hashlib.sha256(raw).hexdigest() != digest))):
+            raise ValueError('baseline ' + label + ' preimage hash or absence mismatch')
+        result[name] = raw
+    if result.keys() != expected.keys():
+        raise ValueError('incomplete baseline ' + label)
+    return result
+
+
+def _prepare_domain(plan, approved, destination, *, baseline=_LIVE_BASELINE) -> dict:
+    """Derive a single-domain import, read-only; NOT transition validation/consent.
+
+    An omitted baseline selects live acquisition before the same algorithm. An
+    explicitly supplied empty/malformed baseline refuses, never falls back.
+    C2 must separately bind original authority and every fresh source/domain pin.
+    """
+    try:
+        _digest(approved)
+        plan = copy.deepcopy(plan)
+        if (not isinstance(plan, dict) or type(plan.get('plan_schema_version')) is not int
+                or plan['plan_schema_version'] != m.PLAN_VERSION):
+            raise ValueError('unsupported plan version; regenerate and review')
+        m._shape(plan, m.TOP_FIELDS, 'plan')
+        m._hash(plan)  # Reject nonfinite/unsafe data before deriving any bytes.
+        if not isinstance(destination, str) or destination not in plan['destinations']:
+            raise ValueError('invalid preparation destination')
+        live = baseline is _LIVE_BASELINE
+        if live:
+            baseline = _capture_baseline(plan, destination)
+        files, context = _baseline_bytes(plan, destination, baseline)
+        prepared = _prepare_from_baseline(plan, approved, destination, files, context)
+        # The old live preflight refused an orphan index even though derivation
+        # proposes removing it. Preserve that public refusal; closed derivation
+        # evidence is not permission to publish such a change.
+        index = Path(plan['destinations'][destination]['store']) / 'index.md'
+        if live and index in prepared['changes'] and prepared['changes'][index] is None:
+            raise ValueError('complete prospective canonical graph validation failed: '
+                             'index exists without lesson records')
+        return prepared
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError('malformed preparation protocol') from exc
+
+
+def _prepare_from_baseline(plan, approved, destination, files, context) -> dict:
     domain = plan['destinations'][destination]
     store, root = Path(domain['store']), Path(domain['root'])
     authority = 'local' if destination == 'user' else 'project'
-    records, errors, changes = {}, [], {}
-    for folder, kind in m.CANONICAL.items():
-        loaded, issues = e._load_records(store, folder)
-        errors.extend(issues)
-        records[kind] = loaded
-    if importing:
-        for row in plan['records']:
-            for target in row['review']['targets']:
-                if target['destination'] != destination or row['review']['disposition'] == 'duplicate':
-                    continue
-                payload = copy.deepcopy(target['payload'])
-                path = store / FOLDERS[payload['record_type']] / (target['id'] + '.json')
-                if path.exists():
-                    raise ValueError('import refuses existing canonical target')
-                changes[path] = e._json_bytes(payload)
-                records[payload['record_type']].append({**payload, '_path': str(path)})
-    preloaded = (records['lesson'], errors, records['evidence'], [], records['case'], [])
-    surfaces, _ = _project_surfaces(plan, destination) if importing else ({}, None)
-    derived = e._derived_changes(store, records['lesson'], authority=authority)
+    records = {kind: [] for kind in FOLDERS}
+    retained = {}
+    for name, raw in files.items():
+        folder = name.split('/')[0]
+        if folder not in m.CANONICAL: continue
+        kind = m.CANONICAL[folder]
+        original = m._json(raw)
+        if not isinstance(original, dict) or type(original.get('schema_version')) is not int:
+            raise ValueError('invalid baseline canonical schema version')
+        record = m._normalize(original, kind, authority)
+        path = store / name
+        records[kind].append({**record, '_path': str(path)})
+        retained[(kind, record['id'])] = record
+    changes = {}
+    for row in plan['records']:
+        review = row['review']
+        for target in review['targets']:
+            if target['destination'] != destination: continue
+            payload, identifier = target['payload'], target['id']
+            if (not isinstance(identifier, str) or not e.ID_PATTERN.fullmatch(identifier)
+                    or not isinstance(payload, dict) or payload.get('id') != identifier
+                    or payload.get('record_type') not in FOLDERS
+                    or review['disposition'] not in {'general', 'project', 'duplicate'}
+                    or type(target['publish_approved']) is not bool
+                    or (destination != 'user' and target['publish_approved'] is not True)):
+                raise ValueError('invalid approved preparation target')
+            if type(payload.get('schema_version')) is not int:
+                raise ValueError('invalid approved canonical schema version')
+            kind = payload['record_type']
+            path = store / FOLDERS[kind] / (identifier + '.json')
+            if review['disposition'] == 'duplicate':
+                original = retained.get((kind, identifier))
+                if original != payload or m._hash(row['record']) != m._hash(original):
+                    raise ValueError('duplicate requires exact original retained content')
+                continue
+            if path.relative_to(store).as_posix() in files or path in changes:
+                raise ValueError('import refuses existing canonical target')
+            changes[path] = e._json_bytes(payload)
+            records[kind].append({**copy.deepcopy(payload), '_path': str(path)})
+    surfaces, expected_context = _project_surfaces(plan, destination, _baseline_context=context)
+    selected = {store / name: raw for name, raw in files.items()}
+    selected.update({root / name: raw for name, raw in context.items()})
+    # Complete inventory proves exact absence of these derived names.
+    for name in ('index.md', 'retrieval.json'):
+        selected.setdefault(store / name, None)
+    derived = e._derived_changes(store, records['lesson'], authority=authority,
+                                 _closed_files=e._ClosedSnapshotFiles(selected))
+    selected.update(derived)
+    selected.update(surfaces)
+    preloaded = (records['lesson'], [], records['evidence'], [], records['case'], [])
     errors = e._validate_store_snapshot(root, store=store, authority=authority,
                                        home_dir=plan['home'], _preloaded=preloaded,
-                                       _derived=derived if importing else None,
-                                       _surfaces=surfaces if importing else None)
+                                       _closed_files=e._ClosedSnapshotFiles(selected))
     if errors:
         raise ValueError('complete prospective canonical graph validation failed: ' + '; '.join(errors))
-    if importing:
-        changes.update(derived)
-        changes.update(surfaces)
-    return changes
+    changes.update(derived)
+    changes.update(surfaces)
+    marker = _marker(plan, approved, destination)
+    changes[store / '.import-completions' / (marker['import_id'] + '.json')] = e._json_bytes(marker)
+    return dict(changes=changes, marker=marker, context_surfaces=expected_context,
+                inventory=_post_inventory(domain, changes, project_surfaces=surfaces))
+
+
+def _snapshot(plan, destination):
+    """Existing current-state retry check; preparation uses the shared seam."""
+    domain = plan['destinations'][destination]
+    errors = e._validate_store_snapshot(Path(domain['root']), store=Path(domain['store']),
+                                       authority='local' if destination == 'user' else 'project',
+                                       home_dir=plan['home'])
+    if errors:
+        raise ValueError('complete prospective canonical graph validation failed: ' + '; '.join(errors))
+    return {}
 
 
 def _fresh(plan):
@@ -276,17 +498,16 @@ def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination
                     path = store / FOLDERS[target['type']] / (target['id'] + '.json')
                     if m._hash(m._json(m._read(path))) != target['payload_sha256']:
                         raise ValueError('completion target changed')
-                _snapshot(plan, destination, importing=False)
+                _snapshot(plan, destination)
                 return dict(status='already-committed', import_id=marker['import_id'], domain_revision=expected_domain_revision)
         validation = m.validate_plan(plan, home_dir=home_dir)
         if not validation['complete']:
             raise ValueError('reviewed plan is incomplete or unsupported')
-        marker = _marker(plan, approved_plan_file_sha256, destination)
-        changes = _snapshot(plan, destination, importing=True)
+        prepared = _prepare_domain(plan, approved_plan_file_sha256, destination)
+        marker, changes = prepared['marker'], prepared['changes']
         marker_path = store / '.import-completions' / (marker['import_id'] + '.json')
         if marker_path.exists():
             raise ValueError('completion requires exact expected domain revision')
-        changes[marker_path] = e._json_bytes(marker)
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError('malformed import protocol') from exc
 
@@ -315,11 +536,10 @@ def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination
             validation = m.validate_plan(guarded, home_dir=home_dir)
             if not validation['complete']:
                 raise ValueError('reviewed plan changed under ownership')
-            changes = _snapshot(guarded, destination, importing=True)
-            changes[marker_path] = e._json_bytes(marker)
-            surfaces, expected_context = _project_surfaces(guarded, destination)
-            expected_inventory = _post_inventory(guarded['destinations'][destination], changes,
-                                                 project_surfaces=surfaces)
+            prepared = _prepare_domain(guarded, approved_plan_file_sha256, destination)
+            changes = prepared['changes']
+            expected_context = prepared['context_surfaces']
+            expected_inventory = prepared['inventory']
             # These exact transaction-created parents are owned only if absent
             # under the canonical lock. Rollback cleanup removes empty ones only.
             for target in changes:

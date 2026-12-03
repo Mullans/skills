@@ -468,6 +468,17 @@ For the subsequent selectors below, use **that exact environment/setup** and rep
 3. Implement closed envelopes, retained exact copy and private paths only; no domain writes.
 4. GREEN selector; then add/run `CoordinatorAuthorityTests.test_retained_copy_resume_authorization` for original missing/changed vs retained-copy permission. Test private ordering through spies/fault injection, not elapsed timings or power-loss durability claims; preserve existing core persistence behavior.
 
+### C3a prerequisite — Shared closed-baseline preparation (before C2)
+
+Source discovery at `9a1bb9d` established that existing backend `_snapshot` and `_project_surfaces` load live retained/context bytes, while the engine's partial surface/derived overlays deliberately retain live fallback behavior, including empty-record branches. C2 cannot derive an approved prefix from those APIs without either trusting live changes or duplicating preparation. Execution order is therefore **C1 → C3a → C2 → C3b → C4–C11**. This is a dependency reorder within the reviewed design, not a publication or policy expansion.
+
+**Files:** Import backend; narrowly selected core snapshot/derived/projection readers only where a separate internal closed view is required; focused preparation tests. Keep public/direct single-domain acquisition and existing partial-overlay semantics unchanged.
+
+1. Write failing read-only preparation tests using exact original canonical/context preimages with explicit absence. Cover retained-plus-approved records, standard pointer/derived/import-marker outputs, inactive records and no-lesson cases; change live files after capture and prove they cannot become closed-view inputs.
+2. Implement one shared deterministic preparation seam. Validate every supplied preimage/absence against the original pinned inventory/context; reject missing/extra/mismatched view data rather than reading live files. Ordinary callers retain their current live default and use the shared preparation rules, not a second writer.
+3. Run GREEN plus existing direct import/overlay controls and the isolated full suite. No canonical writes by the pure preparer. Its output is derivation evidence, not an authorization or a validated coordinator transition.
+4. Independent SPEC then QUALITY. Leave the coordinator publication adapter, transaction identity/recovery, progress/history/readiness and rollback outside this prerequisite. If the original plan lacks a necessary context pin or another essential contract is missing, escalate before weakening the view or expanding schemas.
+
 ### C2 — Pure transition view without weakening planner-v6
 
 **Files:** Modify `S/session_learning_user_store_migrate.py:1088–1289`; add tests in `T/test_user_store_coordinator.py`.
@@ -475,8 +486,9 @@ For the subsequent selectors below, use **that exact environment/setup** and rep
 1. `TransitionViewTests.test_prefix_view_retains_original_review_and_all_guards`: two domains, immutable original, original sources and baseline duplicate comparisons. Expect RED: no transition validator / second-domain baseline drift.
 2. Implement split snapshot/compare/review logic and validated transition type; public `validate_plan` uses identity transition.
 3. GREEN selector; add `TransitionViewTests.test_completed_domain_cannot_waive_source_or_other_domain_drift` and malformed empty-view tests. Existing planner tests are unchanged controls; no planner version/family expansion.
+4. Include the C3a QUALITY follow-up: directly repin malformed baseline topology to exercise invalid root kind, missing parent directories, duplicate inventory entries and unsupported nesting, so earlier digest mismatches do not mask those structural guards.
 
-### C3 — Deterministic prepared output and physical ownership
+### C3b — Validated publication adapter and physical ownership (after C2)
 
 **Files:** Modify `S/session_learning_user_store_import.py:73–224,227–338`; coordinator module; `T/test_user_store_coordinator.py`.
 
