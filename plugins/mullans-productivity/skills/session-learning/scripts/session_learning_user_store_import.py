@@ -801,6 +801,54 @@ def _validate_clean_user_poststate(*, original_raw, approved_plan_file_sha256, h
         authorization_file=authorization_file, action=action)
     if observed_raw != expected_prepared_raw:
         raise ValueError('exact held prearm changed after canonical cleanup')
+    return _clean_user_poststate_body(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, home_dir=home_dir,
+        destination=destination, plan=plan, job=job, evidence=evidence, baselines=baselines, paths=paths)
+
+
+def _validate_clean_user_completion_poststate(*, original_raw, approved_plan_file_sha256,
+        home_dir, destination, job_id, authorization_file, action,
+        expected_prepared_raw, expected_committed_raw, expected_summary_raw):
+    """Fixed U2 authority acquisition plus the SAME full clean-world proof.
+
+    Exact invocation outputs are mandatory, not a previous publication result.
+    No writer/ownership/replay permission follows from this observation.
+    """
+    import session_learning_user_store_coordinator as c
+    if type(destination) is not str or destination != 'user':
+        raise ValueError('only original first USER clean completion is supported')
+    if any(type(raw) is not bytes for raw in
+           (original_raw, expected_prepared_raw, expected_committed_raw, expected_summary_raw)):
+        raise ValueError('exact invocation completion bytes required')
+    inputs = c._revalidate_completion_authority(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    observed = c._read_completion_inputs(home_dir=home_dir, job_id=job_id)
+    if (original_raw != inputs.original_raw or inputs.job_raw != expected_summary_raw
+            or observed != (expected_summary_raw, original_raw, inputs.authorization_raw,
+                            expected_prepared_raw, expected_committed_raw)):
+        raise ValueError('exact invocation completion bytes differ before clean proof')
+    plan = c._plan_input(original_raw, approved_plan_file_sha256, c._path(home_dir))
+    job = c._bounded_json(expected_summary_raw, c.JOB_BYTES)
+    jobpath = c._base(c._path(home_dir)) / 'jobs' / job_id
+    def load_blob(reference):
+        digest = c._blob_reference(reference)
+        raw = c._read(jobpath / reference, c._EVIDENCE_BYTES, private=True)
+        if c._sha(raw) != digest:
+            raise ValueError('private blob SHA256 mismatch')
+        return raw
+    evidence, baselines, _ = c._decode_prearm(expected_prepared_raw, plan, job, load_blob)
+    paths = c._locations(plan, c._path(home_dir), approved_plan_file_sha256,
+        c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
+    return _clean_user_poststate_body(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, home_dir=home_dir,
+        destination=destination, plan=plan, job=job, evidence=evidence, baselines=baselines, paths=paths)
+
+
+def _clean_user_poststate_body(*, original_raw, approved_plan_file_sha256, home_dir,
+                              destination, plan, job, evidence, baselines, paths):
+    """One ordinary public C2/physical/whole-world/marker/graph/pin algorithm."""
+    import session_learning_user_store_coordinator as c
     completed = dict(schema_version=1, kind='committed-prefix-v1',
                      completed=['user'], baselines=baselines)
     m._validate_transition(original_raw, approved_plan_file_sha256, completed, home_dir=home_dir)
@@ -846,57 +894,95 @@ def _publish_transition_domain(*, original_raw, approved_plan_file_sha256, trans
     request = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
         transition=transition, home_dir=home_dir, destination=destination, job_id=job_id,
         authorization_file=authorization_file, action=action)
-    locators = {key: value for key, value in request.items() if key != 'transition'}
-    published = False
+    publication = {'published': False}
     try:
         with c._owned_domain_prearm(**request) as prepared_raw:
-            inputs, plan, job, evidence, baselines, load_blob, observed_raw, paths = _read_armed_domain(**locators)
-            if observed_raw != prepared_raw:
-                raise ValueError('exact held prearm differs from independently persisted bytes')
-            confinement = c._path(evidence['confinement'])
-            store = c._path(plan['destinations'][destination]['store'])
-            # The codec rederives the complete 13-field claim and every blob.
-            # Hydrate ALL candidates, including ineffective absence guards, from
-            # those independently persisted raw afterblobs, not caller maps.
-            changes = {confinement / _relative(row['relative_to_confinement']):
-                       None if row['after_blob'] is None else load_blob(row['after_blob'])
-                       for row in evidence['changes']}
-            prepared = _prepare_domain(plan, approved_plan_file_sha256, destination,
-                                       baseline=baselines[destination])
-            if prepared['changes'] != changes:
-                raise ValueError('persisted candidates differ from original derivation')
-            original_transition = dict(schema_version=1, kind='committed-prefix-v1',
-                                       completed=[], baselines=baselines)
-            frozen = c._OriginalPrearm(inputs, plan, job, baselines,
-                evidence['expected_before']['journal']['target_identities'], prepared)
-
-            def validate(active_transaction):
-                _validate_active_domain(**locators, active_transaction=active_transaction)
-                return []  # Proof observation is NOT an engine error collection.
-
-            c._fresh_owned_prewrite(frozen=frozen, owned=evidence['owned_directories'],
-                                   transition=original_transition,
-                                   authority={key: value for key, value in locators.items()
-                                              if key not in {'original_raw', 'destination'}})
-            if c._read_forward_inputs(home_dir=home_dir, job_id=job_id)[3] != prepared_raw:
-                raise ValueError('exact held prearm changed immediately before core entry')
-            e._apply_guarded_file_transaction(confinement, changes,
-                transaction_id=evidence['transaction_id'], active_validator=validate,
-                transaction_store=store)
-            published = True
-            # Journal is already gone. Every following failure is deliberately
-            # committed-but-unrecorded; no generic recover/delete/rollback here.
-            revision = _validate_clean_user_poststate(**locators, expected_prepared_raw=prepared_raw)
-            result = dict(status='published-unrecorded', destination=destination,
-                import_id=evidence['import_id'], transaction_id=evidence['transaction_id'],
-                domain_revision=revision, job_private_state='applying-prepared')
+            result = _publish_first_user_held(request=request, prepared_raw=prepared_raw,
+                                              publication=publication)
         # Do NOT return from inside the context: its existing finally checks and
         # actual canonical FD/private ownership release must first succeed.
         return result
     except (ValueError, OSError) as exc:
-        if published:
+        if publication['published']:
             raise ValueError('canonical publication completed; private state remains unrecorded; '
                              'maintenance required after postcleanup failure') from exc
+        raise
+
+
+def _publish_first_user_held(*, request, prepared_raw, publication):
+    """Single canonical execution body, called only INSIDE fixed real owners.
+
+    Publication tracking belongs to the outer invocation, before any postproof
+    can fail and throughout normal owner exit; a returned result is not proof.
+    """
+    import session_learning_user_store_coordinator as c
+    locators = {key: value for key, value in request.items() if key != 'transition'}
+    original_raw = request['original_raw']
+    approved_plan_file_sha256 = request['approved_plan_file_sha256']
+    home_dir, destination, job_id = request['home_dir'], request['destination'], request['job_id']
+    inputs, plan, job, evidence, baselines, load_blob, observed_raw, _ = _read_armed_domain(**locators)
+    if observed_raw != prepared_raw:
+        raise ValueError('exact held prearm differs from independently persisted bytes')
+    confinement = c._path(evidence['confinement'])
+    store = c._path(plan['destinations'][destination]['store'])
+    changes = {confinement / _relative(row['relative_to_confinement']):
+               None if row['after_blob'] is None else load_blob(row['after_blob'])
+               for row in evidence['changes']}
+    prepared = _prepare_domain(plan, approved_plan_file_sha256, destination,
+                               baseline=baselines[destination])
+    if prepared['changes'] != changes:
+        raise ValueError('persisted candidates differ from original derivation')
+    original_transition = dict(schema_version=1, kind='committed-prefix-v1',
+                               completed=[], baselines=baselines)
+    frozen = c._OriginalPrearm(inputs, plan, job, baselines,
+        evidence['expected_before']['journal']['target_identities'], prepared)
+
+    def validate(active_transaction):
+        _validate_active_domain(**locators, active_transaction=active_transaction)
+        return []  # Proof observation is NOT an engine error collection.
+
+    c._fresh_owned_prewrite(frozen=frozen, owned=evidence['owned_directories'],
+                           transition=original_transition,
+                           authority={key: value for key, value in locators.items()
+                                      if key not in {'original_raw', 'destination'}})
+    if c._read_forward_inputs(home_dir=home_dir, job_id=job_id)[3] != prepared_raw:
+        raise ValueError('exact held prearm changed immediately before core entry')
+    e._apply_guarded_file_transaction(confinement, changes,
+        transaction_id=evidence['transaction_id'], active_validator=validate,
+        transaction_store=store)
+    publication['published'] = True
+    revision = _validate_clean_user_poststate(**locators, expected_prepared_raw=prepared_raw)
+    return dict(status='published-unrecorded', destination=destination,
+        import_id=evidence['import_id'], transaction_id=evidence['transaction_id'],
+        domain_revision=revision, job_private_state='applying-prepared')
+
+
+def _publish_and_complete_first_user(*, original_raw, approved_plan_file_sha256, transition,
+                                     home_dir, destination, job_id, authorization_file, action):
+    """Pristine first writing USER only; no resume/adoption/progress loop.
+
+    A successful observation follows exact private U2, full fresh postproof and
+    both actual context exits. U2 is still applying, NOT ready or job-finished.
+    Errors preserve canonical poststate and any private partials for maintenance.
+    """
+    import session_learning_user_store_coordinator as c
+    if type(destination) is not str or destination != 'user':
+        raise ValueError('only first writing USER publication is supported')
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        transition=copy.deepcopy(transition), home_dir=home_dir, destination=destination,
+        job_id=job_id, authorization_file=authorization_file, action=action)
+    publication = {'published': False}
+    try:
+        with c._owned_first_user_completion(**request) as prepared_raw:
+            result = _publish_first_user_held(request=request, prepared_raw=prepared_raw,
+                                              publication=publication)
+        result['status'] = 'published-recorded'
+        result['job_private_state'] = 'applying-user-committed'
+        return result
+    except Exception as exc:
+        if publication['published']:
+            raise ValueError('canonical publication completed; private completion not confirmed; '
+                             'private phase may be A1, partial or U2; maintenance required') from exc
         raise
 
 

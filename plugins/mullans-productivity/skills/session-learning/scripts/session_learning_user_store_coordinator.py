@@ -1,4 +1,4 @@
-"""Explicit C1 authority and private prearm, not an apply coordinator.
+"""Explicit C1 authority, private prearm and first USER completion ownership.
 
 Linux/POSIX process-interruption ordering only (kernel/filesystem remain alive).
 No CLI, domain writes, readiness publication, history, or canonical recovery.
@@ -1087,11 +1087,12 @@ def _derive_closed_prearm(raw, plan, job, load_blob):
 
 
 def _derive_private_completion(prepared_raw, plan, original_job, load_blob):
-    """Pure seven-field future representation, NEVER production acceptance.
+    """Pure seven-field representation, NEVER a world or ownership grant.
 
     The original C1 job and complete persisted prearm/blob closure determine
     this value. No current-world, journal-cleanup, provenance or held-lock proof
-    follows from constructing it; production readers still refuse completion.
+    follows from constructing it. The fixed completion controller separately
+    retains actual ownership, checks the world and compares invocation bytes.
     """
     job = _bounded_json(m.engine._json_bytes(original_job), JOB_BYTES)
     m._shape(job, JOB_FIELDS, 'original completion job')
@@ -1160,8 +1161,12 @@ def _private_directory(path, allowed):
         raise ValueError('unexpected or incomplete private forward layout')
 
 
-def _read_forward_inputs(*, home_dir, job_id):
-    """Close exactly original C1 or one private armed domain; no world waiver."""
+def _read_domain_inputs(*, home_dir, job_id):
+    """Shared retained domain acquisition; fixed readers close phase/layout.
+
+    This intermediate observation is not authority, world proof or a writer.
+    Reconstruct originals before decoding evidence; never coerce mutable progress.
+    """
     backend._digest(job_id)
     home = _path(home_dir)
     base = _base(home)
@@ -1169,8 +1174,6 @@ def _read_forward_inputs(*, home_dir, job_id):
     jobraw = _read(jobpath / 'job.json', JOB_BYTES, private=True)
     value = _bounded_json(jobraw, JOB_BYTES)
     m._shape(value, JOB_FIELDS, 'job')
-    if value['phase'] == 'prepared':
-        return (*_read_prepared_inputs(home_dir=home, job_id=job_id), None)
     approved = backend._digest(value['approved_plan_file_sha256'])
     authsha = backend._digest(value['authorization_sha256'])
     if value['job_id'] != job_id or value['home'] != str(home) or job_id != _job_id(approved, home):
@@ -1190,10 +1193,6 @@ def _read_forward_inputs(*, home_dir, job_id):
     expected = _job(approved, authsha, home, original, plan, value['initial_directory_bindings'], ready)
     destination = expected['domain_order'][0]
     preparedraw = _read(jobpath / 'domains' / destination / 'prepared.json', _EVIDENCE_BYTES, private=True)
-    expected['phase'], expected['sequence'] = 'applying', 1
-    expected['domains'][destination]['state'] = 'prepared'
-    expected['domains'][destination]['prepared_sha256'] = _sha(preparedraw)
-    _evidence_equal(value, expected, 'armed job envelope')
     referenced = {}
     def load_blob(reference):
         digest = _blob_reference(reference)
@@ -1203,9 +1202,16 @@ def _read_forward_inputs(*, home_dir, job_id):
                 raise ValueError('private blob SHA256 mismatch')
             referenced[digest] = content
         return referenced[digest]
-    _decode_prearm(preparedraw, plan, value, load_blob)
+    _decode_prearm(preparedraw, plan, expected, load_blob)
     if readyraw is not None and load_blob(ready['raw_blob']) != readyraw:
         raise ValueError('initial readiness blob differs')
+    return (jobraw, rawplan, authraw, preparedraw), expected, plan, referenced, load_blob
+
+
+def _close_domain_layout(home, job_id, referenced):
+    """Common private tree; leaf file allowlists remain fixed in each reader."""
+    base = _base(home)
+    jobpath = base / 'jobs' / job_id
     # Do not widen the public C1 layout, even indirectly through a phase flag.
     _private_directory(base, ['jobs'])
     jobs = base / 'jobs'
@@ -1222,9 +1228,66 @@ def _read_forward_inputs(*, home_dir, job_id):
             raise ValueError('private directory permissions must be 0700')
     _private_directory(jobpath, ['approved-plan.json', 'authorization.json', 'job.json', 'blobs', 'domains'])
     _private_directory(jobpath / 'blobs', referenced)
-    _private_directory(jobpath / 'domains', [destination])
-    _private_directory(jobpath / 'domains' / destination, ['prepared.json'])
-    return jobraw, rawplan, authraw, preparedraw
+    _private_directory(jobpath / 'domains', ['user'])
+
+
+def _armed_summary(original, prepared_raw):
+    import copy
+    value = copy.deepcopy(original)
+    value['phase'], value['sequence'] = 'applying', 1
+    value['domains']['user'].update(state='prepared', prepared_sha256=_sha(prepared_raw))
+    return value
+
+
+def _read_forward_inputs(*, home_dir, job_id):
+    """Close exactly original C1 or one private armed domain; no world waiver."""
+    backend._digest(job_id)
+    home = _path(home_dir)
+    jobpath = _base(home) / 'jobs' / job_id
+    value = _bounded_json(_read(jobpath / 'job.json', JOB_BYTES, private=True), JOB_BYTES)
+    m._shape(value, JOB_FIELDS, 'job')
+    if value['phase'] == 'prepared':
+        return (*_read_prepared_inputs(home_dir=home, job_id=job_id), None)
+    inputs, original, _, referenced, _ = _read_domain_inputs(home_dir=home, job_id=job_id)
+    _evidence_equal(_bounded_json(inputs[0], JOB_BYTES), _armed_summary(original, inputs[3]),
+                    'armed job envelope')
+    _close_domain_layout(home, job_id, referenced)
+    _private_directory(jobpath / 'domains/user', ['prepared.json'])
+    return inputs
+
+
+def _read_completion_inputs(*, home_dir, job_id):
+    """Fixed P0/A1/U2 closure, not current-world or creation-provenance proof.
+
+    U2 is only USER committed, still applying, with no history/ready progress.
+    Partial files and temporary summaries are refused, never repaired/adopted.
+    """
+    backend._digest(job_id)
+    home = _path(home_dir)
+    jobpath = _base(home) / 'jobs' / job_id
+    value = _bounded_json(_read(jobpath / 'job.json', JOB_BYTES, private=True), JOB_BYTES)
+    m._shape(value, JOB_FIELDS, 'job')
+    if value['phase'] == 'prepared' or value['sequence'] == 1:
+        return (*_read_forward_inputs(home_dir=home, job_id=job_id), None)
+    inputs, original, plan, referenced, load_blob = _read_domain_inputs(home_dir=home, job_id=job_id)
+    committed = _read(jobpath / 'domains/user/committed.json', _EVIDENCE_BYTES, private=True)
+    _decode_private_completion(committed, inputs[3], plan, original, load_blob)
+    expected = _armed_summary(original, inputs[3])
+    expected['sequence'] = 2
+    expected['domains']['user'].update(state='committed', committed_sha256=_sha(committed))
+    _evidence_equal(_bounded_json(inputs[0], JOB_BYTES), expected, 'USER committed job envelope')
+    _close_domain_layout(home, job_id, referenced)
+    _private_directory(jobpath / 'domains/user', ['prepared.json', 'committed.json'])
+    return (*inputs, committed)
+
+
+def _revalidate_completion_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                     authorization_file, action):
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward completion action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_completion_inputs)
 
 
 class _OriginalPrearm(NamedTuple):
@@ -1440,8 +1503,8 @@ def _fresh_owned_prewrite(*, frozen, owned, transition, authority):
 
 
 @contextmanager
-def _owned_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
-                         home_dir, destination, job_id, authorization_file, action):
+def _owned_domain_prearm_body(*, original_raw, approved_plan_file_sha256, transition,
+                              home_dir, destination, job_id, authorization_file, action):
     """Create ONLY required directories and retain real private -> canonical IO.
 
     Pristine C1 entry only. Returned bytes/rows are observations, not reusable
@@ -1572,17 +1635,130 @@ def _owned_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
             raw = _write_prearm_files(home=home, jobpath=jobpath, plan=plan, job=job,
                                       value=value, blobs=blobs)
             fresh()
-            if _read_forward_inputs(home_dir=home, job_id=job_id)[3] != raw:
+            armed_raw = m.engine._json_bytes(_armed_summary(job, raw))
+            observed = _read_forward_inputs(home_dir=home, job_id=job_id)
+            if (raw != m.engine._json_bytes(value) or observed[3] != raw
+                    or observed[0] != armed_raw):
                 raise ValueError('exact own prearm changed after persisted readback')
             try:
-                yield raw
+                # Invocation-local carrier, obtained only from THIS actual
+                # creator. Neither its type nor constructing a copy grants IO.
+                yield frozen, tuple(copy.deepcopy(owned)), raw, armed_raw
             finally:
-                # Identity/authority lifetime only. A future publisher body may
-                # legitimately change payloads, so NEVER assume PREWRITE on exit.
-                _revalidate_forward_authority(**authority)
-                if _read_forward_inputs(home_dir=home, job_id=job_id)[3] != raw:
-                    raise ValueError('exact own prearm changed during held context')
+                # Unconditional on A1, U2 or unsupported partial IO; NEVER
+                # apply PREWRITE or A1 layout closure to committed payloads.
                 checked_bindings()
+
+
+@contextmanager
+def _owned_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
+                         home_dir, destination, job_id, authorization_file, action):
+    """Original outward raw-byte yield and A1-only exit checks, unchanged."""
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        transition=transition, home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    authority = {k: v for k, v in request.items()
+                 if k not in {'original_raw', 'transition', 'destination'}}
+    with _owned_domain_prearm_body(**request) as (_, _, raw, _):
+        try:
+            yield raw
+        finally:
+            _revalidate_forward_authority(**authority)
+            if _read_forward_inputs(home_dir=home_dir, job_id=job_id)[3] != raw:
+                raise ValueError('exact own prearm changed during held context')
+
+
+@contextmanager
+def _owned_first_user_completion(*, original_raw, approved_plan_file_sha256, transition,
+                                 home_dir, destination, job_id, authorization_file, action):
+    """One pristine first USER: complete ONLY normal return under same owners.
+
+    Receipt creation then summary replacement intentionally permits fail-closed
+    partials. No adoption, compensation, cleanup, replay or all-files atomicity.
+    """
+    if type(destination) is not str or destination != 'user':
+        raise ValueError('only original first USER completion is supported')
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        transition=transition, home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    authority = {k: v for k, v in request.items()
+                 if k not in {'original_raw', 'transition', 'destination'}}
+    locators = {k: v for k, v in request.items() if k != 'transition'}
+    with _owned_domain_prearm_body(**request) as (frozen, owned, raw, armed_raw):
+        # Exceptions injected at yield skip ALL completion IO. Shared finally
+        # always checks real creation-chain/pins, including partial failures.
+        yield raw
+        home = _path(home_dir)
+        jobpath = _base(home) / 'jobs' / job_id
+
+        def same_original(inputs):
+            initial = frozen.inputs
+            if (inputs.original_raw != initial.original_raw
+                    or inputs.authorization_raw != initial.authorization_raw
+                    or inputs.original_plan_path != initial.original_plan_path
+                    or inputs.authorization_file != initial.authorization_file
+                    or inputs.approved_plan_file_sha256 != initial.approved_plan_file_sha256
+                    or inputs.home != initial.home or inputs.job_id != initial.job_id
+                    or inputs.action != initial.action):
+                raise ValueError('invocation original authority changed during completion')
+
+        def pins():
+            paths = _locations(frozen.plan, home, approved_plan_file_sha256,
+                _path(frozen.inputs.original_plan_path), _path(frozen.inputs.authorization_file))
+            _check_owned_bindings(frozen.job['initial_directory_bindings'], paths,
+                frozen.plan, frozen.baselines, 'user', owned)
+
+        inputs = _revalidate_forward_authority(**authority)
+        same_original(inputs)
+        observed = _read_forward_inputs(home_dir=home, job_id=job_id)
+        if (inputs.job_raw != armed_raw or observed !=
+                (armed_raw, frozen.inputs.original_raw, frozen.inputs.authorization_raw, raw)):
+            raise ValueError('exact invocation A1 bytes changed before completion')
+        pins()
+        def load_blob(reference):
+            digest = _blob_reference(reference)
+            content = _read(jobpath / reference, _EVIDENCE_BYTES, private=True)
+            if _sha(content) != digest:
+                raise ValueError('private blob SHA256 mismatch')
+            return content
+        evidence, _, _ = _decode_prearm(raw, frozen.plan, frozen.job, load_blob)
+        _evidence_equal(evidence['owned_directories'], list(owned), 'invocation owned creation rows')
+        backend._validate_clean_user_poststate(**locators, expected_prepared_raw=raw)
+        # Preflight both exact outputs from ACTUAL captured C1, never mutable A1.
+        committed = m.engine._json_bytes(_derive_private_completion(raw, frozen.plan, frozen.job, load_blob))
+        _decode_private_completion(committed, raw, frozen.plan, frozen.job, load_blob)
+        summary = _armed_summary(frozen.job, raw)
+        summary['sequence'] = 2
+        summary['domains']['user'].update(state='committed', committed_sha256=_sha(committed))
+        summary_raw = m.engine._json_bytes(summary)
+        _bounded_json(summary_raw, JOB_BYTES)
+        # Reacquire after the fresh world proof, immediately before private IO.
+        inputs = _revalidate_forward_authority(**authority)
+        same_original(inputs)
+        if inputs.job_raw != armed_raw or _read_forward_inputs(home_dir=home, job_id=job_id)[3] != raw:
+            raise ValueError('exact invocation A1 bytes changed before private write')
+        pins()
+        _exclusive(jobpath / 'domains/user/committed.json', committed)
+        temporary = jobpath / '.job.json.completing'
+        _exclusive(temporary, summary_raw)
+        os.replace(temporary, jobpath / 'job.json')
+        _fsync_directory(jobpath)
+
+        def terminal():
+            inputs = _revalidate_completion_authority(**authority)
+            same_original(inputs)
+            observed = _read_completion_inputs(home_dir=home, job_id=job_id)
+            if (inputs.job_raw != summary_raw or observed != (summary_raw,
+                    frozen.inputs.original_raw, frozen.inputs.authorization_raw, raw, committed)):
+                raise ValueError('exact invocation U2 readback differs')
+            pins()
+
+        terminal()
+        backend._validate_clean_user_completion_poststate(**locators,
+            expected_prepared_raw=raw, expected_committed_raw=committed, expected_summary_raw=summary_raw)
+        # Normal-success finalizer still INSIDE both actual contexts. Do not
+        # suppress errors or impose terminal closure on partial/error branches.
+        terminal()
 
 
 def _write_prearm_files(*, home, jobpath, plan, job, value, blobs):
