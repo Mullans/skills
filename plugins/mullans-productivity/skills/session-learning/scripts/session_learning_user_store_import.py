@@ -593,12 +593,21 @@ def _prepare_transition_domain(*, original_raw, approved_plan_file_sha256, trans
     initial = job['initial_directory_bindings']
     observed = c._check_transition_bindings(initial, paths, plan, validated.completed)
     _physical_transition_inputs(plan, approved_plan_file_sha256, transition)
+    return _prepare_transition_candidate(plan=plan, approved=approved_plan_file_sha256,
+        original_raw=original_raw, transition=transition, home=home, destination=destination,
+        initial=initial, paths=paths, observed=observed)[0]
+
+
+def _prepare_transition_candidate(*, plan, approved, original_raw, transition, home,
+        destination, initial, paths, observed, verified_user_owned_directories=None):
+    """Shared closed candidate/preimage/encoding body, not an authority gate."""
+    import session_learning_user_store_coordinator as c
     domain = plan['destinations'][destination]
     root, store = Path(domain['root']), Path(domain['store'])
     confinement = store if destination == 'user' else root
     writing = any(t['destination'] == destination for r in plan['records'] for t in r['review']['targets'])
     if writing:
-        prepared = _prepare_domain(plan, approved_plan_file_sha256, destination,
+        prepared = _prepare_domain(plan, approved, destination,
                                     baseline=transition['baselines'][destination])
         changes, marker = prepared['changes'], e._json_bytes(prepared['marker'])
         after = sorted(prepared['inventory'].values(), key=lambda row: row['path'])
@@ -609,30 +618,137 @@ def _prepare_transition_domain(*, original_raw, approved_plan_file_sha256, trans
     files, contexts = _baseline_bytes(plan, destination, transition['baselines'][destination])
     before = {store / name: raw for name, raw in files.items()}
     before.update({root / name: raw for name, raw in contexts.items()})
-    preimages = {}
+    preimages, target_observations = {}, []
     for path in changes:
         path = c._path(path)
         if not path.is_relative_to(confinement) or path == confinement or c._overlap(path, c._base(home)):
             raise ValueError('unconfined preparation target')
         if not path.is_relative_to(store) and path not in {root / 'AGENTS.md', root / 'CLAUDE.md'}:
             raise ValueError('unapproved preparation context target')
-        actual = c._read(path, c.PLAN_BYTES) if path.exists() else None
+        if path.exists():
+            actual, info = c._read_checked(path, c.PLAN_BYTES)
+            identity = (info.st_dev, info.st_ino, info.st_mode)
+        else:
+            actual, identity = None, None
         if actual != before.get(path):
             raise ValueError('actual target preimage differs from original baseline')
         preimages[path] = actual
+        target_observations.append((path, identity))
     physical = dict(initial_bindings=initial, current_bindings=c._bindings(paths),
         prospective_target_parents=c._bindings({str(path.parent): path.parent for path in changes}),
         observed_prefix_directories_not_owned=observed,
         locked_fd_proof=False, scaffold_ownership_proof=False)
+    if verified_user_owned_directories is not None:
+        physical['verified_user_owned_directories'] = copy.deepcopy(verified_user_owned_directories)
     def encoded(value):
         return json.dumps(value, sort_keys=True, separators=(',', ':'),
                           ensure_ascii=True, allow_nan=False).encode('utf-8')
     return _TransitionPreparation('prepared-readonly' if writing else 'verified-no-write',
-        destination, original_raw, approved_plan_file_sha256,
+        destination, original_raw, approved,
         tuple(sorted(changes.items())), tuple(sorted(preimages.items())), marker,
         encoded(domain['inventory']), encoded(after),
         encoded(domain['context_surfaces']), encoded(context), confinement,
-        encoded(physical))
+        encoded(physical)), tuple(sorted(target_observations))
+
+
+def _observe_committed_user_prefix(*, original_raw, approved_plan_file_sha256,
+        home_dir, job_id, authorization_file, action):
+    """Fresh current U2 + complete USER/world proof, never a writer capability.
+
+    Retained claims are checked against approval and actual original/owned pins
+    (Option A), not authenticated historical invocation memory. Repeated reads
+    close this query only; no lease, lock, progress or adoption is established.
+    """
+    import session_learning_user_store_coordinator as c
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward prefix observation action required')
+    approved = _digest(approved_plan_file_sha256)
+    if (type(original_raw) is not bytes or len(original_raw) > c.PLAN_BYTES
+            or c._sha(original_raw) != approved):
+        raise ValueError('exact approved original raw bytes required within plan cap')
+    authority = dict(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved, authorization_file=authorization_file, action=action)
+    inputs = c._revalidate_completion_authority(**authority)
+    closure = c._read_completion_inputs(home_dir=home_dir, job_id=job_id)
+    if (original_raw != inputs.original_raw
+            or closure[:3] != (inputs.job_raw, original_raw, inputs.authorization_raw)):
+        raise ValueError('fresh committed prefix authority changed')
+    if closure[3] is None or closure[4] is None:
+        raise ValueError('recorded USER U2 prefix required')
+    # The fixed reader reconstructed all typed P0/A1/U2 fields and independently
+    # derived the seven-field receipt plus exact referenced private blob union.
+    home = c._path(home_dir)
+    plan = c._plan_input(original_raw, approved, home)
+    job = c._bounded_json(closure[0], c.JOB_BYTES)
+    jobpath = c._base(home) / 'jobs' / job_id
+    def load_blob(reference):
+        digest = c._blob_reference(reference)
+        raw = c._read(jobpath / reference, c._EVIDENCE_BYTES, private=True)
+        if c._sha(raw) != digest:
+            raise ValueError('private blob SHA256 mismatch')
+        return raw
+    evidence, baselines, _ = c._decode_prearm(closure[3], plan, job, load_blob)
+    paths = c._locations(plan, home, approved, c._path(inputs.original_plan_path),
+                          c._path(inputs.authorization_file))
+    bindings = c._bindings(paths)
+    proof = dict(original_raw=original_raw, approved_plan_file_sha256=approved,
+        home_dir=home_dir, destination='user', plan=plan, job=job,
+        evidence=evidence, baselines=baselines, paths=paths)
+    _clean_user_poststate_body(**proof)
+    # Reacquire the whole world at the closing boundary too: private raw
+    # stability and directory pins alone cannot detect late source/journal drift.
+    # This is a second fresh observation, not a lease or historical writer proof.
+    _clean_user_poststate_body(**proof)
+    closing_inputs = c._revalidate_completion_authority(**authority)
+    closing = c._read_completion_inputs(home_dir=home_dir, job_id=job_id)
+    if closing_inputs != inputs or closing != closure:
+        raise ValueError('committed prefix raw closure changed during query')
+    c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
+                            'user', evidence['owned_directories'])
+    if c._bindings(paths) != bindings:
+        raise ValueError('committed prefix physical observations changed during query')
+    # Private facts consumed only by the fixed adapter. No writer accepts this
+    # tuple, and callers cannot inject it into a later query.
+    return inputs, closure, plan, job, evidence, baselines, paths, bindings
+
+
+def _prepare_after_committed_user(*, original_raw, approved_plan_file_sha256,
+        home_dir, destination, job_id, authorization_file, action):
+    """Read-only exact-next PROJECT from persisted originals after real USER U2.
+
+    No progressed-job execution/resume, recovery, readiness or ownership grant.
+    A fresh repeated whole-world proof is not an atomic snapshot or future lease.
+    """
+    import session_learning_user_store_coordinator as c
+    request = dict(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, home_dir=home_dir,
+        job_id=job_id, authorization_file=authorization_file, action=action)
+    first = _observe_committed_user_prefix(**request)
+    inputs, closure, plan, job, evidence, baselines, paths, _ = first
+    transition = dict(schema_version=1, kind='committed-prefix-v1',
+                      completed=['user'], baselines=baselines)
+    validated = m._validate_transition(original_raw, approved_plan_file_sha256,
+                                        transition, home_dir=home_dir)
+    if len(validated.domain_order) == 1:
+        raise ValueError('no pending domain after committed USER')
+    if type(destination) is not str or destination != validated.domain_order[1]:
+        raise ValueError('only the exact next PROJECT may be prepared')
+    def candidate(facts):
+        _, _, current_plan, current_job, current_evidence, current_baselines, current_paths, _ = facts
+        initial = current_job['initial_directory_bindings']
+        observed = c._check_transition_bindings(initial, current_paths, current_plan, ('user',))
+        return _prepare_transition_candidate(plan=current_plan, approved=approved_plan_file_sha256,
+            original_raw=original_raw, transition=dict(transition, baselines=current_baselines),
+            home=c._path(home_dir), destination=destination, initial=initial,
+            paths=current_paths, observed=observed,
+            verified_user_owned_directories=current_evidence['owned_directories'])
+    prepared = candidate(first)
+    last = _observe_committed_user_prefix(**request)
+    if last != first:
+        raise ValueError('committed prefix facts changed during candidate preparation')
+    if candidate(last) != prepared:
+        raise ValueError('selected candidate preimages or physical observations changed')
+    return prepared[0]
 
 
 def _read_armed_domain(*, original_raw, approved_plan_file_sha256, home_dir,
@@ -959,7 +1075,7 @@ def _publish_first_user_held(*, request, prepared_raw, publication):
 
 def _publish_and_complete_first_user(*, original_raw, approved_plan_file_sha256, transition,
                                      home_dir, destination, job_id, authorization_file, action):
-    """Pristine first writing USER only; no resume/adoption/progress loop.
+    """Pristine first writing USER only; no progressed-job resume/adoption/progress loop.
 
     A successful observation follows exact private U2, full fresh postproof and
     both actual context exits. U2 is still applying, NOT ready or job-finished.
