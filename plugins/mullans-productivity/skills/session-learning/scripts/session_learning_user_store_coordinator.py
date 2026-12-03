@@ -53,7 +53,8 @@ def _path(value):
     return path
 
 
-def _bounded_json(raw, cap):
+def _closed_json(raw, cap):
+    """Shared duplicate/nonfinite rejection, without envelope-only string caps."""
     if not isinstance(raw, bytes) or len(raw) > cap:
         raise ValueError('envelope exceeds byte cap')
     def pairs(items):
@@ -69,6 +70,27 @@ def _bounded_json(raw, cap):
         value = json.loads(raw, object_pairs_hook=pairs, parse_constant=nonfinite)
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError('invalid bounded JSON') from exc
+    # json.loads can turn an overflowing exponent into infinity as well.
+    def finite(item):
+        if isinstance(item, float):
+            import math
+            if not math.isfinite(item):
+                raise ValueError('nonfinite JSON value')
+        elif isinstance(item, dict):
+            for child in item.values():
+                finite(child)
+        elif isinstance(item, list):
+            for child in item:
+                finite(child)
+    try:
+        finite(value)
+    except RecursionError as exc:
+        raise ValueError('invalid JSON depth') from exc
+    return value
+
+
+def _bounded_json(raw, cap):
+    value = _closed_json(raw, cap)
     count = 0
     def visit(item, depth):
         nonlocal count
@@ -93,7 +115,8 @@ def _bounded_json(raw, cap):
     return value
 
 
-def _read(path, cap, *, private=False):
+def _read_checked(path, cap, *, private=False):
+    """Return bytes and metadata from the same nofollow checked descriptor."""
     path = _path(path)
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
@@ -106,7 +129,11 @@ def _read(path, cap, *, private=False):
         raw = stream.read(cap + 1)
         if len(raw) > cap:
             raise ValueError('bounded file exceeds protocol cap')
-        return raw
+        return raw, info
+
+
+def _read(path, cap, *, private=False):
+    return _read_checked(path, cap, private=private)[0]
 
 
 def _identity(path):
@@ -585,8 +612,8 @@ class _AuthorityInputs(NamedTuple):
     authorization: str = 'not-granted'
 
 
-def _revalidate_job_authority(*, home_dir, job_id, approved_plan_file_sha256,
-                              authorization_file, action):
+def _authority_inputs(*, home_dir, job_id, approved_plan_file_sha256,
+                      authorization_file, action, reader):
     """Recheck external/private authority INPUTS, not current world or consent.
 
     The supplied assertion must match the exact immutable stored assertion.
@@ -605,7 +632,7 @@ def _revalidate_job_authority(*, home_dir, job_id, approved_plan_file_sha256,
         raise ValueError('external assertion cannot be replaced by private job state')
     authraw = _read(authpath, AUTH_BYTES)
     authorization = _authorization(authraw, approved, home, job_id, action)
-    jobraw, rawplan, retained_auth = _read_prepared_inputs(home_dir=home, job_id=job_id)
+    jobraw, rawplan, retained_auth = reader(home_dir=home, job_id=job_id)[:3]
     value = _bounded_json(jobraw, JOB_BYTES)
     if value['approved_plan_file_sha256'] != approved:
         raise ValueError('external approved plan identity mismatch')
@@ -625,6 +652,22 @@ def _revalidate_job_authority(*, home_dir, job_id, approved_plan_file_sha256,
                             str(original), status, authraw, jobraw)
 
 
+def _revalidate_job_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                              authorization_file, action):
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_prepared_inputs)
+
+
+def _revalidate_forward_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                  authorization_file, action):
+    if not isinstance(action, str) or action not in ('apply', 'resume'):
+        raise ValueError('explicit forward prearm action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_forward_inputs)
+
+
 def revalidate_authority(*, home_dir, job_id, approved_plan_file_sha256,
                          authorization_file, action):
     """Public prepared-only C1 authority observation; never executes an action."""
@@ -633,3 +676,391 @@ def revalidate_authority(*, home_dir, job_id, approved_plan_file_sha256,
         authorization_file=authorization_file, action=action)
     result = inspect_job(home_dir=home_dir, job_id=job_id)
     return dict(inspection=result, original_plan_status=inputs.original_plan_status)
+
+
+# Metadata refers to raw blobs, never encodes their bytes. This generous metadata
+# ceiling covers expansion of the admitted 64 MiB original inventory (including
+# every-domain baseline rows); it is not the 1 MiB job/16 KiB assertion ceiling.
+_EVIDENCE_BYTES = 32 * PLAN_BYTES
+_PREARM_FIELDS = {'schema_version', 'job_id', 'approved_plan_file_sha256',
+    'destination', 'import_id', 'transaction_id', 'confinement', 'lock_binding',
+    'baseline_revision', 'expected_before', 'expected_after', 'changes', 'owned_directories'}
+_MANIFEST_FIELDS = {'schema_version', 'kind', 'job_id', 'approved_plan_file_sha256',
+    'authorization_sha256', 'home', 'completed', 'baselines'}
+
+
+def _evidence_equal(actual, expected, label):
+    # Typed canonical comparison: e.g. True is not schema version 1.
+    if m._hash(actual) != m._hash(expected):
+        raise ValueError('invalid ' + label)
+
+
+def _blob_reference(value):
+    if type(value) is not str or not value.startswith('blobs/'):
+        raise ValueError('invalid private blob reference')
+    digest = backend._digest(value[6:])
+    if value != 'blobs/' + digest:
+        raise ValueError('invalid private blob reference')
+    return digest
+
+
+def _evidence(plan, job, baselines, destination, transaction_id, identities):
+    """Deterministic closed C3a evidence; no live acquisition or write authority.
+
+    The sole physical input is a checked pre-replacement effective-target inode
+    observation. Readers validate its shape; persistence independently reacquires
+    it. Original C1 lock identity is never replaced by an observation of today.
+    """
+    if (type(transaction_id) is not str or len(transaction_id) != 32
+            or any(ch not in '0123456789abcdef' for ch in transaction_id)):
+        raise ValueError('exact 32 lowercase hex transaction_id required')
+    if type(destination) is not str or destination != job['domain_order'][0]:
+        raise ValueError('only the original next domain is supported; job-owned prefix proof missing')
+    m._shape(baselines, set(plan['destinations']), 'original baselines')
+    blobs = {}
+    def blob(raw):
+        if type(raw) is not bytes or len(raw) > _EVIDENCE_BYTES:
+            raise ValueError('invalid evidence blob bytes')
+        digest = _sha(raw)
+        if digest in blobs and blobs[digest] != raw:
+            raise ValueError('blob digest collision')
+        blobs[digest] = raw
+        return 'blobs/' + digest
+    encoded_baselines = {}
+    for name in sorted(baselines):
+        files, context = backend._baseline_bytes(plan, name, baselines[name])
+        def rows(values):
+            return [dict(path=path, sha256=None if raw is None else _sha(raw),
+                         blob=None if raw is None else blob(raw))
+                    for path, raw in sorted(values.items())]
+        encoded_baselines[name] = dict(schema_version=1, destination=name,
+            store=plan['destinations'][name]['store'], files=rows(files), context=rows(context))
+    domain = plan['destinations'][destination]
+    if not any(t['destination'] == destination for r in plan['records'] for t in r['review']['targets']):
+        raise ValueError('verified-no-write domain is not armed')
+    prepared = backend._prepare_domain(plan, job['approved_plan_file_sha256'], destination,
+                                       baseline=baselines[destination])
+    store, root = Path(domain['store']), Path(domain['root'])
+    confinement = store if destination == 'user' else root
+    binding = job['initial_directory_bindings']['canonical-lock:' + destination]
+    if not binding['existed'] or binding['path'] != str(confinement):
+        raise ValueError('canonical scaffolding requires C4b.2 exclusive ownership')
+    files, context = backend._baseline_bytes(plan, destination, baselines[destination])
+    original = {store / path: raw for path, raw in files.items()}
+    original.update({root / path: raw for path, raw in context.items()})
+    changes, effective = [], []
+    names = set()
+    for path, after in sorted(prepared['changes'].items()):
+        if (not path.is_relative_to(confinement) or path == confinement
+                or (not path.is_relative_to(store) and path not in {root / 'AGENTS.md', root / 'CLAUDE.md'})):
+            raise ValueError('unconfined prearm candidate')
+        relative = backend._relative(path.relative_to(confinement).as_posix())
+        if relative in names:
+            raise ValueError('aliased prearm candidate')
+        names.add(relative)
+        before = original.get(path)
+        row = dict(relative_to_confinement=relative,
+            before_sha256=None if before is None else _sha(before),
+            before_blob=None if before is None else blob(before),
+            after_sha256=None if after is None else _sha(after),
+            after_blob=None if after is None else blob(after))
+        changes.append(row)
+        if before != after:
+            effective.append(row)
+    if not effective:
+        raise ValueError('verified-no-write domain is not armed')
+    if type(identities) is not list or len(identities) != len(effective):
+        raise ValueError('effective target identity set mismatch')
+    journal_entries = []
+    for index, (row, identity) in enumerate(zip(effective, identities)):
+        m._shape(identity, {'relative_to_confinement', 'device', 'inode'}, 'target identity')
+        if identity['relative_to_confinement'] != row['relative_to_confinement']:
+            raise ValueError('effective target identity order mismatch')
+        for key in ('device', 'inode'):
+            number = identity[key]
+            if row['before_sha256'] is None:
+                if number is not None:
+                    raise ValueError('absent original target identity must be null')
+            elif type(number) is not int or number < 0:
+                raise ValueError('invalid original target identity')
+        journal_entries.append(dict(path=row['relative_to_confinement'],
+            existed=row['before_sha256'] is not None,
+            backup=None if row['before_sha256'] is None else f'{index:04d}.bak',
+            original_sha256=row['before_sha256'], replacement_sha256=row['after_sha256']))
+    journal_blob = blob(m.engine._json_bytes(dict(transaction_schema_version=1, files=journal_entries)))
+    def manifest(completed):
+        return blob(m.engine._json_bytes(dict(schema_version=1, kind='domain-prearm-baselines-v1',
+            job_id=job['job_id'], approved_plan_file_sha256=job['approved_plan_file_sha256'],
+            authorization_sha256=job['authorization_sha256'], home=job['home'],
+            completed=completed, baselines=encoded_baselines)))
+    before_inventory = domain['inventory']
+    after_inventory = sorted(prepared['inventory'].values(), key=lambda row: row['path'])
+    def expected(inventory, surfaces, state, completed):
+        revision_domain = dict(domain, revision=m._hash(inventory), context_sha256=m._hash(surfaces))
+        return dict(inventory=inventory, context_surfaces=surfaces,
+            domain_revision=backend._revision(revision_domain),
+            directory_bindings=job['initial_directory_bindings'],
+            journal=dict(state=state, transaction_id=transaction_id,
+                         journal_blob=journal_blob, target_identities=identities),
+            transition_blob=manifest(completed))
+    value = dict(schema_version=1, job_id=job['job_id'],
+        approved_plan_file_sha256=job['approved_plan_file_sha256'], destination=destination,
+        import_id=prepared['marker']['import_id'], transaction_id=transaction_id,
+        confinement=str(confinement),
+        lock_binding={key: binding[key] for key in ('path', 'device', 'inode')},
+        baseline_revision=backend._revision(domain),
+        expected_before=expected(before_inventory, domain['context_surfaces'], 'absent', []),
+        expected_after=expected(after_inventory, prepared['context_surfaces'], 'active', [destination]),
+        changes=changes, owned_directories=[])
+    return value, blobs
+
+
+def _decode_prearm(raw, plan, job, load_blob):
+    """Re-derive rather than trusting self-consistent caller postinventories."""
+    value = _closed_json(raw, _EVIDENCE_BYTES)
+    m._shape(value, _PREARM_FIELDS, 'domain prearm')
+    if type(value['owned_directories']) is not list or value['owned_directories']:
+        raise ValueError('C4b.1 has no exclusive canonical creation provenance')
+    expected = value['expected_before']
+    m._shape(expected, {'inventory', 'context_surfaces', 'domain_revision',
+                       'directory_bindings', 'journal', 'transition_blob'}, 'expected before')
+    manifest = _closed_json(load_blob(expected['transition_blob']), _EVIDENCE_BYTES)
+    m._shape(manifest, _MANIFEST_FIELDS, 'baseline manifest')
+    m._shape(manifest['baselines'], set(plan['destinations']), 'manifest baselines')
+    baselines = {}
+    for name, baseline in manifest['baselines'].items():
+        m._shape(baseline, {'schema_version', 'destination', 'store', 'files', 'context'}, 'encoded baseline')
+        decoded = {key: baseline[key] for key in ('schema_version', 'destination', 'store')}
+        for key in ('files', 'context'):
+            rows = baseline[key]
+            if type(rows) is not list:
+                raise ValueError('invalid encoded baseline rows')
+            decoded[key] = []
+            for row in rows:
+                m._shape(row, {'path', 'sha256', 'blob'}, 'encoded preimage')
+                if row['sha256'] is None:
+                    if row['blob'] is not None or key == 'files':
+                        raise ValueError('invalid encoded preimage absence')
+                    content = None
+                else:
+                    digest = backend._digest(row['sha256'])
+                    if _blob_reference(row['blob']) != digest:
+                        raise ValueError('encoded preimage hash/reference mismatch')
+                    content = load_blob(row['blob'])
+                decoded[key].append(dict(path=row['path'], raw=content))
+        backend._baseline_bytes(plan, name, decoded)
+        baselines[name] = decoded
+    journal = expected['journal']
+    m._shape(journal, {'state', 'transaction_id', 'journal_blob', 'target_identities'}, 'prearm journal')
+    derived, blobs = _evidence(plan, job, baselines, value['destination'],
+                              value['transaction_id'], journal['target_identities'])
+    _evidence_equal(value, derived, 'domain prearm derivation')
+    for digest, content in blobs.items():
+        if load_blob('blobs/' + digest) != content:
+            raise ValueError('derived evidence blob mismatch')
+    return value, baselines, blobs
+
+
+def _private_directory(path, allowed):
+    _identity(path)
+    if stat.S_IMODE(path.lstat().st_mode) != 0o700:
+        raise ValueError('private directory permissions must be 0700')
+    if {p.name for p in path.iterdir()} != set(allowed):
+        raise ValueError('unexpected or incomplete private forward layout')
+
+
+def _read_forward_inputs(*, home_dir, job_id):
+    """Close exactly original C1 or one private armed domain; no world waiver."""
+    backend._digest(job_id)
+    home = _path(home_dir)
+    base = _base(home)
+    jobpath = base / 'jobs' / job_id
+    jobraw = _read(jobpath / 'job.json', JOB_BYTES, private=True)
+    value = _bounded_json(jobraw, JOB_BYTES)
+    m._shape(value, JOB_FIELDS, 'job')
+    if value['phase'] == 'prepared':
+        return (*_read_prepared_inputs(home_dir=home, job_id=job_id), None)
+    approved = backend._digest(value['approved_plan_file_sha256'])
+    authsha = backend._digest(value['authorization_sha256'])
+    if value['job_id'] != job_id or value['home'] != str(home) or job_id != _job_id(approved, home):
+        raise ValueError('job identity mismatch')
+    authraw = _read(jobpath / 'authorization.json', AUTH_BYTES, private=True)
+    if _sha(authraw) != authsha:
+        raise ValueError('stored authorization SHA256 mismatch')
+    authorization = _authorization(authraw, approved, home, job_id, 'apply')
+    if value['original_plan_path'] != authorization['original_plan_path']:
+        raise ValueError('job original plan path differs from authorization')
+    rawplan = _read(jobpath / 'approved-plan.json', PLAN_BYTES, private=True)
+    plan = _plan_input(rawplan, approved, home)
+    original = _path(authorization['original_plan_path'])
+    paths = _locations(plan, home, approved, original)
+    _binding_claims(value['initial_directory_bindings'], paths)
+    ready, readyraw = _ready(home)
+    expected = _job(approved, authsha, home, original, plan, value['initial_directory_bindings'], ready)
+    destination = expected['domain_order'][0]
+    preparedraw = _read(jobpath / 'domains' / destination / 'prepared.json', _EVIDENCE_BYTES, private=True)
+    expected['phase'], expected['sequence'] = 'applying', 1
+    expected['domains'][destination]['state'] = 'prepared'
+    expected['domains'][destination]['prepared_sha256'] = _sha(preparedraw)
+    _evidence_equal(value, expected, 'armed job envelope')
+    referenced = {}
+    def load_blob(reference):
+        digest = _blob_reference(reference)
+        if digest not in referenced:
+            content = _read(jobpath / reference, _EVIDENCE_BYTES, private=True)
+            if _sha(content) != digest:
+                raise ValueError('private blob SHA256 mismatch')
+            referenced[digest] = content
+        return referenced[digest]
+    _decode_prearm(preparedraw, plan, value, load_blob)
+    if readyraw is not None and load_blob(ready['raw_blob']) != readyraw:
+        raise ValueError('initial readiness blob differs')
+    # Do not widen the public C1 layout, even indirectly through a phase flag.
+    _private_directory(base, ['jobs'])
+    jobs = base / 'jobs'
+    _identity(jobs)
+    if stat.S_IMODE(jobs.lstat().st_mode) != 0o700:
+        raise ValueError('private directory permissions must be 0700')
+    children = list(jobs.iterdir())
+    if len(children) > MAX_ITEMS:
+        raise ValueError('private job entry cap exceeded')
+    for child in children:
+        backend._digest(child.name)
+        _identity(child)
+        if stat.S_IMODE(child.lstat().st_mode) != 0o700:
+            raise ValueError('private directory permissions must be 0700')
+    _private_directory(jobpath, ['approved-plan.json', 'authorization.json', 'job.json', 'blobs', 'domains'])
+    _private_directory(jobpath / 'blobs', referenced)
+    _private_directory(jobpath / 'domains', [destination])
+    _private_directory(jobpath / 'domains' / destination, ['prepared.json'])
+    return jobraw, rawplan, authraw, preparedraw
+
+
+def _fresh_prearm(*, original_raw, approved_plan_file_sha256, transition, home_dir,
+                  destination, job_id, authorization_file, action):
+    """Fresh clean IO, including original baseline acquisition; never a grant."""
+    import copy
+    inputs = _revalidate_forward_authority(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    if action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward prearm action required')
+    if type(original_raw) is not bytes or original_raw != inputs.original_raw:
+        raise ValueError('supplied original raw bytes differ from immutable authority')
+    transition = copy.deepcopy(transition)
+    validated = m._validate_transition(original_raw, approved_plan_file_sha256,
+                                        transition, home_dir=home_dir)
+    if validated.completed:
+        raise ValueError('job-owned physical prefix proof missing; cannot arm observed logical prefix')
+    if type(destination) is not str or destination != validated.domain_order[0]:
+        raise ValueError('only the exact next domain may be armed')
+    plan = m._json(original_raw)
+    job = _bounded_json(inputs.job_raw, JOB_BYTES)
+    home = _path(home_dir)
+    paths = _locations(plan, home, approved_plan_file_sha256,
+                       _path(inputs.original_plan_path), _path(inputs.authorization_file))
+    _check_bindings(job['initial_directory_bindings'], paths)
+    backend._physical_transition_inputs(plan, approved_plan_file_sha256, transition)
+    # Capture only in the freshly proven original world. No postscaffold or
+    # poststate capture, and no live fallback for a missing caller preimage.
+    baselines = {}
+    for name in plan['destinations']:
+        supplied = backend._baseline_bytes(plan, name, transition['baselines'][name])
+        actual = backend._capture_baseline(plan, name)
+        if backend._baseline_bytes(plan, name, actual) != supplied:
+            raise ValueError('original baseline changed')
+        baselines[name] = actual
+    domain = plan['destinations'][destination]
+    if not any(t['destination'] == destination for r in plan['records'] for t in r['review']['targets']):
+        raise ValueError('verified-no-write domain is not armed')
+    prepared = backend._prepare_domain(plan, approved_plan_file_sha256, destination,
+                                       baseline=baselines[destination])
+    confinement = Path(domain['store'] if destination == 'user' else domain['root'])
+    binding = job['initial_directory_bindings']['canonical-lock:' + destination]
+    if not binding['existed']:
+        raise ValueError('canonical scaffolding requires C4b.2 exclusive ownership')
+    files, context = backend._baseline_bytes(plan, destination, baselines[destination])
+    originals = {Path(domain['store']) / name: raw for name, raw in files.items()}
+    originals.update({Path(domain['root']) / name: raw for name, raw in context.items()})
+    identities = []
+    for path, after in sorted(prepared['changes'].items()):
+        _path(path)
+        # All candidate parents must already exist, including unchanged guards;
+        # no private artifacts are written before this entire preflight passes.
+        _identity(path.parent)
+        try:
+            before, info = _read_checked(path, PLAN_BYTES)
+        except FileNotFoundError:
+            before, info = None, None
+        if before != originals.get(path):
+            raise ValueError('actual target preimage differs from original baseline')
+        if before != after:
+            identities.append(dict(relative_to_confinement=path.relative_to(confinement).as_posix(),
+                device=None if info is None else info.st_dev,
+                inode=None if info is None else info.st_ino))
+    return inputs, plan, job, baselines, identities
+
+
+def _persist_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
+                           home_dir, destination, job_id, authorization_file, action):
+    """Persist evidence only, never lock/create/write a canonical destination.
+
+    Zero-target domains explicitly refuse (verified-no-write, not a fabricated
+    empty journal). Complete exact retries revalidate all inputs and write
+    nothing. Interrupted private artifacts remain fail-closed maintenance state.
+    """
+    import copy
+    import uuid
+    # Snapshot caller protocol, not filesystem state, before repeated validation.
+    transition = copy.deepcopy(transition)
+    kwargs = dict(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, transition=transition,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    initial = _fresh_prearm(**kwargs)
+    home = _path(home_dir)
+    base, jobpath = _base(home), _base(home) / 'jobs' / job_id
+    with _ownership(base):
+        inputs, plan, job, baselines, identities = _fresh_prearm(**kwargs)
+        if inputs != initial[0]:
+            raise ValueError('private authority changed under ownership')
+        existing = _read_forward_inputs(home_dir=home, job_id=job_id)[3]
+        transaction_id = uuid.uuid4().hex if existing is None else _closed_json(existing, _EVIDENCE_BYTES)['transaction_id']
+        value, blobs = _evidence(plan, job, baselines, destination, transaction_id, identities)
+        raw = m.engine._json_bytes(value)
+        _closed_json(raw, _EVIDENCE_BYTES)
+        if existing is not None:
+            if raw != existing:
+                raise ValueError('fresh prearm differs from immutable persisted evidence')
+            return existing
+        if job['initial_ready']['existed']:
+            reference = job['initial_ready']['raw_blob']
+            blobs[_blob_reference(reference)] = _read(jobpath / reference, READY_BYTES, private=True)
+        summary = copy.deepcopy(job)
+        summary['phase'], summary['sequence'] = 'applying', 1
+        summary['domains'][destination]['state'] = 'prepared'
+        summary['domains'][destination]['prepared_sha256'] = _sha(raw)
+        summaryraw = m.engine._json_bytes(summary)
+        _bounded_json(summaryraw, JOB_BYTES)
+        # Serialize and validate every reference before even private creation.
+        _decode_prearm(raw, plan, job, lambda reference: blobs[_blob_reference(reference)])
+        for path in (jobpath / 'blobs', jobpath / 'domains', jobpath / 'domains' / destination):
+            _path(path)
+        _mkdirs(jobpath / 'blobs')
+        for digest, content in sorted(blobs.items()):
+            path = jobpath / 'blobs' / digest
+            if path.exists():
+                if _read(path, _EVIDENCE_BYTES, private=True) != content:
+                    raise ValueError('immutable shared blob differs')
+            else:
+                _exclusive(path, content)
+        _mkdirs(jobpath / 'domains' / destination)
+        _exclusive(jobpath / 'domains' / destination / 'prepared.json', raw)
+        temporary = jobpath / '.job.json.prearming'
+        _exclusive(temporary, summaryraw)
+        os.replace(temporary, jobpath / 'job.json')
+        _fsync_directory(jobpath)
+        observed = _read_forward_inputs(home_dir=home, job_id=job_id)
+        if observed[3] != raw:
+            raise ValueError('persisted prearm readback differs')
+        return raw
