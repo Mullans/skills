@@ -18,7 +18,7 @@ import session_learning_user_store_migrate as m
 import session_learning_user_store_import as backend
 
 # Caps reject, never truncate. Plan bytes retain the existing planner format.
-PLAN_BYTES = 64 * 1024 * 1024
+PLAN_BYTES = m.COORDINATOR_PLAN_MAX_BYTES
 AUTH_BYTES = 16 * 1024
 JOB_BYTES = 1024 * 1024
 READY_BYTES = m.engine.USER_STORE_READY_MAX_BYTES
@@ -26,7 +26,7 @@ MAX_DEPTH = 64
 MAX_NODES = 100000
 MAX_STRING = 4096
 MAX_ITEMS = 4096
-MAX_DOMAINS = 256
+MAX_DOMAINS = m.COORDINATOR_MAX_DOMAINS
 AUTH_FIELDS = {'schema_version', 'kind', 'approved_plan_file_sha256', 'job_id',
                'home', 'original_plan_path', 'actions', 'review_reference', 'quiescence_acknowledged',
                'retain_exact_copy_for_resume'}

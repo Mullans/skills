@@ -403,6 +403,27 @@ class PreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete closed'):
             view.read(self.project / 'missing')
 
+    def test_repinned_original_topology_refuses_at_structural_boundary(self):
+        self.inactive_project_lesson('candidate.retained')
+        self.seed()
+        plan = self.plan('project', preseed_pointer=False)
+        baseline = self.capture(plan, 'project')
+        mutations = [
+            (lambda rows: rows.__setitem__(0, dict(path='.', kind='file', sha256='0' * 64)), 'baseline root'),
+            (lambda rows: rows.remove(next(row for row in rows if row['path'] == 'lessons')), 'directory inventory'),
+            (lambda rows: rows.append(copy.deepcopy(rows[0])), 'duplicate baseline inventory'),
+            (lambda rows: rows.append(dict(path='lessons/nested', kind='directory')), 'unsupported baseline directory'),
+        ]
+        before = self.snapshot()
+        for mutate, message in mutations:
+            bad = copy.deepcopy(plan)
+            domain = bad['destinations']['project']
+            mutate(domain['inventory'])
+            domain['revision'] = m._hash(domain['inventory'])
+            with self.subTest(message=message), self.no_reads(), self.assertRaisesRegex(ValueError, message):
+                self.prepare(bad, 'project', baseline)
+        self.assertEqual(before, self.snapshot())
+
 
 if __name__ == '__main__':
     unittest.main()

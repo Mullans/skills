@@ -8,6 +8,8 @@ is advertised. Plan validity is not human authorization. All IO roots are explic
 from __future__ import annotations
 
 import argparse
+import copy
+from typing import NamedTuple
 
 import hashlib
 import json
@@ -1087,25 +1089,40 @@ def _graph_errors(records):
     return errors
 
 
-def validate_plan(plan, *, home_dir):
-    """Reinventory current sources/destinations; return complete or safe blockers.
-
-    Malformed plans and drift raise ValueError. Incomplete review is not malformed.
-    Successful validation never authorizes execution or proves a human reviewed it.
-    """
+def _plan_request(plan, home_dir):
+    """Closed planner-v6 envelope; no acquisition, recovery or mutation."""
     if not isinstance(plan, dict) or type(plan.get('plan_schema_version')) is not int or plan['plan_schema_version'] != PLAN_VERSION:
         raise ValueError('unsupported plan version; regenerate and review')
     _shape(plan, TOP_FIELDS, 'plan')
     if plan['home'] != str(_absolute(home_dir)):
         raise ValueError('plan home mismatch')
     _project_roots(plan['project_roots'])
-    fresh = build_plan(home_dir=home_dir, project_roots=plan['project_roots'],
-                       source_project_roots=plan['source_project_roots'])
+
+
+def _fresh_plan(plan, home_dir):
+    return build_plan(home_dir=home_dir, project_roots=plan['project_roots'],
+                      source_project_roots=plan['source_project_roots'])
+
+
+def _compare_plan_snapshot(plan, fresh, expected_destinations):
+    """Every source pin is immutable; only explicit domain states may differ."""
     for field in TOP_FIELDS - {'records', 'receipts', 'destinations', 'historical_links'}:
         if _hash(plan[field]) != _hash(fresh[field]):
             raise ValueError('source inventory or plan contract changed: ' + field)
-    if _hash(plan['destinations']) != _hash(fresh['destinations']):
+    if _hash(expected_destinations) != _hash(fresh['destinations']):
         raise ValueError('destination revision or context changed')
+
+
+def validate_plan(plan, *, home_dir):
+    """Identity validation only; successful review is never authorization."""
+    _plan_request(plan, home_dir)
+    fresh = _fresh_plan(plan, home_dir)
+    _compare_plan_snapshot(plan, fresh, plan['destinations'])
+    return _validate_original_review(plan, fresh)
+
+
+def _validate_original_review(plan, fresh, *, baseline_files=None, baseline_context=None):
+    """Keep original source/retained duplicate decisions, before substitution."""
     if not isinstance(plan['records'], list) or len(plan['records']) != len(fresh['records']):
         raise ValueError('incomplete source record inventory')
     errors = list(plan['blockers'])
@@ -1189,7 +1206,10 @@ def validate_plan(plan, *, home_dir):
                 errors.append('approved payload does not preserve whole graph remapping')
     prospective = {name: {} for name in plan['destinations']}
     for name, destination in plan['destinations'].items():
-        _, blobs, _ = _tree(Path(destination['store']))
+        if baseline_files is None:
+            _, blobs, _ = _tree(Path(destination['store']))
+        else:
+            blobs = baseline_files[name]  # Explicit empty is closed, never live.
         for path, raw in blobs.items():
             parts = path.split('/')
             if parts[0] not in CANONICAL: continue
@@ -1215,11 +1235,32 @@ def validate_plan(plan, *, home_dir):
             errors.append('duplicate has differing normalized content; explicit remap or hold/defer required')
         if prospective[name].get((kind, identifier)) != payload:
             errors.append('duplicate requires exact explicitly retained payload; explicit remap or hold/defer required')
-    for records in prospective.values():
+    for name, records in prospective.items():
         ids = [identifier for _, identifier in records]
         if len(ids) != len(set(ids)):
             errors.append('cross-type destination ID collision')
         errors.extend(_graph_errors(list(records.values())))
+        if baseline_files is not None and not any(
+                target['destination'] == name for row in plan['records'] for target in row['review']['targets']):
+            # A zero-target domain is never repaired by the preparer's derived
+            # outputs. Validate its actual original graph/projections as-is.
+            domain = plan['destinations'][name]
+            store, root = Path(domain['store']), Path(domain['root'])
+            selected = {store / path: raw for path, raw in baseline_files[name].items()}
+            if baseline_context is None:
+                raise ValueError('incomplete original context view')
+            selected.update({root / path: raw for path, raw in baseline_context[name].items()})
+            for path in ('index.md', 'retrieval.json'):
+                selected.setdefault(store / path, None)
+            grouped = {}
+            for folder, kind in CANONICAL.items():
+                grouped[kind] = [{**record, '_path': str(store / folder / (identifier + '.json'))}
+                                 for (record_kind, identifier), record in records.items() if record_kind == kind]
+            preloaded = (grouped['lesson'], [], grouped['evidence'], [], grouped['case'], [])
+            issues = engine._validate_store_snapshot(root, store=store,
+                authority='local' if name == 'user' else 'project', home_dir=plan['home'],
+                _preloaded=preloaded, _closed_files=engine._ClosedSnapshotFiles(selected))
+            errors.extend('zero-target baseline graph: ' + issue for issue in issues)
     if not isinstance(plan['receipts'], list) or len(plan['receipts']) != len(fresh['receipts']):
         raise ValueError('incomplete receipt inventory')
     receipt_outcomes = {}
@@ -1289,6 +1330,98 @@ def validate_plan(plan, *, home_dir):
     return {'plan_schema_version': PLAN_VERSION, 'complete': not errors,
             'plan_sha256': _hash(plan), 'errors': sorted(set(errors)),
             'authorization': 'not-granted', 'completion_namespace': COMPLETION_NAMESPACE}
+
+
+# Shared coordinator authority/proof bounds, not public planner-v6 limits.
+COORDINATOR_PLAN_MAX_BYTES = 64 * 1024 * 1024
+COORDINATOR_MAX_DOMAINS = 256
+_TRANSITION_MAX_PLAN_BYTES = COORDINATOR_PLAN_MAX_BYTES
+_TRANSITION_MAX_DOMAINS = COORDINATOR_MAX_DOMAINS
+
+
+class _ValidatedTransition(NamedTuple):
+    """Read-only observation, NOT publication permission or human authority.
+
+    Only immutable values leave validation. No sampled postinventory, arbitrary
+    fresh snapshot, or mutable review dictionary becomes a reusable capability.
+    C3b must revalidate under actual ownership before any publication.
+    """
+    original_raw: bytes
+    approved_plan_file_sha256: str
+    domain_order: tuple[str, ...]
+    completed: tuple[str, ...]
+    authorization: str = 'not-granted'
+
+
+def _validate_transition(original_raw, approved_plan_file_sha256, transition, *, home_dir):
+    """Validate an exact committed prefix from original raw authority/preimages.
+
+    Closed v1 input: {schema_version:1, kind:'committed-prefix-v1',
+    completed:[names], baselines:{ALL names: C3a original preimage envelope}}.
+    Zero-target completed domains remain exact baseline (verified-no-write).
+    Inflight journals, inverse/finalization states and caller poststates are not
+    supported. No filesystem effects, source exemptions or snapshot overrides.
+    """
+    from session_learning_user_store_import import _baseline_bytes, _digest, _prepare_domain
+    try:
+        _digest(approved_plan_file_sha256)
+        if type(original_raw) is not bytes or len(original_raw) > _TRANSITION_MAX_PLAN_BYTES:
+            raise ValueError('invalid transition original raw bytes or cap')
+        if hashlib.sha256(original_raw).hexdigest() != approved_plan_file_sha256:
+            raise ValueError('approved plan-file SHA256 mismatch')
+        plan = _json(original_raw)
+        _plan_request(plan, home_dir)
+        _hash(plan)
+        _shape(transition, {'schema_version', 'kind', 'completed', 'baselines'}, 'transition')
+        transition = copy.deepcopy(transition)
+        if (type(transition['schema_version']) is not int or transition['schema_version'] != 1
+                or transition['kind'] != 'committed-prefix-v1'):
+            raise ValueError('unsupported transition version or kind')
+        destinations = plan['destinations']
+        if (not isinstance(destinations, dict) or 'user' not in destinations
+                or len(destinations) > _TRANSITION_MAX_DOMAINS):
+            raise ValueError('invalid transition domains or cap')
+        if set(destinations) != {'user', *plan['project_roots']}:
+            raise ValueError('incomplete transition domain inventory')
+        order = ('user', *sorted(name for name in destinations if name != 'user'))
+        completed = transition['completed']
+        if (not isinstance(completed, list) or len(completed) > len(order)
+                or any(not isinstance(name, str) for name in completed)
+                or tuple(completed) != order[:len(completed)]):
+            raise ValueError('transition must be an exact fixed domain prefix')
+        baselines = transition['baselines']
+        if not isinstance(baselines, dict) or baselines.keys() != destinations.keys():
+            raise ValueError('incomplete transition original baselines')
+        # Validate every original byte/absence before fresh acquisition. No
+        # destination is sampled as a replacement for an omitted preimage view.
+        views = {name: _baseline_bytes(plan, name, baselines[name]) for name in order}
+        files = {name: view[0] for name, view in views.items()}
+        contexts = {name: view[1] for name, view in views.items()}
+        fresh = _fresh_plan(plan, home_dir)
+        # Sources and their historical pins always come from fresh real IO.
+        # Review uses original retained bytes, never today's newly imported IDs.
+        review = _validate_original_review(plan, fresh, baseline_files=files, baseline_context=contexts)
+        if not review['complete']:
+            raise ValueError('original review incomplete: ' + '; '.join(review['errors']))
+        expected = copy.deepcopy(destinations)
+        for name in order:
+            has_targets = any(target['destination'] == name for row in plan['records']
+                              for target in row['review']['targets'])
+            if not has_targets:
+                continue  # Original graph checked above; no marker or writes.
+            prepared = _prepare_domain(plan, approved_plan_file_sha256, name,
+                                       baseline=baselines[name])
+            if name not in completed:
+                continue
+            domain = expected[name]
+            domain['inventory'] = sorted(prepared['inventory'].values(), key=lambda row: row['path'])
+            domain['revision'] = _hash(domain['inventory'])
+            domain['context_surfaces'] = prepared['context_surfaces']
+            domain['context_sha256'] = _hash(domain['context_surfaces'])
+        _compare_plan_snapshot(plan, fresh, expected)
+        return _ValidatedTransition(original_raw, approved_plan_file_sha256, order, tuple(completed))
+    except (KeyError, TypeError, AttributeError, IndexError, UnicodeError, RecursionError) as exc:
+        raise ValueError('malformed transition protocol') from exc
 
 
 def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination,
