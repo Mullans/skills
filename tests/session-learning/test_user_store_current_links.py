@@ -139,7 +139,7 @@ class CurrentLinkTests(unittest.TestCase):
                 self.fixture(authority)
                 before = self.snapshot(); plan = self.cli_plan()
                 self.assertFalse(plan['blockers'], plan['blockers'])
-                self.assertEqual(5, plan['plan_schema_version'])
+                self.assertEqual(6, plan['plan_schema_version'])
                 self.assertEqual([], plan['records']); self.assertEqual([], plan['receipts'])
                 link = plan['historical_links'][0]
                 self.assertEqual(4, link['link_schema_version'])
@@ -402,7 +402,7 @@ class CurrentLinkTests(unittest.TestCase):
             path.write_bytes(raw)
             self.assertEqual('already-committed', self.m.import_domain(**args, expected_domain_revision=result['domain_revision'])['status'])
 
-    def test_real_committed_but_unfinalized_current_cli_state_is_not_associated(self):
+    def test_real_committed_but_unfinalized_current_cli_state_has_disjoint_association(self):
         self.fixture()
         value = draft(event='unfinalized'); value['target_authority'] = 'local'
         value['observation']['situation'] += ' interrupted bookkeeping'
@@ -428,9 +428,15 @@ with mock.patch.object(e._extensions(), 'review_draft', side_effect=RuntimeError
         operation = e._extensions().acceptance_operation_id(saved['id'], saved['expected_sha256'])
         self.assertTrue((self.store / 'receipts' / (operation + '.json')).is_file())
         draft_path = self.sources / self.partition / 'staging/drafts' / (saved['id'] + '.json')
-        self.assertEqual('pending', json.loads(draft_path.read_text())['disposition'])
-        plan = self.build(); self.assertTrue(plan['blockers'])
-        self.readonly(self.approve(plan), False)
+        original = json.loads(draft_path.read_text())
+        self.assertEqual('pending', original['disposition'])
+        self.assertIsNone(original['accepted']); self.assertIsNone(original['review_reason'])
+        self.assertEqual(saved['expected_sha256'], e.canonical_record_sha256(original))
+        plan = self.build(); self.assertFalse(plan['blockers'], plan['blockers'])
+        link = next(l for l in plan['historical_links'] if l['draft']['id'] == saved['id'])
+        self.assertEqual(5, link['link_schema_version'])
+        self.assertEqual('committed-unfinalized', link['acceptance_state'])
+        self.readonly(self.approve(plan))
 
     def test_project_source_journal_and_source_root_symlink_fail_closed(self):
         self.fixture('project')
