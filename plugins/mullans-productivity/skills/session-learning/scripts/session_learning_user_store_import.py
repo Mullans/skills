@@ -1220,6 +1220,47 @@ def _publish_and_complete_first_user(*, original_raw, approved_plan_file_sha256,
         raise
 
 
+def _publish_and_complete_first_project(*, original_raw, approved_plan_file_sha256,
+                                       home_dir, destination, job_id, authorization_file, action):
+    """Publish exactly next writing project from genuine completed user state.
+
+    This invocation, not a helper result or phase claim, owns publication tracking.
+    No continuation, readiness, history, recovery or ordinary import changes.
+    """
+    import session_learning_user_store_coordinator as c
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    published = False
+    try:
+        with c._owned_first_project_completion(**request) as held:
+            evidence = c._closed_json(held.prepared_raw, c._EVIDENCE_BYTES)
+            confinement = c._path(evidence['confinement'])
+            # The owner derives candidates from original persisted baselines and
+            # retains the genuine checked root FD; no second lock/descriptor.
+            store = confinement / '.session-learning'
+            def validate(transaction):
+                held.active(transaction)
+                return []
+            held.prewrite()
+            e._apply_guarded_file_transaction(confinement, dict(held.changes),
+                transaction_store=store, transaction_id=evidence['transaction_id'],
+                active_validator=validate)
+            published = True  # FIRST operation after actual core cleanup returns.
+            held.after_cleanup()
+            result = dict(status='published-recorded', destination=destination,
+                import_id=evidence['import_id'], transaction_id=evidence['transaction_id'],
+                domain_revision=evidence['expected_after']['domain_revision'],
+                job_private_state='applying-project-committed')
+        # Both actual contexts and their terminal proof must finish normally.
+        return result
+    except Exception as exc:
+        if published:
+            raise ValueError('canonical project publication completed; private completion not confirmed; '
+                             'private phase may be prepared, partial or completed; maintenance required') from exc
+        raise
+
+
 def import_domain(*, plan_file, approved_plan_file_sha256, home_dir, destination,
                   expected_domain_revision=None):
     """Apply exactly one approved domain or verify an exact-poststate retry.

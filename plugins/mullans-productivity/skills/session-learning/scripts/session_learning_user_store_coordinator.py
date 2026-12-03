@@ -2096,9 +2096,20 @@ class _ProjectPrefixState(NamedTuple):
 
 
 def _acquire_project_prefix(*, home_dir, job_id):
-    """Fixed physical U2/P3 closure, NEVER P0/A1/P4/partial adoption.
+    """Fixed original U2/P3 reader; completed PROJECT remains unsupported."""
+    return _acquire_project_prefix_body(home_dir=home_dir, job_id=job_id, completed=False)
 
-    Reconstructed logical U2 is codec input ONLY, never historic RAW memory.
+
+def _acquire_completed_project_prefix(*, home_dir, job_id):
+    """Fixed P4 physical closure, not entry permission or historical identity."""
+    return _acquire_project_prefix_body(home_dir=home_dir, job_id=job_id, completed=True)
+
+
+def _acquire_project_prefix_body(*, home_dir, job_id, completed):
+    """Shared physical acquisition behind fixed U2/P3 and completed readers.
+
+    Neither fixed reader admits partials. Reconstructed logical U2 is codec
+    input ONLY, never a replacement for the owning invocation's RAW memory.
     """
     backend._digest(job_id)
     home = _path(home_dir)
@@ -2107,8 +2118,9 @@ def _acquire_project_prefix(*, home_dir, job_id):
     summary = _bounded_json(summary_raw, JOB_BYTES)
     m._shape(summary, JOB_FIELDS, 'prefix job')
     if (summary['phase'] != 'applying' or type(summary['sequence']) is not int
-            or summary['sequence'] not in (2, 3)):
-        raise ValueError('only actual U2 or first PROJECT P3 is supported')
+            or summary['sequence'] not in ((4,) if completed else (2, 3))):
+        raise ValueError('only completed first PROJECT is supported' if completed
+                         else 'only actual U2 or first PROJECT P3 is supported')
     # Bound physical fanout BEFORE reading any referenced blob collection.
     for directory in (_base(home), _base(home) / 'jobs', jobpath,
                       jobpath / 'blobs', jobpath / 'domains', jobpath / 'domains/user'):
@@ -2145,18 +2157,28 @@ def _acquire_project_prefix(*, home_dir, job_id):
         'authorization.json': inputs[2], 'domains/user/prepared.json': inputs[3],
         'domains/user/committed.json': user_commit,
         'domains/' + destination + '/prepared.json': project_raw}
+    project_commit = None
+    if completed:
+        project_commit = _read(jobpath / 'domains' / destination / 'committed.json',
+                               _EVIDENCE_BYTES, private=True)
+        _decode_project_completion(project_commit, project_raw, **args)
+        files['domains/' + destination + '/committed.json'] = project_commit
     files.update(('blobs/' + digest, raw) for digest, raw in referenced.items())
     _validate_project_file_map(files, original_plan_raw=inputs[1], original_job=original,
         original_plan_path=original['original_plan_path'],
         user_summary_raw=m.engine._json_bytes(logical_user))
     _close_private_domain_tree(home, job_id, referenced, ('user', destination))
     _private_directory(jobpath / 'domains/user', ('prepared.json', 'committed.json'))
-    _private_directory(jobpath / 'domains' / destination, ('prepared.json',))
+    _private_directory(jobpath / 'domains' / destination,
+                       ('prepared.json', 'committed.json') if completed else ('prepared.json',))
     for directory in (_base(home), _base(home) / 'jobs', jobpath, jobpath / 'blobs',
                       jobpath / 'domains', jobpath / 'domains/user', jobpath / 'domains' / destination):
         if len(list(directory.iterdir())) > MAX_ITEMS:
             raise ValueError('private prefix directory entry cap exceeded')
-    return _ProjectPrefixState((*inputs, user_commit, project_raw), plan, original,
+    closure = (*inputs, user_commit, project_raw)
+    if completed:
+        closure = (*closure, project_commit)
+    return _ProjectPrefixState(closure, plan, original,
                                user_evidence, project_evidence, baselines, dict(referenced))
 
 
@@ -2171,6 +2193,19 @@ def _revalidate_prefix_authority(*, home_dir, job_id, approved_plan_file_sha256,
     return _authority_inputs(home_dir=home_dir, job_id=job_id,
         approved_plan_file_sha256=approved_plan_file_sha256,
         authorization_file=authorization_file, action=action, reader=_read_prefix_inputs)
+
+
+def _read_completed_project_inputs(*, home_dir, job_id):
+    return _acquire_completed_project_prefix(home_dir=home_dir, job_id=job_id).closure
+
+
+def _revalidate_completed_project_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                          authorization_file, action):
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward project completion action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_completed_project_inputs)
 
 
 def _write_missing_prearm_blobs(jobpath, blobs, *, known_existing):
@@ -2210,11 +2245,35 @@ class _HeldProjectPrearm(NamedTuple):
 @contextmanager
 def _owned_first_project_prearm(*, original_raw, approved_plan_file_sha256,
                                 home_dir, destination, job_id, authorization_file, action):
-    """Actual U2 -> P3 owner, NO payload publisher or PROJECT completion writer.
+    """Preparation-only entry; no completed-state admission or completion IO."""
+    with _owned_first_project_body(original_raw=original_raw,
+            approved_plan_file_sha256=approved_plan_file_sha256, home_dir=home_dir,
+            destination=destination, job_id=job_id, authorization_file=authorization_file,
+            action=action, complete=False) as held:
+        yield held
 
-    Only this real invocation captures the historical U2 RAW closure. Guards
-    close over that memory, expire on exit, and are not inputs to any publisher.
-    P3 retry/continuation, including canonical PROJECT-after, remains refused.
+
+@contextmanager
+def _owned_first_project_completion(*, original_raw, approved_plan_file_sha256,
+                                   home_dir, destination, job_id, authorization_file, action):
+    """Fixed U2 entry; normal published return records completion under SAME owners."""
+    with _owned_first_project_body(original_raw=original_raw,
+            approved_plan_file_sha256=approved_plan_file_sha256, home_dir=home_dir,
+            destination=destination, job_id=job_id, authorization_file=authorization_file,
+            action=action, complete=True) as held:
+        yield held
+
+
+@contextmanager
+def _owned_first_project_body(*, original_raw, approved_plan_file_sha256,
+                             home_dir, destination, job_id, authorization_file, action, complete):
+    """Shared fixed next-project owner, always entering from genuine U2.
+
+    Only this real invocation captures the whole U2 RAW closure. Guards close
+    over that memory and expire on exit; callers supply no proof or phase.
+    The completion wrapper records the independently derived successor only
+    after normal published/clean return. Preparation-only keeps its old gates.
+    No progressed entry, retry, compensation or partial-state adoption.
     """
     import copy
     import uuid
@@ -2284,6 +2343,7 @@ def _owned_first_project_prearm(*, original_raw, approved_plan_file_sha256,
             backend._prepare_domain(plan, approved, 'user', baseline=baselines['user']), user_rows)
         creator = _DirectoryCreation(plan, original_job, baselines, destination, prepared, paths, user_rows)
         expected_summary, expected_prepared, alive = memory[0], None, True
+        expected_committed = None
 
         def pins():
             creator.check()
@@ -2292,11 +2352,18 @@ def _owned_first_project_prearm(*, original_raw, approved_plan_file_sha256,
         def same_prefix():
             if not alive:
                 raise ValueError('PROJECT guard no longer belongs to a live invocation')
-            current = _revalidate_prefix_authority(**authority)
+            revalidate = (_revalidate_completed_project_authority if expected_committed is not None
+                          else _revalidate_prefix_authority)
+            acquire = (_acquire_completed_project_prefix if expected_committed is not None
+                       else _acquire_project_prefix)
+            current = revalidate(**authority)
             if current != inputs._replace(job_raw=expected_summary):
                 raise ValueError('whole prefix invocation authority or summary changed')
-            state = _acquire_project_prefix(home_dir=home, job_id=job_id)
-            if state.closure != (expected_summary, *memory[1:], expected_prepared):
+            state = acquire(home_dir=home, job_id=job_id)
+            expected = (expected_summary, *memory[1:], expected_prepared)
+            if expected_committed is not None:
+                expected = (*expected, expected_committed)
+            if state.closure != expected:
                 raise ValueError('whole prefix invocation raw closure changed')
             _evidence_equal(state.original_job, original_job, 'immutable original C1 prefix')
             pins()
@@ -2399,7 +2466,41 @@ def _owned_first_project_prearm(*, original_raw, approved_plan_file_sha256,
                 # Normal return must repeat REAL world proof while the checked
                 # PROJECT FD is held. Failed/missing clean proof never falls
                 # back to prewrite; exceptional rollback/unwind skips both.
-                if clean_proven:
+                if complete:
+                    if not clean_proven:
+                        raise ValueError('PROJECT completion requires successful cleanup proof')
+                    after_cleanup()
+                    args = dict(plan=plan, original_job=original_job, baselines=baselines,
+                        user_summary_raw=memory[0], user_prepared_raw=memory[3],
+                        user_committed_raw=memory[4], load_blob=lambda ref: _read(jobpath / ref,
+                            _EVIDENCE_BYTES, private=True))
+                    committed = m.engine._json_bytes(_derive_project_completion(raw, **args))
+                    _decode_project_completion(committed, raw, **args)
+                    completed_summary = copy.deepcopy(summary)
+                    completed_summary['sequence'] = 4
+                    completed_summary['domains'][destination].update(state='committed',
+                                                                     committed_sha256=_sha(committed))
+                    completed_raw = m.engine._json_bytes(completed_summary)
+                    _bounded_json(completed_raw, JOB_BYTES)
+                    completed_files = dict(prospective)
+                    completed_files['job.json'] = completed_raw
+                    completed_files['domains/' + destination + '/committed.json'] = committed
+                    _validate_project_file_map(completed_files, original_plan_raw=original_raw,
+                        original_job=original_job, original_plan_path=inputs.original_plan_path,
+                        user_summary_raw=memory[0])
+                    # Fresh full world/source/whole-prefix proof immediately before IO.
+                    after_cleanup()
+                    _exclusive(project_dir / 'committed.json', committed)
+                    temporary = jobpath / '.job.json.completing'
+                    _exclusive(temporary, completed_raw)
+                    os.replace(temporary, jobpath / 'job.json')
+                    _fsync_directory(jobpath)
+                    expected_summary, expected_committed = completed_raw, committed
+                    # Exact physical readback and real complete-world terminal proof.
+                    # Do not catch a failed CLEAN and fall back to PREWRITE.
+                    after_cleanup()
+                    after_cleanup()
+                elif clean_proven:
                     after_cleanup()
                 elif needs_clean_proof:
                     raise ValueError('PROJECT normal exit requires successful cleanup proof')
