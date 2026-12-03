@@ -1,4 +1,10 @@
-# First-PROJECT prefix prerequisites implementation plan
+# Project-store migration prerequisites implementation plan
+
+## User-facing terminology and roadmap grouping
+
+Use "user store" for the shared home-directory lesson store and "project store" for a project's lesson store. In this work, "domain" was an internal name for a destination store, not a different user-facing concept. Historical technical labels USER/PROJECT refer to those stores; existing code identifiers and stored formats remain unchanged.
+
+The remaining work is ONE migration feature with three sub-items: finish applying approved changes to project stores; coordinate changes across the selected stores; and track migration progress, completion and interrupted-work recovery/rollback. These are not separate learning or retrieval features. Migration is explicit maintenance that preserves source records, not work run with each lesson lookup. Define any genuinely new term before using it in user-facing summaries.
 
 > **For Hermes:** Use subagent-driven-development after independent plan review and explicit parent dispatch; SPEC before QUALITY for every cut. Preserve existing conditional authorization, not a new live-action permission.
 

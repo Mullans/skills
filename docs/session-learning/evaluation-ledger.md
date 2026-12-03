@@ -27,8 +27,12 @@ Pre-existing user change: `AGENTS.md` adjusts Python command routing (uv for gen
 | R01 | Useful-intervention labels and independent holdouts | queued | Fresh semantic confirmation set approved |
 | R02 | Bounded deterministic recall remedies | queued | R01; no stealth policy changes |
 | R03 | Optional semantic feasibility | deferred | Evidence plus explicit model/dependency approval required |
-| U01 | General cross-project home-directory lesson store | PROJECT P2 accepted; next-stage checkpoint | Static SPEC/QUALITY PASS, finalizer targeted 2+5 PASS, raw scoped staged whitespace PASS; no duplicate full run or next-stage/live-action authorization |
+| U01 | Shared user store and migration tooling | Project-store preparation/validation accepted; migration checkpoint | Reviews and targeted checks passed; remaining store writes, cross-store coordination and progress/recovery are ONE migration feature, not separate learning/retrieval additions |
 | F01 | Combined validation and persistence decisions | queued | Combine accepted pieces only |
+
+## Current terminology and roadmap grouping
+
+Current user-facing terminology: "user store" and "project store". Earlier "domain" wording means a destination store here, not a separate feature or object users need to learn. Keep internal identifiers/formats and historical evidence intact, but explain new terminology before use. Group the remaining production project-store writes, coordination across stores, and migration progress/interruption/recovery handling under ONE migration roadmap item. This is explicit maintenance, not the everyday lesson-learning or hook-retrieval loop; the terminology clarification does not authorize a new implementation stage or live action.
 
 ## E00 — baseline/harness
 
