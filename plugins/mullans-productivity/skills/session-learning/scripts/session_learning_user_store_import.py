@@ -712,6 +712,71 @@ def _observe_committed_user_prefix(*, original_raw, approved_plan_file_sha256,
     return inputs, closure, plan, job, evidence, baselines, paths, bindings
 
 
+class _CompletedPrefixObservation(NamedTuple):
+    """Invocation-local observations, not permission for a future owner."""
+    inputs: object
+    state: object
+    paths: dict
+    bindings: dict
+    completed: tuple
+    authorization: str = 'not-granted'
+
+
+def _completed_store_world_body(*, original_raw, approved, home, state, paths):
+    """Ordinary real C2/source proof plus EVERY completed store and owned union."""
+    import session_learning_user_store_coordinator as c
+    transition = dict(schema_version=1, kind='committed-prefix-v1',
+                      completed=list(state.completed), baselines=state.baselines)
+    m._validate_transition(original_raw, approved, transition, home_dir=home)
+    _physical_transition_inputs(state.plan, approved, transition)
+    c._check_completed_store_bindings(state.plan, state.original_job, state.baselines,
+                                      paths, state.completed, state.evidence)
+    for name in state.completed:
+        _domain_poststate_body(plan=state.plan, approved=approved, destination=name,
+            evidence=state.evidence[name], baselines=state.baselines)
+
+
+def _observe_completed_store_prefix(*, original_raw, approved_plan_file_sha256,
+        home_dir, job_id, authorization_file, action):
+    """Locator-only read-only complete writing-prefix observation (Option A).
+
+    Fresh independent authority and retained originals, two real full-world
+    proofs and exact closing RAW/physical closure. No locks or effects, no
+    active-state admission, recovery, publication or reusable writer capability.
+    Future writers must reacquire these facts inside their actual ownership.
+    """
+    import session_learning_user_store_coordinator as c
+    approved = _digest(approved_plan_file_sha256)
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward completed prefix observation action required')
+    if (type(original_raw) is not bytes or len(original_raw) > c.PLAN_BYTES
+            or c._sha(original_raw) != approved):
+        raise ValueError('exact approved original raw bytes required within plan cap')
+    authority = dict(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved, authorization_file=authorization_file, action=action)
+    inputs = c._revalidate_completed_store_authority(**authority)
+    state = c._acquire_completed_store_prefix(home_dir=home_dir, job_id=job_id)
+    if (original_raw != inputs.original_raw
+            or state.closure[:3] != (inputs.job_raw, original_raw, inputs.authorization_raw)):
+        raise ValueError('fresh completed prefix authority changed')
+    home = c._path(home_dir)
+    paths = c._locations(state.plan, home, approved, c._path(inputs.original_plan_path),
+                          c._path(inputs.authorization_file))
+    bindings = c._bindings(paths)
+    proof = dict(original_raw=original_raw, approved=approved, home=home, state=state, paths=paths)
+    _completed_store_world_body(**proof)
+    _completed_store_world_body(**proof)
+    closing_inputs = c._revalidate_completed_store_authority(**authority)
+    closing = c._acquire_completed_store_prefix(home_dir=home_dir, job_id=job_id)
+    if closing_inputs != inputs or closing != state:
+        raise ValueError('completed prefix raw closure or physical inputs changed during query')
+    c._check_completed_store_bindings(state.plan, state.original_job, state.baselines,
+                                      paths, state.completed, state.evidence)
+    if c._bindings(paths) != bindings:
+        raise ValueError('completed prefix physical observations changed during query')
+    return _CompletedPrefixObservation(inputs, state, paths, bindings, state.completed)
+
+
 def _prepare_after_committed_user(*, original_raw, approved_plan_file_sha256,
         home_dir, destination, job_id, authorization_file, action):
     """Read-only exact-next PROJECT from persisted originals after real USER U2.

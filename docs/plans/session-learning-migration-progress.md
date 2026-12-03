@@ -65,6 +65,8 @@ M `_build_plan` uses the same selected real/positively verified acquisition for 
 
 ### Task 1 — Independently verified complete writing prefix (next reviewable task)
 
+**Status:** accepted after the task-owned eight-method gate, added directory-pin selector, two directly affected fixed-reader controls, independent static SPEC/QUALITY and parent raw scoped staged whitespace. No broad/full rerun. These are read-only additions; Task 2's writing admission remains separate and must freshly acquire the full prefix inside actual ownership.
+
 **Files:** Modify S/C and S/B; create `T/test_user_store_migration_progress.py`. Reuse M/E unchanged. No production owner/writer admission yet.
 
 1. Add failing pure and read-only tests, then one original-derived prefix/file-map algorithm and dedicated clean physical reader/observer. It accepts existing real user-completed and first-project-completed states plus representable longer writing prefixes; it does not acquire canonical ownership, persist, recover or authorize IO. Old APIs remain strict.

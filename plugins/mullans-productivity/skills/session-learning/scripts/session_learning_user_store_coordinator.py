@@ -1389,6 +1389,237 @@ def _private_directory(path, allowed):
         raise ValueError('unexpected or incomplete private forward layout')
 
 
+class _CompletedStorePrefix(NamedTuple):
+    """Current checked facts only; never a lease, capability or writer input."""
+    closure: tuple
+    plan: dict
+    original_job: dict
+    completed: tuple
+    evidence: dict
+    baselines: dict
+    blobs: dict
+    physical: tuple = ()
+
+
+def _derive_completed_store_prefix(*, summary_raw, original_plan_raw, authorization_raw,
+        original_plan_path, home, job_id, load_file):
+    """One ordered writing-only replay from independently reconstructed J0.
+
+    The loader supplies bytes, not expected inventories or a world proof. This
+    codec makes no historical metadata, physical ownership or IO assertion.
+    """
+    import copy
+    try:
+        summary = _bounded_json(summary_raw, JOB_BYTES)
+        m._shape(summary, JOB_FIELDS, 'completed prefix job')
+        approved = backend._digest(summary['approved_plan_file_sha256'])
+        if (type(original_plan_raw) is not bytes or len(original_plan_raw) > PLAN_BYTES
+                or _sha(original_plan_raw) != approved):
+            raise ValueError('original approved raw plan mismatch')
+        plan = _closed_json(original_plan_raw, PLAN_BYTES)
+        m._shape(plan, m.TOP_FIELDS, 'original prefix plan')
+        home, original = _lexical_path(home), _lexical_path(original_plan_path)
+        backend._digest(job_id)
+        auth = _authorization_claims(authorization_raw, approved, home, job_id)
+        if (auth['original_plan_path'] != str(original)
+                or job_id != _job_id(approved, home)):
+            raise ValueError('independent original prefix locator mismatch')
+        files = {'job.json': summary_raw, 'approved-plan.json': original_plan_raw,
+                 'authorization.json': authorization_raw}
+        def required(name):
+            raw = load_file(name)
+            if type(raw) is not bytes or len(raw) > _EVIDENCE_BYTES:
+                raise ValueError('invalid completed prefix file bytes or cap')
+            if name in files and files[name] != raw:
+                raise ValueError('completed prefix file changed during derivation')
+            files[name] = raw
+            return raw
+        blobs = {}
+        def load(reference):
+            digest = _blob_reference(reference)
+            raw = required(reference)
+            if _sha(raw) != digest:
+                raise ValueError('completed prefix blob SHA256 mismatch')
+            blobs[digest] = raw
+            return raw
+        job = _job(approved, _sha(authorization_raw), home, original, plan,
+                   copy.deepcopy(summary['initial_directory_bindings']),
+                   copy.deepcopy(summary['initial_ready']))
+        job = _original_completion_job(plan, job, load)
+        # Validate safe domain spelling and original role paths BEFORE filenames.
+        for field in ('project_roots', 'source_project_roots'):
+            if type(plan[field]) is not dict:
+                raise ValueError('original named project roots required')
+            for name, root in plan[field].items():
+                if (type(name) is not str or name == 'user'
+                        or not m.engine.ID_PATTERN.fullmatch(name)):
+                    raise ValueError('invalid original project name')
+                _lexical_path(root)
+        for name, domain in plan['destinations'].items():
+            root, store = _lexical_path(domain['root']), _lexical_path(domain['store'])
+            if (name == 'user' and (root != home or store != home / '.agents/learning/user')
+                    or name != 'user' and (str(root) != plan['project_roots'][name]
+                                          or store != root / '.session-learning')):
+                raise ValueError('original prefix destination root/store mismatch')
+        paths = _location_claims(plan, home, approved, original)
+        _closed_binding_claims(job['initial_directory_bindings'], paths)
+        m._shape(summary['domains'], set(job['domain_order']), 'completed prefix domains')
+        expected, completed, evidence, baselines = copy.deepcopy(job), [], {}, None
+        for name in job['domain_order']:
+            row = summary['domains'][name]
+            m._shape(row, set(job['domains'][name]), 'completed prefix row')
+            if row['state'] == 'pending':
+                break
+            if row['state'] != 'committed':
+                raise ValueError('only a clean completed writing prefix is supported')
+            prepared_raw = required('domains/' + name + '/prepared.json')
+            claim = _closed_json(prepared_raw, _EVIDENCE_BYTES)
+            m._shape(claim, _PREARM_FIELDS, 'completed prefix preparation')
+            if type(claim['destination']) is not str or claim['destination'] != name:
+                raise ValueError('completed preparation must select the exact next store')
+            value, originals, _ = _closed_prefix_prearm(
+                prepared_raw, plan, job, load, tuple(completed))
+            if baselines is None:
+                baselines = originals
+                views = {key: backend._baseline_bytes(plan, key, baseline)
+                         for key, baseline in baselines.items()}
+                review = m._validate_original_review(plan, plan,
+                    baseline_files={key: view[0] for key, view in views.items()},
+                    baseline_context={key: view[1] for key, view in views.items()})
+                if not review['complete']:
+                    raise ValueError('incomplete original prefix review: ' + '; '.join(review['errors']))
+            elif originals != baselines:
+                raise ValueError('completed prefix original baselines differ')
+            # Replay preparation and commitment separately, never infer from
+            # parity or trust a claimed sequence or logical receipt digest.
+            expected['phase'] = 'applying'
+            expected['sequence'] += 1
+            expected['domains'][name].update(state='prepared', prepared_sha256=_sha(prepared_raw))
+            committed_raw = required('domains/' + name + '/committed.json')
+            receipt = _prefix_completion(prepared_raw, plan, job, value, originals, tuple(completed))
+            _evidence_equal(_bounded_json(committed_raw, _EVIDENCE_BYTES), receipt,
+                            'completed store receipt')
+            expected['sequence'] += 1
+            expected['domains'][name].update(state='committed', committed_sha256=_sha(committed_raw))
+            completed.append(name)
+            evidence[name] = value
+        if not completed or baselines is None:
+            raise ValueError('recorded completed writing prefix required')
+        _evidence_equal(summary, expected, 'completed writing prefix envelope')
+        return _CompletedStorePrefix((summary_raw, original_plan_raw, authorization_raw,
+            tuple(sorted(files.items()))), plan, job, tuple(completed), evidence, baselines, blobs)
+    except (KeyError, TypeError, AttributeError, IndexError, UnicodeError, RecursionError) as exc:
+        raise ValueError('malformed completed writing prefix') from exc
+
+
+def _validate_completed_prefix_file_map(files, *, original_plan_raw,
+        original_plan_path, home_dir, job_id):
+    """NONPHYSICAL complete writing-prefix representation, never permission."""
+    if type(files) is not dict or any(type(k) is not str or type(v) is not bytes
+                                     for k, v in files.items()):
+        raise ValueError('memory raw file map required')
+    files = dict(files)
+    def required(name):
+        if name not in files:
+            raise ValueError('missing completed prefix file: ' + name)
+        return files[name]
+    if required('approved-plan.json') != original_plan_raw:
+        raise ValueError('completed prefix approved raw bytes differ')
+    state = _derive_completed_store_prefix(summary_raw=required('job.json'),
+        original_plan_raw=original_plan_raw, authorization_raw=required('authorization.json'),
+        original_plan_path=original_plan_path, home=home_dir, job_id=job_id, load_file=required)
+    if set(files) != {name for name, _ in state.closure[3]}:
+        raise ValueError('unexpected or incomplete completed prefix file map')
+    return state
+
+
+def _acquire_completed_store_prefix(*, home_dir, job_id):
+    """Dedicated read-only physical closure; old finite readers stay strict."""
+    backend._digest(job_id)
+    home = _path(home_dir)
+    jobpath = _base(home) / 'jobs' / job_id
+    physical = {}
+    def directory(path):
+        _identity(path)
+        info = path.lstat()
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('private directory permissions must be 0700')
+        children = list(path.iterdir())
+        if len(children) > MAX_ITEMS:
+            raise ValueError('private prefix directory entry cap exceeded')
+        physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        return children
+    for path in (_base(home), _base(home) / 'jobs', jobpath,
+                 jobpath / 'blobs', jobpath / 'domains'):
+        directory(path)
+    checked_domains = set()
+    def read(name, cap=_EVIDENCE_BYTES):
+        if name.startswith('domains/'):
+            parent = (jobpath / name).parent
+            if parent not in checked_domains:
+                directory(parent)  # Bound/verify each store tree before file acquisition.
+                checked_domains.add(parent)
+        raw, info = _read_checked(jobpath / name, cap, private=True)
+        physical[str(jobpath / name)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        return raw
+    summary_raw, rawplan, authraw = (read('job.json', JOB_BYTES),
+        read('approved-plan.json', PLAN_BYTES), read('authorization.json', AUTH_BYTES))
+    summary = _bounded_json(summary_raw, JOB_BYTES)
+    m._shape(summary, JOB_FIELDS, 'completed prefix job')
+    approved = backend._digest(summary['approved_plan_file_sha256'])
+    auth = _authorization(authraw, approved, home, job_id, 'apply')
+    state = _derive_completed_store_prefix(summary_raw=summary_raw, original_plan_raw=rawplan,
+        authorization_raw=authraw, original_plan_path=auth['original_plan_path'],
+        home=home, job_id=job_id, load_file=read)
+    _close_private_domain_tree(home, job_id, state.blobs, state.completed)
+    for name in state.completed:
+        path = jobpath / 'domains' / name
+        directory(path)
+        _private_directory(path, ('prepared.json', 'committed.json'))
+    ready, readyraw = _ready(home)
+    _evidence_equal(ready, state.original_job['initial_ready'], 'unchanged initial readiness')
+    if readyraw is not None and state.blobs[ready['raw_sha256']] != readyraw:
+        raise ValueError('initial readiness raw bytes differ')
+    return state._replace(physical=tuple(sorted(physical.items())))
+
+
+def _read_completed_store_inputs(*, home_dir, job_id):
+    return _acquire_completed_store_prefix(home_dir=home_dir, job_id=job_id).closure
+
+
+def _revalidate_completed_store_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                        authorization_file, action):
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward completed prefix action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_completed_store_inputs)
+
+
+def _check_completed_store_bindings(plan, job, baselines, paths, completed, evidence):
+    """Independently validate each original/owned closure, THEN all-role union."""
+    _, anchors = _original_directory_facts(plan, job, baselines)
+    identities = {pair: path for path, pair in anchors.items()}
+    union = []
+    for name in completed:
+        prepared = backend._prepare_domain(plan, job['approved_plan_file_sha256'], name,
+                                           baseline=baselines[name])
+        _, rows = _owned_lock_binding(plan, job, baselines, name, prepared,
+                                      evidence[name]['owned_directories'])
+        for row in rows:
+            path, pair = Path(row['path']), (row['device'], row['inode'])
+            if path in anchors or pair in identities:
+                raise ValueError('cross-store owned directory alias or overlap')
+            anchors[path], identities[pair] = pair, path
+            union.append(row)
+    _check_directory_appearances(job['initial_directory_bindings'], paths, union)
+    for path, pair in anchors.items():
+        mode = _path(path).lstat().st_mode
+        if not mode & 0o444 or not mode & 0o111 or _identity(path) != pair:
+            raise ValueError('original or owned prefix anchor changed or unreadable')
+    return union
+
+
 def _read_domain_inputs(*, home_dir, job_id):
     """Shared retained domain acquisition; fixed readers close phase/layout.
 
