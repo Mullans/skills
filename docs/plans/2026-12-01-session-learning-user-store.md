@@ -126,6 +126,8 @@ Pending canonical journals and acceptance handoffs require their own recovery/re
 
 Legacy receipt identity is `(source partition, operation_id, original manifest fingerprint)`, not merely `operation_id`. Preserve original receipts immutably as migration provenance with explicit partition-qualified mappings; publish separate import/migration completion receipts. Do not rewrite an original receipt/fingerprint or replay an old operation against a changed graph merely to make acceptance checks pass. Same operation IDs across two sources or an existing destination require deliberate reconciliation even when fingerprints match. Accepted/interrupted drafts whose resulting records are remapped, held or split must retain an explicit historical linkage/outcome; unresolved groups may remain held. Resume must never accept another source partition's receipt as its own completion.
 
+**User-confirmed historical lifecycle scope:** preserve original sources during initial migration, but permit later separately explicit receipt-backed bookkeeping that does not reapply canonical records. This is not perpetual draft immutability or a permanent ban on deliberate new authoring. Loss of all private migration annotations is not universally detectable; existing normal receipt idempotence and legacy/current protocol refusal remain the canonical safety boundary. Recognized malformed/stale private history must still fail clearly rather than silently becoming absence. Do not introduce a canonical activation marker, global normal-operation blocking, or a new producer generation merely to enforce the rejected stronger permanent-terminal guarantee. Current receipt-backed completion must be distinguished from payload reapplication; generic recovery with a separate surviving journal remains its own guarded maintenance condition.
+
 ### Interruption, idempotence and rollback
 
 - Every source/destination action is hash/revision guarded. Re-running a completed action is a proven no-op; a changed destination is a conflict, not permission to overwrite.
@@ -186,6 +188,8 @@ Pre-measurement implementation clarification: warm repeatable exceedance means a
 6. Review both gates; commit without installation/release.
 
 ### U01-d: Explicit initialization/classification plan and reversible application
+
+The independently reviewed [coordinator implementation subplan](2026-12-02-session-learning-coordinator.md) owns the remaining multidomain transition/progress/history/readiness/compensation details and dependency-ordered C1–C11 tasks. Its corrected design passed re-review after the user-confirmed lifecycle scope above; it does not expand live-action authorization or establish implementation/performance acceptance. Interruption guarantees concern process failure with the kernel/filesystem alive, not power/system/storage-failure durability.
 
 **Files:** a separate development/runtime migration helper only if justified by actual functionality (exact module selected during implementation review), existing core transaction interfaces, `tests/session-learning/test_user_store_migration.py`.
 
