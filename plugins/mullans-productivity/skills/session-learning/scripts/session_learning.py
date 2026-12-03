@@ -365,6 +365,7 @@ def store_path(
 
 
 USER_STORE_READY = {"schema_version": 1, "layout": "shared-user-v1", "state": "ready"}
+USER_STORE_READY_MAX_BYTES = 1024
 USER_STORE_MARKER = "ready.json"
 USER_STORE_PENDING = ".ready.pending.json"
 
@@ -380,8 +381,8 @@ def _user_store_marker_valid(path: Path) -> bool:
         return False
     try:
         with path.open("rb") as stream:
-            raw = stream.read(1025)
-        if len(raw) > 1024:
+            raw = stream.read(USER_STORE_READY_MAX_BYTES + 1)
+        if len(raw) > USER_STORE_READY_MAX_BYTES:
             return False
         value = json.loads(raw)
         return (isinstance(value, dict) and value == USER_STORE_READY

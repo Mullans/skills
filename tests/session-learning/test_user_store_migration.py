@@ -70,6 +70,31 @@ class MigrationPlanTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         self.assertFalse((self.home / '.agents').exists())
 
+    def test_ready_size_fresh_review_matches_engine_boundary_without_writes(self):
+        self.seed()
+        store = self.home / '.agents/learning/user'
+        store.mkdir(parents=True)
+        marker = store / 'ready.json'
+        payload = json.dumps(e.USER_STORE_READY, indent=3).encode() + b'\n'
+        for size in (1024, 1025, 2048, 4096):
+            with self.subTest(size=size):
+                raw = payload + b' ' * (size - len(payload))
+                marker.write_bytes(raw)
+                self.assertEqual(size, len(raw))
+                expected = size == 1024
+                # Characterizes unchanged engine behavior; not a new engine RED.
+                self.assertEqual(expected, e.user_store_ready(home_dir=self.home))
+                before = self.snapshot()
+                directories = sorted(str(p) for p in self.base.rglob('*') if p.is_dir())
+                plan = self.review(self.build())
+                result = self.m.validate_plan(plan, home_dir=self.home)
+                self.assertEqual(expected, result['complete'])
+                self.assertEqual(not expected, 'invalid destination readiness marker' in
+                                 plan['destinations']['user']['blockers'])
+                self.assertEqual(raw, marker.read_bytes())
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual(directories, sorted(str(p) for p in self.base.rglob('*') if p.is_dir()))
+
     def test_source_root_kind_requires_directory_or_absent_api(self):
         self.sources.parent.mkdir(parents=True)
         for kind in ('file', 'symlink', 'special'):

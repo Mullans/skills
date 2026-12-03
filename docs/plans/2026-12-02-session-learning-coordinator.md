@@ -96,18 +96,20 @@ Directories mode 0700, files 0600 on supported POSIX fixtures. Use exclusive cre
 
 ### 2.3 Exact envelopes
 
-All new JSON envelopes have closed fields, `schema_version: 1` (exact integer, not bool), bounded strings/arrays, finite values, unknown-version refusal and explicit absence represented by null rather than omitted keys. Reject malformed types before dict access/path conversion. Private payloads and exception paths never appear in default stdout/stderr.
+All new JSON envelopes have closed fields, exact integer versions (not bool), bounded strings/arrays, finite values, unknown-version refusal and explicit absence represented by null rather than omitted keys. Operational envelopes use `schema_version: 1`; the externally supplied authorization uses version 2 below. Reject malformed types before dict access/path conversion. Private payloads and exception paths never appear in default stdout/stderr.
 
 `authorization.json` fields:
 
 ```text
-schema_version, kind="reviewed-multidomain-migration-v1",
-approved_plan_file_sha256, job_id, home,
+schema_version=2, kind="reviewed-multidomain-migration-v2",
+approved_plan_file_sha256, job_id, home, original_plan_path,
 actions=["apply","resume","rollback"], review_reference,
 quiescence_acknowledged=true, retain_exact_copy_for_resume=true
 ```
 
 Require an explicit nonempty private `review_reference`; supported actions are an explicit nonempty subset, never default all. Authorization asserts external human/controller review; software cannot verify human intent from a digest or arbitrary text. This envelope is **not** generated as consent by successful validation. Approval permits exact retained-copy resume if the original path later disappears/changes; it does not authorize a replacement plan. At start require original file path and exact bytes. On resume, verify retained exact bytes+digest and authorization independently, report original-path drift privately; never read replacement bytes as the new authority. If retained-copy use was not expressly authorized, missing/changed original blocks resume. Do not silently repair authorization or countersign a new plan.
+
+`original_plan_path` is an independently asserted normalized absolute location, validated with the existing nofollow path contract. At preparation it must match the supplied original plan location. Inspection and action revalidation derive the expected original location from the retained validated authorization (and independently supplied external assertion for action authority), never from mutable `job.json`. `job.original_plan_path` must match that assertion before it is used. An exact-byte alternate file is not the original merely because mutable progress points to it; retained-copy permission permits approved absence/drift, not redefining original identity. Version-1 assertions lacking this binding refuse with regenerate/review guidance before private effects; they are not silently upgraded. This corrects the confirmed C1 QUALITY original-location bypass without expanding publication authority.
 
 `job.json` fields:
 

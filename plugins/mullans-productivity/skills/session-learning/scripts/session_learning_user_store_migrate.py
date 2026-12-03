@@ -316,6 +316,8 @@ def _destination(root, store):
             errors.append('unknown or interrupted destination layout')
         elif top == engine.USER_STORE_MARKER:
             try:
+                if len(blobs[entry['path']]) > engine.USER_STORE_READY_MAX_BYTES:
+                    raise ValueError('oversized readiness')
                 marker = _json(blobs[entry['path']])
                 if marker != engine.USER_STORE_READY or type(marker.get('schema_version')) is not int:
                     raise ValueError('invalid readiness')
