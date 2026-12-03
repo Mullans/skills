@@ -1,4 +1,4 @@
-"""C1: explicit authority and private prepared jobs, not an apply coordinator.
+"""Explicit C1 authority and private prearm, not an apply coordinator.
 
 Linux/POSIX process-interruption ordering only (kernel/filesystem remain alive).
 No CLI, domain writes, readiness publication, history, or canonical recovery.
@@ -344,6 +344,50 @@ def _check_bindings(bindings, paths):
             # Current C1 has no canonical scaffolding. Any appearance is drift.
             if value != _bindings({role: paths[role]})[role]:
                 raise ValueError('absent directory or parent identity changed')
+
+
+def _check_directory_appearances(bindings, paths, owned_directories):
+    """Check original pins plus exact positive appearances, including aliases.
+
+    Used with partial in-memory creation rows too; it never samples a new map
+    to replace initial C1 claims. Complete row closure is checked separately.
+    """
+    _binding_claims(bindings, paths)
+    owned = {row['path']: row for row in owned_directories}
+    for role, value in bindings.items():
+        if value['existed']:
+            _check_bindings({role: value}, {role: paths[role]})
+            continue
+        if _identity(value['parent_path']) != (value['parent_device'], value['parent_inode']):
+            raise ValueError('original closest parent identity changed')
+        for name in value['scaffolding']:
+            path = _path(name)
+            if path.exists() and name not in owned:
+                raise ValueError('unowned absent directory appeared')
+    for row in owned_directories:
+        path, parent = _path(row['path']), _path(row['parent_path'])
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+                or not info.st_mode & 0o444 or not info.st_mode & 0o111
+                or (info.st_dev, info.st_ino) != (row['device'], row['inode'])
+                or _identity(parent) != (row['parent_device'], row['parent_inode'])):
+            raise ValueError('owned directory or parent identity changed')
+
+
+def _check_owned_bindings(bindings, paths, plan, baselines, destination, owned_directories):
+    """Strict closed original claims + current positive owned inode-chain proof.
+
+    This is read-only evidence, never creation provenance or a held-lock token.
+    Existing roles, including source=canonical aliases, have NO exception.
+    """
+    # This validator derives paths, not import bytes/authority. The logical
+    # plan digest only supplies the marker's filename; its parent is invariant
+    # under the approved raw-file digest (which is checked by every entrypoint).
+    prepared = backend._prepare_domain(plan, m._hash(plan), destination,
+                                       baseline=baselines[destination])
+    _owned_lock_binding(plan, dict(initial_directory_bindings=bindings), baselines,
+                        destination, prepared, owned_directories)
+    _check_directory_appearances(bindings, paths, owned_directories)
 
 
 def _check_transition_bindings(bindings, paths, plan, completed):
@@ -838,7 +882,7 @@ def _owned_lock_binding(plan, job, baselines, destination, prepared, owned_direc
     """Validate exact closed owned CLAIMS and derive a lock identity from facts.
 
     Claimed inode chains are representational inputs, not live provenance.
-    Production decoding separately rejects every nonempty owned record list.
+    Only the live creation controller may write newly owned claims.
     """
     import copy
     if type(owned_directories) not in (list, tuple):
@@ -986,15 +1030,13 @@ def _evidence(plan, job, baselines, destination, transaction_id, identities, *, 
 
 def _decode_prearm(raw, plan, job, load_blob):
     """Re-derive rather than trusting self-consistent caller postinventories."""
-    value = _closed_json(raw, _EVIDENCE_BYTES)
-    m._shape(value, _PREARM_FIELDS, 'domain prearm')
-    if type(value['owned_directories']) is not list or value['owned_directories']:
-        raise ValueError('C4b.1 has no exclusive canonical creation provenance')
+    # Closed claims are inspectable facts, NOT permission to create, resume or
+    # publish. The owning controller independently refuses every ARMED entry.
     return _derive_closed_prearm(raw, plan, job, load_blob)
 
 
 def _derive_closed_prearm(raw, plan, job, load_blob):
-    """Shared pure codec for empty production evidence and future owned claims.
+    """Shared pure codec for empty and owned closed claims.
 
     Acceptance here proves only closed derivation, never physical creation,
     held ownership, forward reader acceptance, or permission to project a tree.
@@ -1243,6 +1285,208 @@ def _persist_domain_prearm(*, original_raw, approved_plan_file_sha256, transitio
             return existing
         return _write_prearm_files(home=home, jobpath=jobpath, plan=plan, job=job,
                                    value=value, blobs=blobs)
+
+
+@contextmanager
+def _owned_domain_prearm(*, original_raw, approved_plan_file_sha256, transition,
+                         home_dir, destination, job_id, authorization_file, action):
+    """Create ONLY required directories and retain real private -> canonical IO.
+
+    Pristine C1 entry only. Returned bytes/rows are observations, not reusable
+    ownership. Interruption, including mkdir before memory append, preserves all
+    artifacts for fail-closed maintenance; there is no adoption or cleanup here.
+    No canonical payload, core execution, readiness or progress publication.
+    """
+    import copy
+    import uuid
+    transition = copy.deepcopy(transition)
+    kwargs = dict(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, transition=transition,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action)
+    # All early external action/identity/assertion checks precede private lookup.
+    # C1's closed reader rejects ARMED even if claims match today's inodes.
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward prearm action required')
+    authority = dict(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action)
+    # Validate supplied bytes and the REAL external asserted original before
+    # consulting any retained job. Resume may use the retained exact copy only
+    # for ordinary missing/changed files with explicit v2 permission, never a
+    # symlink, FIFO, directory or aliased descriptor.
+    home = _path(home_dir)
+    approved = backend._digest(approved_plan_file_sha256)
+    backend._digest(job_id)
+    if job_id != _job_id(approved, home):
+        raise ValueError('external job identity mismatch')
+    if type(original_raw) is not bytes or len(original_raw) > PLAN_BYTES or _sha(original_raw) != approved:
+        raise ValueError('approved original raw SHA256 mismatch or cap')
+    authpath = _path(authorization_file)
+    if _overlap(authpath, _base(home)):
+        raise ValueError('external assertion cannot be replaced by private job state')
+    assertion = _authorization(_read(authpath, AUTH_BYTES), approved, home, job_id, action)
+    try:
+        exact = _read(_path(assertion['original_plan_path']), PLAN_BYTES) == original_raw
+    except FileNotFoundError:
+        exact = False
+    if not exact and (action != 'resume' or not assertion['retain_exact_copy_for_resume']):
+        raise ValueError('exact original plan required by explicit authority')
+    initial = _revalidate_job_authority(**authority)
+    if type(original_raw) is not bytes or original_raw != initial.original_raw:
+        raise ValueError('supplied original raw bytes differ from immutable authority')
+    original = _capture_original_prearm(**kwargs)
+    home = _path(home_dir)
+    base, jobpath = _base(home), _base(home) / 'jobs' / job_id
+    with _ownership(base):
+        if _revalidate_job_authority(**authority) != initial:
+            raise ValueError('private authority changed under ownership')
+        frozen = _capture_original_prearm(**kwargs)
+        if frozen != original:
+            raise ValueError('original world changed under ownership')
+        plan, job, baselines, prepared = frozen.plan, frozen.job, frozen.baselines, frozen.prepared
+        bindings = job['initial_directory_bindings']
+        paths = _locations(plan, home, approved_plan_file_sha256,
+                           _path(initial.original_plan_path), _path(initial.authorization_file))
+        required = _scaffold_paths(plan, job, baselines, destination, prepared)
+        if not frozen.identities:
+            raise ValueError('verified-no-write domain is not armed')
+        _, anchors = _original_directory_facts(plan, job, baselines)
+        owned = []
+
+        def creation_chain():
+            _check_directory_appearances(bindings, paths, owned)
+            for path, identity in anchors.items():
+                mode = _path(path).lstat().st_mode
+                if (not mode & 0o444 or not mode & 0o111 or _identity(path) != identity):
+                    raise ValueError('original creation anchor changed or unreadable')
+            recorded = {row['path'] for row in owned}
+            for path in required:
+                if str(path) not in recorded and _path(path).exists():
+                    raise ValueError('unowned required directory appeared')
+
+        def create(path):
+            creation_chain()
+            parent = _identity(path.parent)
+            if anchors.get(path.parent) != parent:
+                raise ValueError('unanchored canonical parent identity')
+            try:
+                path.mkdir(mode=0o700)  # EXCLUSIVE: never accept FileExistsError.
+            except FileExistsError as exc:
+                raise ValueError('canonical directory collision; no adoption') from exc
+            info = _path(path).lstat()
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+                    or _identity(path.parent) != parent):
+                raise ValueError('new directory or parent changed during creation')
+            owned.append(dict(path=str(path), device=info.st_dev, inode=info.st_ino,
+                parent_path=str(path.parent), parent_device=parent[0], parent_inode=parent[1]))
+            anchors[path] = (info.st_dev, info.st_ino)
+            _fsync_directory(path)
+            _fsync_directory(path.parent)
+            creation_chain()
+
+        lockpath = Path(bindings['canonical-lock:' + destination]['path'])
+        # User's absent root must exist before its checked FD can be acquired;
+        # create no target-parent sibling until that actual FD is held.
+        for path in required:
+            if path == lockpath or path in lockpath.parents:
+                create(path)
+        creation_chain()
+        expected_identity = anchors.get(lockpath)
+        if expected_identity is None:
+            raise ValueError('original or exclusively created lock root required')
+        with m.engine._checked_writer_lock(lockpath, expected_identity=expected_identity):
+            for path in required:
+                if path not in anchors:
+                    create(path)
+
+            def checked_bindings():
+                creation_chain()
+                _check_owned_bindings(bindings, paths, plan, baselines, destination, owned)
+
+            def verified_owned_tree(root):
+                # Never expected-inventory substitution: start with actual IO,
+                # reject errors/foreign descendants, remove exact own EMPTY nodes.
+                inventory, blobs, errors = m._tree(root)
+                checked_bindings()
+                if root != Path(plan['destinations'][destination]['store']):
+                    return inventory, blobs, errors
+                owned_paths = {Path(row['path']) for row in owned}
+                for entry in inventory:
+                    path = root if entry['path'] == '.' else root / entry['path']
+                    if any(path == own or own in path.parents for own in owned_paths):
+                        if path not in owned_paths or entry['kind'] != 'directory':
+                            raise ValueError('owned prewrite subtree is not exclusively empty scaffold')
+                projected = [entry for entry in inventory
+                             if (root if entry['path'] == '.' else root / entry['path']) not in owned_paths]
+                if root in owned_paths and not projected:
+                    projected = [dict(path='.', kind='absent')]
+                return projected, blobs, errors
+
+            def fresh():
+                inputs = _revalidate_forward_authority(**authority)
+                if (inputs.original_raw != frozen.inputs.original_raw
+                        or inputs.authorization_raw != frozen.inputs.authorization_raw
+                        or inputs.original_plan_path != frozen.inputs.original_plan_path):
+                    raise ValueError('forward authority changed under canonical ownership')
+                checked_bindings()
+                m._validate_transition_world(original_raw, approved_plan_file_sha256, transition,
+                    home_dir=home, _tree_reader=verified_owned_tree, _active_domain=None)
+                backend._physical_transition_world(plan, approved_plan_file_sha256, transition,
+                                                   _canonical_tree_reader=verified_owned_tree)
+                # Every original file/context/preimage is reacquired, never a
+                # second baseline capture, including non-effective candidates.
+                for name, domain in plan['destinations'].items():
+                    files, contexts = backend._baseline_bytes(plan, name, baselines[name])
+                    for root, view in [(Path(domain['store']), files), (Path(domain['root']), contexts)]:
+                        for relative, expected in view.items():
+                            path = _path(root / relative)
+                            actual = _read(path, PLAN_BYTES) if path.exists() else None
+                            if actual != expected:
+                                raise ValueError('original baseline bytes changed under ownership')
+                identities = []
+                domain = plan['destinations'][destination]
+                confinement = Path(domain['store'] if destination == 'user' else domain['root'])
+                files, contexts = backend._baseline_bytes(plan, destination, baselines[destination])
+                before = {Path(domain['store']) / name: raw for name, raw in files.items()}
+                before.update({Path(domain['root']) / name: raw for name, raw in contexts.items()})
+                for path, after in sorted(prepared['changes'].items()):
+                    try:
+                        raw, info = _read_checked(path, PLAN_BYTES)
+                    except FileNotFoundError:
+                        raw, info = None, None
+                    if raw != before.get(path):
+                        raise ValueError('actual target preimage changed under ownership')
+                    _identity(path.parent)
+                    if raw != after:
+                        identities.append(dict(relative_to_confinement=path.relative_to(confinement).as_posix(),
+                            device=None if info is None else info.st_dev,
+                            inode=None if info is None else info.st_ino))
+                if identities != frozen.identities:
+                    raise ValueError('original target descriptor identity changed')
+                checked_bindings()
+
+            fresh()
+            value, blobs = _evidence(plan, job, baselines, destination, uuid.uuid4().hex,
+                                    frozen.identities, owned_directories=owned)
+            # No partially/fully progressed foreign private layout may slip into
+            # the one writer after preflight. This is still pristine C1.
+            if _revalidate_job_authority(**authority) != frozen.inputs:
+                raise ValueError('private C1 authority changed before evidence write')
+            raw = _write_prearm_files(home=home, jobpath=jobpath, plan=plan, job=job,
+                                      value=value, blobs=blobs)
+            fresh()
+            if _read_forward_inputs(home_dir=home, job_id=job_id)[3] != raw:
+                raise ValueError('exact own prearm changed after persisted readback')
+            try:
+                yield raw
+            finally:
+                # Identity/authority lifetime only. A future publisher body may
+                # legitimately change payloads, so NEVER assume PREWRITE on exit.
+                _revalidate_forward_authority(**authority)
+                if _read_forward_inputs(home_dir=home, job_id=job_id)[3] != raw:
+                    raise ValueError('exact own prearm changed during held context')
+                checked_bindings()
 
 
 def _write_prearm_files(*, home, jobpath, plan, job, value, blobs):

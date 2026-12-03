@@ -471,7 +471,15 @@ class _TransitionPreparation(NamedTuple):
 
 
 def _physical_transition_inputs(plan, approved, transition):
+    return _physical_transition_world(plan, approved, transition, _canonical_tree_reader=None)
+
+
+def _physical_transition_world(plan, approved, transition, *, _canonical_tree_reader):
     """Fresh descriptors for declared inputs, not an unrelated home scan.
+
+    Only the live owning controller supplies its verified empty-scaffold tree
+    acquisition. Raw source endpoints and every file/context descriptor remain
+    real. This private reader seam is not a public ownership capability.
 
     C2 separately proves logical state. No source=destination exemption: even
     an identical lexical role passes the same nlink/no-follow checks.
@@ -527,7 +535,16 @@ def _physical_transition_inputs(plan, approved, transition):
             entries = list(prepared['inventory'].values())
             surfaces = prepared['context_surfaces']
         store = Path(domain['store'])
-        inventory(store, entries)
+        if _canonical_tree_reader is not None:
+            acquired, _, errors = _canonical_tree_reader(store)
+            if errors or acquired != sorted(entries, key=lambda row: row['path']):
+                raise ValueError('physical canonical prestate changed')
+            # Directory absences may be projected by the controller only after
+            # proving actual empty owned inode chains. Files still use nofollow
+            # single-link descriptors below; no raw source endpoint is projected.
+            inventory(store, [entry for entry in entries if entry['kind'] != 'absent'])
+        else:
+            inventory(store, entries)
         context(Path(domain['root']), store, surfaces)
         stores.add(str(store))
     # Exactly declared retained inputs already inspected by C2's fresh planner,
@@ -650,7 +667,8 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
         raise ValueError('active destination differs from exact armed domain')
     paths = c._locations(plan, c._path(home_dir), approved_plan_file_sha256,
         c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
-    c._check_bindings(job['initial_directory_bindings'], paths)
+    c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
+                            destination, evidence['owned_directories'])
     domain = plan['destinations'][destination]
     root, store = Path(evidence['confinement']), Path(domain['store'])
     parent = store / '.transactions'
@@ -666,7 +684,7 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
         effective, identities, backups = [], [], {}
         for row in evidence['changes']:
             path = root / row['relative_to_confinement']
-            c._identity(path.parent)  # Existing parents only; no owned scaffolds.
+            c._identity(path.parent)  # Real existing output parents; owned pins checked above.
             after = None if row['after_blob'] is None else load_blob(row['after_blob'])
             actual = c._read(path, c.PLAN_BYTES) if c._path(path).exists() else None
             if actual != after:
@@ -733,7 +751,8 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
         raw, info = c._read_checked(txndir / name, c._EVIDENCE_BYTES, private=True)
         if (info.st_dev, info.st_ino) != identity or raw != expected_files[name]:
             raise ValueError('active metadata file changed during proof')
-    c._check_bindings(job['initial_directory_bindings'], paths)
+    c._check_owned_bindings(job['initial_directory_bindings'], paths, plan, baselines,
+                            destination, evidence['owned_directories'])
     return plan, evidence, baselines
 
 

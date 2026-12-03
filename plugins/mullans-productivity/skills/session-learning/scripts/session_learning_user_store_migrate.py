@@ -1501,6 +1501,15 @@ def _validate_active_transition(original_raw, approved_plan_file_sha256, *, home
                             or (name == '.transactions' and not original_parent))
             inventory = [row for row in inventory if retained(row['path'])]
             blobs = {name: raw for name, raw in blobs.items() if retained(name)}
+            # Active/post acquisition keeps every real required output parent.
+            # Only exact own transaction metadata is excludable, NEVER owned
+            # canonical directories (which may now contain approved payloads).
+            for row in evidence['owned_directories']:
+                path = Path(row['path'])
+                if path.is_relative_to(store):
+                    name = '.' if path == store else path.relative_to(store).as_posix()
+                    if dict(path=name, kind='directory') not in inventory:
+                        raise ValueError('owned output parent missing from active acquisition')
         return inventory, blobs, errors  # Never discard a real acquisition error.
 
     transition = dict(schema_version=1, kind='committed-prefix-v1', completed=[], baselines=baselines)
