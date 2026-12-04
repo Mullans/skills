@@ -1513,6 +1513,24 @@ def _validate_next_store_active_transition(original_raw, approved_plan_file_sha2
         verify=_verify_next_store_active_journal, completed=list(state.completed))
 
 
+def _validate_store_progress_active_transition(original_raw, approved_plan_file_sha256, *,
+        home_dir, destination, job_id, authorization_file, action, active_transaction):
+    """Owning-loop sibling; independently acquires the actual mixed prefix."""
+    from session_learning_user_store_import import _verify_store_progress_active_journal
+    from session_learning_user_store_coordinator import _acquire_store_progress_preparation
+    facts = dict(original_raw=original_raw, approved_plan_file_sha256=approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, job_id=job_id,
+        authorization_file=authorization_file, action=action, active_transaction=active_transaction)
+    plan, evidence, baselines = _verify_store_progress_active_journal(**facts)
+    state = _acquire_store_progress_preparation(home_dir=home_dir, job_id=job_id)
+    if state.selected != destination or state.evidence[destination] != evidence:
+        raise ValueError('active store progress changed during acquisition')
+    return _active_transition_body(original_raw, approved_plan_file_sha256,
+        home_dir=home_dir, destination=destination, facts=facts,
+        plan=plan, evidence=evidence, baselines=baselines,
+        verify=_verify_store_progress_active_journal, completed=list(state.completed))
+
+
 def _active_transition_body(original_raw, approved_plan_file_sha256, *, home_dir,
         destination, facts, plan, evidence, baselines, verify, completed):
     """Same positive own-journal acquisition at EVERY planner query site."""

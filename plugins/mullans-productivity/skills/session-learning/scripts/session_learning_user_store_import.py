@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import NamedTuple, TYPE_CHECKING
@@ -735,6 +736,8 @@ def _completed_store_world_body(*, original_raw, approved, home, state, paths):
     c._check_completed_store_bindings(state.plan, state.original_job, state.baselines,
                                       paths, state.completed, state.evidence)
     for name in state.completed:
+        if name not in state.evidence:
+            continue  # The strict codec independently proved zero reviewed targets.
         _domain_poststate_body(plan=state.plan, approved=approved, destination=name,
             evidence=state.evidence[name], baselines=state.baselines)
 
@@ -778,6 +781,181 @@ def _observe_completed_store_prefix(*, original_raw, approved_plan_file_sha256,
     if c._bindings(paths) != bindings:
         raise ValueError('completed prefix physical observations changed during query')
     return _CompletedPrefixObservation(inputs, state, paths, bindings, state.completed)
+
+
+def _observe_store_progress(*, original_raw, approved_plan_file_sha256,
+        home_dir, job_id, authorization_file, action):
+    """Fresh mixed/pristine proof; observations never grant publication permission."""
+    import session_learning_user_store_coordinator as c
+    approved = _digest(approved_plan_file_sha256)
+    if type(original_raw) is not bytes or len(original_raw) > c.PLAN_BYTES or c._sha(original_raw) != approved:
+        raise ValueError('exact approved original raw bytes required')
+    authority = dict(home_dir=home_dir, job_id=job_id, approved_plan_file_sha256=approved,
+                     authorization_file=authorization_file, action=action)
+    inputs = c._revalidate_store_progress_authority(**authority)
+    state = c._acquire_store_progress(home_dir=home_dir, job_id=job_id)
+    if original_raw != inputs.original_raw or state.closure[:3] != (
+            inputs.job_raw, original_raw, inputs.authorization_raw):
+        raise ValueError('fresh store progress authority changed')
+    home = c._path(home_dir)
+    paths = c._locations(state.plan, home, approved, c._path(inputs.original_plan_path),
+                        c._path(inputs.authorization_file))
+    bindings = c._bindings(paths)
+    if not state.evidence:
+        # No canonical payload has been overwritten. Reacquisition proves the
+        # approved original world, not a stronger authenticated historical copy.
+        c._check_bindings(state.original_job['initial_directory_bindings'], paths)
+        validation = m.validate_plan(state.plan, home_dir=home)
+        if not validation['complete']:
+            raise ValueError('pristine original review incomplete: ' + '; '.join(validation['errors']))
+        baselines = {name: _capture_baseline(state.plan, name) for name in state.plan['destinations']}
+        for name, baseline in baselines.items():
+            _baseline_bytes(state.plan, name, baseline)
+        state = state._replace(baselines=baselines)
+    proof = dict(original_raw=original_raw, approved=approved, home=home, state=state, paths=paths)
+    _completed_store_world_body(**proof)
+    _completed_store_world_body(**proof)
+    closing_inputs = c._revalidate_store_progress_authority(**authority)
+    closing = c._acquire_store_progress(home_dir=home, job_id=job_id)
+    if not closing.evidence:
+        closing = closing._replace(baselines=state.baselines)
+    if closing_inputs != inputs or closing != state:
+        raise ValueError('store progress raw closure or physical inputs changed during query')
+    c._check_completed_store_bindings(state.plan, state.original_job, state.baselines,
+                                      paths, state.completed, state.evidence)
+    if c._bindings(paths) != bindings:
+        raise ValueError('store progress physical bindings changed during query')
+    # Closing private readback is not a substitute for a real source/graph
+    # acquisition. Drift after the earlier positive proof must still refuse.
+    _completed_store_world_body(**proof)
+    terminal_inputs = c._revalidate_store_progress_authority(**authority)
+    terminal = c._acquire_store_progress(home_dir=home, job_id=job_id)
+    if not terminal.evidence:
+        terminal = terminal._replace(baselines=state.baselines)
+    if terminal_inputs != inputs or terminal != state or c._bindings(paths) != bindings:
+        raise ValueError('store progress terminal authority/raw/physical closure changed')
+    return _CompletedPrefixObservation(inputs, state, paths, bindings, state.completed)
+
+
+class _StoreProgressUnconfirmed(ValueError):
+    def __init__(self, outcomes, published):
+        super().__init__('store progress unconfirmed; earlier outcomes retained; '
+            'completed writing stores remain published; '
+            'private partial state preserved; completed stores: ' +
+            ', '.join(row['destination'] for row in outcomes) +
+            '; canonical cleanup observed: ' + ', '.join(published))
+        self.completed_outcomes = copy.deepcopy(outcomes)
+        self.canonical_publications = tuple(published)
+
+
+def _coordinate_stores(*, original_raw, approved_plan_file_sha256, home_dir,
+                       job_id, authorization_file, action, plan_file=None):
+    """Apply all approved stores in fixed order under ONE actual private owner.
+
+    No subset, caller proof, baseline, reader or lock permission is accepted.
+    Completion here is stores-only: history/readiness/finalization stay unchanged.
+    """
+    import session_learning_user_store_coordinator as c
+    approved = _digest(approved_plan_file_sha256)
+    _digest(job_id)
+    home = c._path(home_dir)
+    if job_id != c._job_id(approved, home):
+        raise ValueError('external job identity mismatch')
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward store coordination action required')
+    if type(original_raw) is not bytes or len(original_raw) > c.PLAN_BYTES or c._sha(original_raw) != approved:
+        raise ValueError('exact approved original raw bytes required')
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved,
+        home_dir=home, job_id=job_id, authorization_file=authorization_file, action=action)
+    jobpath = c._base(home) / 'jobs' / job_id
+    if plan_file is not None:
+        if action != 'apply' or c._read(c._path(plan_file), c.PLAN_BYTES) != original_raw:
+            raise ValueError('start requires the exact approved original plan')
+        if not jobpath.exists():
+            c.prepare_job(plan_file=plan_file, approved_plan_file_sha256=approved,
+                          authorization_file=authorization_file, home_dir=home)
+    outcomes, published = [], []
+    private_attempted = False
+    try:
+        with c._ownership(c._base(home)):
+            initial = _observe_store_progress(**request)
+            originals = copy.deepcopy(initial.state.baselines)
+            original_job = copy.deepcopy(initial.state.original_job)
+            expected = (initial.inputs, initial.state.closure, initial.state.physical)
+
+            def boundary():
+                current = _observe_store_progress(**request)
+                if (current.inputs, current.state.closure, current.state.physical) != expected:
+                    raise ValueError('whole store invocation authority/raw/physical prefix changed')
+                if current.state.baselines != originals:
+                    raise ValueError('whole invocation frozen originals changed')
+                c._evidence_equal(current.state.original_job, original_job, 'whole invocation original J0')
+                return current
+
+            def outcome(state, name):
+                row = c._bounded_json(state.closure[0], c.JOB_BYTES)['domains'][name]
+                value = state.evidence.get(name)
+                return dict(status='published-recorded' if value else 'verified-no-write',
+                    destination=name, import_id=_marker(state.plan, approved, name)['import_id'],
+                    transaction_id=None if value is None else value['transaction_id'],
+                    prepared_sha256=row['prepared_sha256'], committed_sha256=row['committed_sha256'])
+
+            outcomes.extend(outcome(initial.state, name) for name in initial.completed)
+            while len(outcomes) < len(original_job['domain_order']):
+                observed = boundary()
+                destination = original_job['domain_order'][len(observed.completed)]
+                writing = any(t['destination'] == destination for r in observed.state.plan['records']
+                              for t in r['review']['targets'])
+                if writing:
+                    completed_result = []
+                    private_attempted = True
+                    with c._held_store_completion(request=request, destination=destination,
+                            observed=observed, coordinated=True, completed_result=completed_result) as held:
+                        evidence = c._closed_json(held.prepared_raw, c._EVIDENCE_BYTES)
+                        confinement = c._path(evidence['confinement'])
+                        store = c._path(observed.state.plan['destinations'][destination]['store'])
+                        def validate(transaction):
+                            held.active(transaction)
+                            return []
+                        held.prewrite()
+                        e._apply_guarded_file_transaction(confinement, dict(held.changes),
+                            transaction_store=store, transaction_id=evidence['transaction_id'],
+                            active_validator=validate)
+                        published.append(destination)  # FIRST operation after actual cleanup.
+                        held.after_cleanup()
+                    expected = completed_result[0]
+                else:
+                    summary = copy.deepcopy(c._bounded_json(observed.state.closure[0], c.JOB_BYTES))
+                    summary['phase'] = 'applying'
+                    summary['sequence'] += 1
+                    summary['domains'][destination]['state'] = 'verified-no-write'
+                    raw = e._json_bytes(summary)
+                    files = dict(observed.state.closure[3], **{'job.json': raw})
+                    c._validate_store_progress_file_map(files, original_plan_raw=original_raw,
+                        original_plan_path=initial.inputs.original_plan_path, home_dir=home, job_id=job_id)
+                    boundary()  # Real source/graph/absence/authority proof immediately before IO.
+                    temporary = jobpath / '.job.json.no-write'
+                    private_attempted = True
+                    c._exclusive(temporary, raw)
+                    actual, info = c._read_checked(temporary, c.JOB_BYTES, private=True)
+                    if actual != raw:
+                        raise ValueError('no-write private summary exact readback differs')
+                    os.replace(temporary, jobpath / 'job.json')
+                    c._fsync_directory(jobpath)
+                    physical = dict(observed.state.physical)
+                    physical[str(jobpath / 'job.json')] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+                    expected = (initial.inputs._replace(job_raw=raw),
+                        (raw, *initial.state.closure[1:3], tuple(sorted(files.items()))),
+                        tuple(sorted(physical.items())))
+                current = boundary()  # Exact own successor, not any currently valid rehash.
+                outcomes.append(outcome(current.state, destination))
+            boundary()
+            boundary()  # Last real whole-world proof under actual private ownership.
+        return dict(status='stores-complete-finalization-pending', outcomes=outcomes)
+    except Exception as exc:
+        if private_attempted or published or outcomes:
+            raise _StoreProgressUnconfirmed(outcomes, published) from exc
+        raise
 
 
 def _prepare_after_committed_user(*, original_raw, approved_plan_file_sha256,
@@ -1003,6 +1181,10 @@ def _writing_prefix_prewrite(*, original_raw, approved, home, plan, baselines,
         home_dir=home, _tree_reader=verified_tree, _active_domain=None)
     _physical_transition_world(plan, approved, transition, _canonical_tree_reader=verified_tree)
     for name in completed:
+        if name not in evidence:
+            if any(t['destination'] == name for r in plan['records'] for t in r['review']['targets']):
+                raise ValueError('writing store missing completed evidence')
+            continue
         _domain_poststate_body(plan=plan, approved=approved, destination=name,
                                evidence=evidence[name], baselines=baselines)
     pins()
@@ -1070,6 +1252,10 @@ def _writing_prefix_clean(*, original_raw, approved, home, plan, baselines,
     m._validate_transition(original_raw, approved, transition, home_dir=home)
     _physical_transition_inputs(plan, approved, transition)
     for name in completed:
+        if name not in evidence:
+            if any(t['destination'] == name for r in plan['records'] for t in r['review']['targets']):
+                raise ValueError('writing store missing completed evidence')
+            continue
         _domain_poststate_body(plan=plan, approved=approved, destination=name,
                                evidence=evidence[name], baselines=baselines)
     pins()
@@ -1077,13 +1263,32 @@ def _writing_prefix_clean(*, original_raw, approved, home, plan, baselines,
 
 def _verify_next_store_active_journal(*, original_raw, approved_plan_file_sha256,
         home_dir, destination, job_id, authorization_file, action, active_transaction):
+    return _verify_held_store_active_journal(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, home_dir=home_dir,
+        destination=destination, job_id=job_id, authorization_file=authorization_file,
+        action=action, active_transaction=active_transaction, progress=False)
+
+
+def _verify_store_progress_active_journal(*, original_raw, approved_plan_file_sha256,
+        home_dir, destination, job_id, authorization_file, action, active_transaction):
+    return _verify_held_store_active_journal(original_raw=original_raw,
+        approved_plan_file_sha256=approved_plan_file_sha256, home_dir=home_dir,
+        destination=destination, job_id=job_id, authorization_file=authorization_file,
+        action=action, active_transaction=active_transaction, progress=True)
+
+
+def _verify_held_store_active_journal(*, original_raw, approved_plan_file_sha256,
+        home_dir, destination, job_id, authorization_file, action, active_transaction, progress):
     """Fresh actual full prefix and exact own live journal at EVERY query."""
     import session_learning_user_store_coordinator as c
     authority = dict(home_dir=home_dir, job_id=job_id,
         approved_plan_file_sha256=approved_plan_file_sha256,
         authorization_file=authorization_file, action=action)
-    inputs = c._revalidate_next_store_authority(**authority)
-    state = c._acquire_next_store_preparation(home_dir=home_dir, job_id=job_id)
+    revalidate = (c._revalidate_store_progress_preparation_authority if progress
+                  else c._revalidate_next_store_authority)
+    acquire = c._acquire_store_progress_preparation if progress else c._acquire_next_store_preparation
+    inputs = revalidate(**authority)
+    state = acquire(home_dir=home_dir, job_id=job_id)
     if (type(original_raw) is not bytes or original_raw != inputs.original_raw
             or state.closure[:3] != (inputs.job_raw, original_raw, inputs.authorization_raw)
             or type(destination) is not str or state.selected != destination):
@@ -1107,10 +1312,12 @@ def _verify_next_store_active_journal(*, original_raw, approved_plan_file_sha256
         active_transaction=active_transaction, approved=approved_plan_file_sha256,
         completed=list(names), pins=pins)
     for name in state.completed:
+        if name not in state.evidence:
+            continue
         _domain_poststate_body(plan=state.plan, approved=approved_plan_file_sha256,
             destination=name, evidence=state.evidence[name], baselines=state.baselines)
-    if (c._revalidate_next_store_authority(**authority) != inputs
-            or c._acquire_next_store_preparation(home_dir=home_dir, job_id=job_id) != state):
+    if (revalidate(**authority) != inputs
+            or acquire(home_dir=home_dir, job_id=job_id) != state):
         raise ValueError('active full prefix authority or physical closure changed')
     return result
 

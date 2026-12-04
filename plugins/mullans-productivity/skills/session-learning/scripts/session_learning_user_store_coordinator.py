@@ -1412,7 +1412,7 @@ def _derive_completed_store_prefix(*, summary_raw, original_plan_raw, authorizat
 
 
 def _derive_writing_store_prefix(*, summary_raw, original_plan_raw, authorization_raw,
-        original_plan_path, home, job_id, load_file, prepared):
+        original_plan_path, home, job_id, load_file, prepared, progress=False):
     """One ordered writing-only replay from independently reconstructed J0.
 
     The loader supplies bytes, not expected inventories or a world proof. This
@@ -1481,7 +1481,15 @@ def _derive_writing_store_prefix(*, summary_raw, original_plan_raw, authorizatio
             m._shape(row, set(job['domains'][name]), 'completed prefix row')
             if row['state'] == 'pending':
                 break
-            if row['state'] != 'committed' and not (prepared and row['state'] == 'prepared' and completed):
+            if progress and row['state'] == 'verified-no-write':
+                if any(t['destination'] == name for r in plan['records'] for t in r['review']['targets']):
+                    raise ValueError('verified-no-write requires no original reviewed targets')
+                expected['phase'] = 'applying'
+                expected['sequence'] += 1
+                expected['domains'][name]['state'] = 'verified-no-write'
+                completed.append(name)
+                continue
+            if row['state'] != 'committed' and not (prepared and row['state'] == 'prepared' and (completed or progress)):
                 raise ValueError('only a clean completed writing prefix is supported')
             prepared_raw = required('domains/' + name + '/prepared.json')
             claim = _closed_json(prepared_raw, _EVIDENCE_BYTES)
@@ -1518,13 +1526,13 @@ def _derive_writing_store_prefix(*, summary_raw, original_plan_raw, authorizatio
             expected['domains'][name].update(state='committed', committed_sha256=_sha(committed_raw))
             completed.append(name)
             evidence[name] = value
-        if not completed or baselines is None:
+        if not progress and (not completed or baselines is None):
             raise ValueError('recorded completed writing prefix required')
         if prepared and selected is None:
             raise ValueError('exact next prepared project store required')
         _evidence_equal(summary, expected, 'completed writing prefix envelope')
         return _CompletedStorePrefix((summary_raw, original_plan_raw, authorization_raw,
-            tuple(sorted(files.items()))), plan, job, tuple(completed), evidence, baselines, blobs,
+            tuple(sorted(files.items()))), plan, job, tuple(completed), evidence, baselines or {}, blobs,
             selected=selected)
     except (KeyError, TypeError, AttributeError, IndexError, UnicodeError, RecursionError) as exc:
         raise ValueError('malformed completed writing prefix') from exc
@@ -1561,7 +1569,7 @@ def _acquire_next_store_preparation(*, home_dir, job_id):
     return _acquire_writing_store_prefix(home_dir=home_dir, job_id=job_id, prepared=True)
 
 
-def _acquire_writing_store_prefix(*, home_dir, job_id, prepared):
+def _acquire_writing_store_prefix(*, home_dir, job_id, prepared, progress=False):
     backend._digest(job_id)
     home = _path(home_dir)
     jobpath = _base(home) / 'jobs' / job_id
@@ -1576,9 +1584,11 @@ def _acquire_writing_store_prefix(*, home_dir, job_id, prepared):
             raise ValueError('private prefix directory entry cap exceeded')
         physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
         return children
-    for path in (_base(home), _base(home) / 'jobs', jobpath,
-                 jobpath / 'blobs', jobpath / 'domains'):
+    for path in (_base(home), _base(home) / 'jobs', jobpath):
         directory(path)
+    if not progress:
+        directory(jobpath / 'blobs')
+        directory(jobpath / 'domains')
     checked_domains = set()
     def read(name, cap=_EVIDENCE_BYTES):
         if name.startswith('domains/'):
@@ -1597,8 +1607,15 @@ def _acquire_writing_store_prefix(*, home_dir, job_id, prepared):
     auth = _authorization(authraw, approved, home, job_id, 'apply')
     state = _derive_writing_store_prefix(summary_raw=summary_raw, original_plan_raw=rawplan,
         authorization_raw=authraw, original_plan_path=auth['original_plan_path'],
-        home=home, job_id=job_id, load_file=read, prepared=prepared)
-    _close_private_domain_tree(home, job_id, state.blobs, tuple(state.evidence))
+        home=home, job_id=job_id, load_file=read, prepared=prepared, progress=progress)
+    if state.evidence:
+        _close_private_domain_tree(home, job_id, state.blobs, tuple(state.evidence))
+        directory(jobpath / 'blobs')
+        directory(jobpath / 'domains')
+    else:
+        _layout(_base(home), jobpath, state.original_job['initial_ready'])
+        if state.original_job['initial_ready']['existed']:
+            directory(jobpath / 'blobs')
     for name in state.evidence:
         path = jobpath / 'domains' / name
         directory(path)
@@ -1608,6 +1625,12 @@ def _acquire_writing_store_prefix(*, home_dir, job_id, prepared):
     _evidence_equal(ready, state.original_job['initial_ready'], 'unchanged initial readiness')
     if readyraw is not None and state.blobs[ready['raw_sha256']] != readyraw:
         raise ValueError('initial readiness raw bytes differ')
+    if progress and readyraw is not None:
+        path = home / '.agents/learning/user/ready.json'
+        raw, info = _read_checked(path, READY_BYTES)
+        if raw != readyraw:
+            raise ValueError('initial readiness changed during physical acquisition')
+        physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
     return state._replace(physical=tuple(sorted(physical.items())))
 
 
@@ -1643,6 +1666,10 @@ def _check_completed_store_bindings(plan, job, baselines, paths, completed, evid
     identities = {pair: path for path, pair in anchors.items()}
     union = []
     for name in completed:
+        if not any(t['destination'] == name for r in plan['records'] for t in r['review']['targets']):
+            if name in evidence:
+                raise ValueError('no-write store cannot have ownership evidence')
+            continue
         prepared = backend._prepare_domain(plan, job['approved_plan_file_sha256'], name,
                                            baseline=baselines[name])
         _, rows = _owned_lock_binding(plan, job, baselines, name, prepared,
@@ -1659,6 +1686,65 @@ def _check_completed_store_bindings(plan, job, baselines, paths, completed, evid
         if not mode & 0o444 or not mode & 0o111 or _identity(path) != pair:
             raise ValueError('original or owned prefix anchor changed or unreadable')
     return union
+
+
+def _acquire_store_progress(*, home_dir, job_id):
+    """Fixed clean acquisition: C1, pristine no-write, or mixed complete prefix."""
+    return _acquire_writing_store_prefix(home_dir=home_dir, job_id=job_id,
+                                         prepared=False, progress=True)
+
+
+def _acquire_store_progress_preparation(*, home_dir, job_id):
+    return _acquire_writing_store_prefix(home_dir=home_dir, job_id=job_id,
+                                         prepared=True, progress=True)
+
+
+def _read_store_progress_inputs(*, home_dir, job_id):
+    return _acquire_store_progress(home_dir=home_dir, job_id=job_id).closure
+
+
+def _read_store_progress_preparation_inputs(*, home_dir, job_id):
+    return _acquire_store_progress_preparation(home_dir=home_dir, job_id=job_id).closure
+
+
+def _revalidate_store_progress_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                        authorization_file, action):
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward store progress action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_store_progress_inputs)
+
+
+def _revalidate_store_progress_preparation_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                                    authorization_file, action):
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward store progress action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action,
+        reader=_read_store_progress_preparation_inputs)
+
+
+def _validate_store_progress_file_map(files, *, original_plan_raw,
+                                     original_plan_path, home_dir, job_id, prepared=False):
+    """Pure mixed-prefix replay; no caller-supplied originals or world proof."""
+    if type(files) is not dict or any(type(k) is not str or type(v) is not bytes
+                                     for k, v in files.items()):
+        raise ValueError('memory raw file map required')
+    def required(name):
+        if name not in files:
+            raise ValueError('missing store progress file: ' + name)
+        return files[name]
+    if required('approved-plan.json') != original_plan_raw:
+        raise ValueError('store progress approved raw bytes differ')
+    state = _derive_writing_store_prefix(summary_raw=required('job.json'),
+        original_plan_raw=original_plan_raw, authorization_raw=required('authorization.json'),
+        original_plan_path=original_plan_path, home=home_dir, job_id=job_id,
+        load_file=required, prepared=prepared, progress=True)
+    if dict(state.closure[3]) != files:
+        raise ValueError('unexpected or incomplete store progress file map')
+    return state
 
 
 def _read_domain_inputs(*, home_dir, job_id):
@@ -2810,235 +2896,285 @@ def _owned_next_project_completion(*, original_raw, approved_plan_file_sha256,
     jobpath = _base(home) / 'jobs' / job_id
     with _ownership(_base(home)):
         observed = backend._observe_completed_store_prefix(**request)
-        inputs, prefix, paths = observed.inputs, observed.state, observed.paths
-        plan, job, baselines = prefix.plan, prefix.original_job, prefix.baselines
-        names = prefix.completed
-        if (len(names) == len(job['domain_order']) or type(destination) is not str
-                or destination != job['domain_order'][len(names)] or destination == 'user'):
-            raise ValueError('only exact next writing project store may be published')
-        prepared = backend._prepare_domain(plan, approved, destination, baseline=baselines[destination])
-        if not any(t['destination'] == destination for r in plan['records'] for t in r['review']['targets']):
-            raise ValueError('verified-no-write store is not armed')
-        prior_rows = _check_completed_store_bindings(plan, job, baselines, paths, names, prefix.evidence)
-        creator = _DirectoryCreation(plan, job, baselines, destination, prepared, paths, prior_rows)
-        root, store = Path(plan['destinations'][destination]['root']), Path(plan['destinations'][destination]['store'])
-        files, contexts = backend._baseline_bytes(plan, destination, baselines[destination])
-        before = {store / key: raw for key, raw in files.items()}
-        before.update({root / key: raw for key, raw in contexts.items()})
-        observations, identities = [], []
-        for path, after in sorted(prepared['changes'].items()):
+        with _held_store_completion(request=request, destination=destination,
+                observed=observed, coordinated=False, completed_result=[]) as held:
+            yield held
+
+
+@contextmanager
+def _held_store_completion(*, request, destination, observed, coordinated, completed_result):
+    """Trusted held body shared by fixed owner and internally owned store loop.
+
+    Neither a caller observation nor `coordinated` grants private ownership:
+    only the two locator-only owning entries call this substantive body.
+    """
+    import copy
+    import uuid
+    from types import MappingProxyType
+    original_raw = request['original_raw']
+    home = _path(request['home_dir'])
+    approved, job_id = request['approved_plan_file_sha256'], request['job_id']
+    authority = {key: value for key, value in request.items() if key != 'original_raw'}
+    jobpath = _base(home) / 'jobs' / job_id
+    inputs, prefix, paths = observed.inputs, observed.state, observed.paths
+    plan, job, baselines = prefix.plan, prefix.original_job, prefix.baselines
+    names = prefix.completed
+    if (len(names) == len(job['domain_order']) or type(destination) is not str
+            or destination != job['domain_order'][len(names)] or (destination == 'user' and not coordinated)):
+        raise ValueError('only exact next writing project store may be published')
+    prepared = backend._prepare_domain(plan, approved, destination, baseline=baselines[destination])
+    if not any(t['destination'] == destination for r in plan['records'] for t in r['review']['targets']):
+        raise ValueError('verified-no-write store is not armed')
+    prior_rows = _check_completed_store_bindings(plan, job, baselines, paths, names, prefix.evidence)
+    creator = _DirectoryCreation(plan, job, baselines, destination, prepared, paths, prior_rows)
+    context_root = Path(plan['destinations'][destination]['root'])
+    store = Path(plan['destinations'][destination]['store'])
+    root = store if destination == 'user' else context_root
+    files, contexts = backend._baseline_bytes(plan, destination, baselines[destination])
+    before = {store / key: raw for key, raw in files.items()}
+    before.update({context_root / key: raw for key, raw in contexts.items()})
+    observations, identities = [], []
+    for path, after in sorted(prepared['changes'].items()):
+        try:
+            raw, info = _read_checked(path, PLAN_BYTES)
+        except FileNotFoundError:
+            raw, info = None, None
+        if raw != before.get(path):
+            raise ValueError('project target differs from original baseline')
+        observations.append((path, raw, None if info is None else
+                             (info.st_dev, info.st_ino, info.st_mode)))
+        if raw != after:
+            identities.append(dict(relative_to_confinement=path.relative_to(root).as_posix(),
+                device=None if info is None else info.st_dev, inode=None if info is None else info.st_ino))
+    expected_files = dict(prefix.closure[3])
+    expected_physical = dict(prefix.physical)
+    expected_summary = prefix.closure[0]
+    evidence = copy.deepcopy(prefix.evidence)
+    phase, alive, descriptor = 'prefix', True, None
+
+    def pins():
+        if not alive:
+            raise ValueError('next project guard no longer belongs to a live invocation')
+        creator.check()
+        if len(creator.owned) == len(creator.required):
+            _check_completed_store_bindings(plan, job, baselines, paths,
+                (*names, destination), dict(evidence, **{destination: dict(owned_directories=creator.owned)}))
+        else:
+            # During the minimal lock-root creation chain the selected
+            # closure is legitimately partial. Creator checks the actual
+            # all-role union/anchors; independently rederive every prior
+            # store's minimal original closure, never a prior-only world.
+            for name in prefix.evidence:
+                _owned_lock_binding(plan, job, baselines, name,
+                    backend._prepare_domain(plan, approved, name, baseline=baselines[name]),
+                    prefix.evidence[name]['owned_directories'])
+        if descriptor is not None:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != creator.anchors[root]
+                    or _identity(root) != creator.anchors[root]):
+                raise ValueError('actual held project descriptor identity changed')
+        if phase != 'prefix':
+            _check_completed_store_bindings(plan, job, baselines, paths,
+                                            (*names, destination), evidence)
+
+    def same():
+        pins()
+        acquire = _acquire_next_store_preparation if phase == 'prepared' else _acquire_completed_store_prefix
+        revalidate = _revalidate_next_store_authority if phase == 'prepared' else _revalidate_completed_store_authority
+        if coordinated:
+            acquire = _acquire_store_progress_preparation if phase == 'prepared' else _acquire_store_progress
+            revalidate = (_revalidate_store_progress_preparation_authority if phase == 'prepared'
+                          else _revalidate_store_progress_authority)
+        current_inputs = revalidate(**authority)
+        if current_inputs != inputs._replace(job_raw=expected_summary):
+            raise ValueError('next project invocation authority or summary changed')
+        current = acquire(home_dir=home, job_id=job_id)
+        if current.closure != (expected_summary, *prefix.closure[1:3], tuple(sorted(expected_files.items()))):
+            raise ValueError('next project invocation raw prefix closure changed')
+        if dict(current.physical) != expected_physical:
+            raise ValueError('next project invocation physical prefix changed')
+        _evidence_equal(current.original_job, job, 'original next project J0')
+        if current.evidence and current.baselines != baselines:
+            raise ValueError('frozen original store baselines changed')
+        pins()
+        return current
+
+    def prewrite():
+        same()
+        backend._writing_prefix_prewrite(original_raw=original_raw, approved=approved,
+            home=home, plan=plan, baselines=baselines, completed=names,
+            evidence=evidence, destination=destination, project_owned=creator.owned, pins=pins)
+        for path, expected, identity in observations:
             try:
                 raw, info = _read_checked(path, PLAN_BYTES)
             except FileNotFoundError:
                 raw, info = None, None
-            if raw != before.get(path):
-                raise ValueError('project target differs from original baseline')
-            observations.append((path, raw, None if info is None else
-                                 (info.st_dev, info.st_ino, info.st_mode)))
-            if raw != after:
-                identities.append(dict(relative_to_confinement=path.relative_to(root).as_posix(),
-                    device=None if info is None else info.st_dev, inode=None if info is None else info.st_ino))
-        expected_files = dict(prefix.closure[3])
-        expected_physical = dict(prefix.physical)
-        expected_summary = prefix.closure[0]
-        evidence = copy.deepcopy(prefix.evidence)
-        phase, alive, descriptor = 'prefix', True, None
+            if (raw != expected or (None if info is None else
+                    (info.st_dev, info.st_ino, info.st_mode)) != identity):
+                raise ValueError('project target invocation bytes or identity changed')
+            _identity(path.parent)
+        same()
 
-        def pins():
-            if not alive:
-                raise ValueError('next project guard no longer belongs to a live invocation')
-            creator.check()
-            if len(creator.owned) == len(creator.required):
-                _check_completed_store_bindings(plan, job, baselines, paths,
-                    (*names, destination), dict(evidence, **{destination: dict(owned_directories=creator.owned)}))
-            else:
-                # During the minimal lock-root creation chain the selected
-                # closure is legitimately partial. Creator checks the actual
-                # all-role union/anchors; independently rederive every prior
-                # store's minimal original closure, never a prior-only world.
-                for name in names:
-                    _owned_lock_binding(plan, job, baselines, name,
-                        backend._prepare_domain(plan, approved, name, baseline=baselines[name]),
-                        prefix.evidence[name]['owned_directories'])
-            if descriptor is not None:
-                info = os.fstat(descriptor)
-                if (not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != creator.anchors[root]
-                        or _identity(root) != creator.anchors[root]):
-                    raise ValueError('actual held project descriptor identity changed')
-            if phase != 'prefix':
-                _check_completed_store_bindings(plan, job, baselines, paths,
-                                                (*names, destination), evidence)
+    def record_file(path, raw):
+        actual, info = _read_checked(path, _EVIDENCE_BYTES, private=True)
+        if actual != raw:
+            raise ValueError('new private file exact readback differs')
+        expected_physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        expected_files[path.relative_to(jobpath).as_posix()] = raw
 
-        def same():
-            pins()
-            acquire = _acquire_next_store_preparation if phase == 'prepared' else _acquire_completed_store_prefix
-            revalidate = _revalidate_next_store_authority if phase == 'prepared' else _revalidate_completed_store_authority
-            current_inputs = revalidate(**authority)
-            if current_inputs != inputs._replace(job_raw=expected_summary):
-                raise ValueError('next project invocation authority or summary changed')
-            current = acquire(home_dir=home, job_id=job_id)
-            if current.closure != (expected_summary, *prefix.closure[1:3], tuple(sorted(expected_files.items()))):
-                raise ValueError('next project invocation raw prefix closure changed')
-            if dict(current.physical) != expected_physical:
-                raise ValueError('next project invocation physical prefix changed')
-            _evidence_equal(current.original_job, job, 'original next project J0')
-            pins()
-            return current
+    def replace_summary(raw, suffix):
+        nonlocal expected_summary
+        temporary = jobpath / ('.job.json.' + suffix)
+        _exclusive(temporary, raw)
+        actual, info = _read_checked(temporary, JOB_BYTES, private=True)
+        if actual != raw:
+            raise ValueError('new private summary exact readback differs')
+        os.replace(temporary, jobpath / 'job.json')
+        _fsync_directory(jobpath)
+        expected_summary = raw
+        expected_files['job.json'] = raw
+        expected_physical[str(jobpath / 'job.json')] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
 
-        def prewrite():
+    # As in the finite owner, exclusively create only a missing lock-root
+    # chain first. No output scaffold/prearm/core precedes its checked FD.
+    pins()
+    if os.name == 'nt':
+        raise OSError('checked directory-FD writer locking is unsupported on Windows')
+    for path in creator.required:
+        if path == root or path in root.parents:
+            creator.create(path)
+    m.engine._guarded_directory_path(root)
+    try:
+        with m.engine._posix_writer_lock(root, time.monotonic() + m.engine.WRITER_LOCK_TIMEOUT_SECONDS) as fd:
+            descriptor = fd
+            pins()  # Actual FD is checked before ANY selected scaffold.
+            for path in creator.required:
+                if path not in creator.anchors:
+                    creator.create(path)
+            prewrite()
+            value, added = _prefix_evidence(plan, job, baselines, destination,
+                uuid.uuid4().hex, identities, names, creator.owned)
+            raw = m.engine._json_bytes(value)
+            summary = copy.deepcopy(_bounded_json(expected_summary, JOB_BYTES))
+            summary['phase'] = 'applying'
+            summary['sequence'] += 1
+            summary['domains'][destination].update(state='prepared', prepared_sha256=_sha(raw))
+            summary_raw = m.engine._json_bytes(summary)
+            union = dict(prefix.blobs)
+            for digest, content in added.items():
+                if digest in union and union[digest] != content:
+                    raise ValueError('immutable prefix blob differs')
+                union[digest] = content
+            if len(union) > MAX_ITEMS:
+                raise ValueError('next project prearm blob union cap exceeded')
+            prospective = dict(expected_files)
+            prospective.update({'job.json': summary_raw,
+                'domains/' + destination + '/prepared.json': raw})
+            prospective.update(('blobs/' + key, content) for key, content in union.items())
+            derived = _derive_writing_store_prefix(summary_raw=summary_raw,
+                original_plan_raw=original_raw, authorization_raw=inputs.authorization_raw,
+                original_plan_path=inputs.original_plan_path, home=home, job_id=job_id,
+                load_file=prospective.__getitem__, prepared=True, progress=coordinated)
+            if dict(derived.closure[3]) != prospective:
+                raise ValueError('prospective next store layout differs')
+            prewrite()
+            # Only the first actual writer creates these existing protocol trees.
+            # Frozen originals precede canonical mkdir; durable prearm precedes core.
+            for directory in (jobpath / 'blobs', jobpath / 'domains'):
+                if str(directory) not in expected_physical:
+                    directory.mkdir(mode=0o700)
+                    info = directory.lstat()
+                    expected_physical[str(directory)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+                    parent_info = jobpath.lstat()
+                    old = expected_physical[str(jobpath)]
+                    current_parent = (parent_info.st_dev, parent_info.st_ino, parent_info.st_mode, parent_info.st_nlink)
+                    if current_parent[:3] != old[:3] or current_parent[3] not in (old[3], old[3] + 1):
+                        raise ValueError('private job parent identity or link count changed')
+                    expected_physical[str(jobpath)] = current_parent
+                    _fsync_directory(directory)
+                    _fsync_directory(jobpath)
+            _write_missing_prearm_blobs(jobpath, added, known_existing=MappingProxyType(dict(prefix.blobs)))
+            for digest, content in added.items():
+                if digest not in prefix.blobs:
+                    record_file(jobpath / 'blobs' / digest, content)
+            project_dir = jobpath / 'domains' / destination
+            project_dir.mkdir(mode=0o700)
+            info = project_dir.lstat()
+            expected_physical[str(project_dir)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+            parent = str(project_dir.parent)
+            old = expected_physical[parent]
+            parent_info = project_dir.parent.lstat()
+            current_parent = (parent_info.st_dev, parent_info.st_ino, parent_info.st_mode, parent_info.st_nlink)
+            # Some Linux filesystems keep directory link counts at one.
+            # Only the selected new child can change this existing parent.
+            if current_parent[:3] != old[:3] or current_parent[3] not in (old[3], old[3] + 1):
+                raise ValueError('private domains parent identity or link count changed')
+            expected_physical[parent] = current_parent
+            _fsync_directory(project_dir)
+            _fsync_directory(project_dir.parent)
+            _exclusive(project_dir / 'prepared.json', raw)
+            record_file(project_dir / 'prepared.json', raw)
+            replace_summary(summary_raw, 'prearming')
+            evidence[destination], phase = value, 'prepared'
             same()
-            backend._writing_prefix_prewrite(original_raw=original_raw, approved=approved,
-                home=home, plan=plan, baselines=baselines, completed=names,
-                evidence=evidence, destination=destination, project_owned=creator.owned, pins=pins)
-            for path, expected, identity in observations:
-                try:
-                    raw, info = _read_checked(path, PLAN_BYTES)
-                except FileNotFoundError:
-                    raw, info = None, None
-                if (raw != expected or (None if info is None else
-                        (info.st_dev, info.st_ino, info.st_mode)) != identity):
-                    raise ValueError('project target invocation bytes or identity changed')
-                _identity(path.parent)
-            same()
+            prewrite()
+            needs_clean_proof, clean_proven = False, False
 
-        def record_file(path, raw):
-            actual, info = _read_checked(path, _EVIDENCE_BYTES, private=True)
-            if actual != raw:
-                raise ValueError('new private file exact readback differs')
-            expected_physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
-            expected_files[path.relative_to(jobpath).as_posix()] = raw
-
-        def replace_summary(raw, suffix):
-            nonlocal expected_summary
-            temporary = jobpath / ('.job.json.' + suffix)
-            _exclusive(temporary, raw)
-            actual, info = _read_checked(temporary, JOB_BYTES, private=True)
-            if actual != raw:
-                raise ValueError('new private summary exact readback differs')
-            os.replace(temporary, jobpath / 'job.json')
-            _fsync_directory(jobpath)
-            expected_summary = raw
-            expected_files['job.json'] = raw
-            expected_physical[str(jobpath / 'job.json')] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
-
-        # As in the finite owner, exclusively create only a missing lock-root
-        # chain first. No output scaffold/prearm/core precedes its checked FD.
-        pins()
-        if os.name == 'nt':
-            raise OSError('checked directory-FD writer locking is unsupported on Windows')
-        for path in creator.required:
-            if path == root or path in root.parents:
-                creator.create(path)
-        m.engine._guarded_directory_path(root)
-        try:
-            with m.engine._posix_writer_lock(root, time.monotonic() + m.engine.WRITER_LOCK_TIMEOUT_SECONDS) as fd:
-                descriptor = fd
-                pins()  # Actual FD is checked before ANY selected scaffold.
-                for path in creator.required:
-                    if path not in creator.anchors:
-                        creator.create(path)
-                prewrite()
-                value, added = _prefix_evidence(plan, job, baselines, destination,
-                    uuid.uuid4().hex, identities, names, creator.owned)
-                raw = m.engine._json_bytes(value)
-                summary = copy.deepcopy(_bounded_json(expected_summary, JOB_BYTES))
-                summary['sequence'] += 1
-                summary['domains'][destination].update(state='prepared', prepared_sha256=_sha(raw))
-                summary_raw = m.engine._json_bytes(summary)
-                union = dict(prefix.blobs)
-                for digest, content in added.items():
-                    if digest in union and union[digest] != content:
-                        raise ValueError('immutable prefix blob differs')
-                    union[digest] = content
-                if len(union) > MAX_ITEMS:
-                    raise ValueError('next project prearm blob union cap exceeded')
-                prospective = dict(expected_files)
-                prospective.update({'job.json': summary_raw,
-                    'domains/' + destination + '/prepared.json': raw})
-                prospective.update(('blobs/' + key, content) for key, content in union.items())
-                derived = _derive_writing_store_prefix(summary_raw=summary_raw,
-                    original_plan_raw=original_raw, authorization_raw=inputs.authorization_raw,
-                    original_plan_path=inputs.original_plan_path, home=home, job_id=job_id,
-                    load_file=prospective.__getitem__, prepared=True)
-                if dict(derived.closure[3]) != prospective:
-                    raise ValueError('prospective next store layout differs')
-                prewrite()
-                _write_missing_prearm_blobs(jobpath, added, known_existing=MappingProxyType(dict(prefix.blobs)))
-                for digest, content in added.items():
-                    if digest not in prefix.blobs:
-                        record_file(jobpath / 'blobs' / digest, content)
-                project_dir = jobpath / 'domains' / destination
-                project_dir.mkdir(mode=0o700)
-                info = project_dir.lstat()
-                expected_physical[str(project_dir)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
-                parent = str(project_dir.parent)
-                old = expected_physical[parent]
-                parent_info = project_dir.parent.lstat()
-                current_parent = (parent_info.st_dev, parent_info.st_ino, parent_info.st_mode, parent_info.st_nlink)
-                # Some Linux filesystems keep directory link counts at one.
-                # Only the selected new child can change this existing parent.
-                if current_parent[:3] != old[:3] or current_parent[3] not in (old[3], old[3] + 1):
-                    raise ValueError('private domains parent identity or link count changed')
-                expected_physical[parent] = current_parent
-                _fsync_directory(project_dir)
-                _fsync_directory(project_dir.parent)
-                _exclusive(project_dir / 'prepared.json', raw)
-                record_file(project_dir / 'prepared.json', raw)
-                replace_summary(summary_raw, 'prearming')
-                evidence[destination], phase = value, 'prepared'
+            def active(transaction):
+                nonlocal needs_clean_proof, clean_proven
+                needs_clean_proof, clean_proven = True, False
                 same()
+                validate_active = (m._validate_store_progress_active_transition if coordinated
+                                   else m._validate_next_store_active_transition)
+                validate_active(original_raw, approved,
+                    **{key: val for key, val in request.items() if key not in
+                       {'original_raw', 'approved_plan_file_sha256'}},
+                    destination=destination, active_transaction=transaction)
+                same()
+                # Repeat real acquisition before leaving the rollback
+                # boundary, not merely private RAW after the body proof.
+                validate_active(original_raw, approved,
+                    **{key: val for key, val in request.items() if key not in
+                       {'original_raw', 'approved_plan_file_sha256'}},
+                    destination=destination, active_transaction=transaction)
+                same()
+
+            def after_cleanup():
+                nonlocal needs_clean_proof, clean_proven
+                needs_clean_proof, clean_proven = True, False
+                same()
+                backend._writing_prefix_clean(original_raw=original_raw, approved=approved,
+                    home=home, plan=plan, baselines=baselines, completed=(*names, destination),
+                    evidence=evidence, pins=pins)
+                same()
+                clean_proven = True
+
+            yield _HeldProjectPrearm(raw, tuple(sorted(prepared['changes'].items())), prewrite, active, after_cleanup)
+            if not clean_proven:
+                if needs_clean_proof:
+                    raise ValueError('next project completion requires successful cleanup proof')
                 prewrite()
-                needs_clean_proof, clean_proven = False, False
-
-                def active(transaction):
-                    nonlocal needs_clean_proof, clean_proven
-                    needs_clean_proof, clean_proven = True, False
-                    same()
-                    m._validate_next_store_active_transition(original_raw, approved,
-                        **{key: val for key, val in request.items() if key not in
-                           {'original_raw', 'approved_plan_file_sha256'}},
-                        destination=destination, active_transaction=transaction)
-                    same()
-                    # Repeat real acquisition before leaving the rollback
-                    # boundary, not merely private RAW after the body proof.
-                    m._validate_next_store_active_transition(original_raw, approved,
-                        **{key: val for key, val in request.items() if key not in
-                           {'original_raw', 'approved_plan_file_sha256'}},
-                        destination=destination, active_transaction=transaction)
-                    same()
-
-                def after_cleanup():
-                    nonlocal needs_clean_proof, clean_proven
-                    needs_clean_proof, clean_proven = True, False
-                    same()
-                    backend._writing_prefix_clean(original_raw=original_raw, approved=approved,
-                        home=home, plan=plan, baselines=baselines, completed=(*names, destination),
-                        evidence=evidence, pins=pins)
-                    same()
-                    clean_proven = True
-
-                yield _HeldProjectPrearm(raw, tuple(sorted(prepared['changes'].items())), prewrite, active, after_cleanup)
-                if not clean_proven:
-                    if needs_clean_proof:
-                        raise ValueError('next project completion requires successful cleanup proof')
-                    prewrite()
-                    raise ValueError('next project completion requires publication and cleanup proof')
-                after_cleanup()
-                committed = m.engine._json_bytes(_prefix_completion(raw, plan, job, value, baselines, names))
-                completed_summary = copy.deepcopy(summary)
-                completed_summary['sequence'] += 1
-                completed_summary['domains'][destination].update(state='committed', committed_sha256=_sha(committed))
-                completed_raw = m.engine._json_bytes(completed_summary)
-                prospective.update({'job.json': completed_raw,
-                    'domains/' + destination + '/committed.json': committed})
-                _validate_completed_prefix_file_map(prospective, original_plan_raw=original_raw,
-                    original_plan_path=inputs.original_plan_path, home_dir=home, job_id=job_id)
-                after_cleanup()
-                _exclusive(project_dir / 'committed.json', committed)
-                record_file(project_dir / 'committed.json', committed)
-                replace_summary(completed_raw, 'completing')
-                phase = 'completed'
-                after_cleanup()  # Exact complete readback and fresh whole world.
-                after_cleanup()  # True normal terminal proof under the same FD.
-        finally:
-            alive = False
+                raise ValueError('next project completion requires publication and cleanup proof')
+            after_cleanup()
+            committed = m.engine._json_bytes(_prefix_completion(raw, plan, job, value, baselines, names))
+            completed_summary = copy.deepcopy(summary)
+            completed_summary['sequence'] += 1
+            completed_summary['domains'][destination].update(state='committed', committed_sha256=_sha(committed))
+            completed_raw = m.engine._json_bytes(completed_summary)
+            prospective.update({'job.json': completed_raw,
+                'domains/' + destination + '/committed.json': committed})
+            validate_files = _validate_store_progress_file_map if coordinated else _validate_completed_prefix_file_map
+            validate_files(prospective, original_plan_raw=original_raw,
+                original_plan_path=inputs.original_plan_path, home_dir=home, job_id=job_id)
+            after_cleanup()
+            _exclusive(project_dir / 'committed.json', committed)
+            record_file(project_dir / 'committed.json', committed)
+            replace_summary(completed_raw, 'completing')
+            phase = 'completed'
+            after_cleanup()  # Exact complete readback and fresh whole world.
+            after_cleanup()  # True normal terminal proof under the same FD.
+        completed_result.append((inputs._replace(job_raw=expected_summary),
+            (expected_summary, *prefix.closure[1:3], tuple(sorted(expected_files.items()))),
+            tuple(sorted(expected_physical.items()))))
+    finally:
+        alive = False
