@@ -478,7 +478,8 @@ def _physical_transition_inputs(plan, approved, transition):
     return _physical_transition_world(plan, approved, transition, _canonical_tree_reader=None)
 
 
-def _physical_transition_world(plan, approved, transition, *, _canonical_tree_reader):
+def _physical_transition_world(plan, approved, transition, *, _canonical_tree_reader,
+                               _selected_world=None):
     """Fresh descriptors for declared inputs, not an unrelated home scan.
 
     Only the live owning controller supplies its verified empty-scaffold tree
@@ -539,7 +540,12 @@ def _physical_transition_world(plan, approved, transition, *, _canonical_tree_re
             entries = list(prepared['inventory'].values())
             surfaces = prepared['context_surfaces']
         store = Path(domain['store'])
-        if _canonical_tree_reader is not None:
+        if _selected_world is not None and store == _selected_world[0]:
+            # Independently checked REAL mixed inventory/context, never the
+            # logical baseline view used by the whole-plan comparator.
+            entries, surfaces = _selected_world[1:]
+            inventory(store, entries)
+        elif _canonical_tree_reader is not None:
             acquired, _, errors = _canonical_tree_reader(store)
             if errors or acquired != sorted(entries, key=lambda row: row['path']):
                 raise ValueError('physical canonical prestate changed')
@@ -837,15 +843,212 @@ def _observe_store_progress(*, original_raw, approved_plan_file_sha256,
     return _CompletedPrefixObservation(inputs, state, paths, bindings, state.completed)
 
 
+class _RecoveryWorld(NamedTuple):
+    kind: str
+    inventory: list
+    surfaces: list
+    observations: tuple
+    metadata: tuple
+    originals: tuple
+    before: bool
+    after: bool
+
+
+def _recovery_selected_world(*, state, pins):
+    """Prove real physical closure BEFORE supplying any logical baseline view.
+
+    No complete-current-graph requirement: an exact permitted per-file mixture
+    may contain a case whose new lesson has not yet been written. Both complete
+    graphs are independently validated by the original/derived plan machinery.
+    """
+    import session_learning_user_store_coordinator as c
+    pins()
+    name, plan = state.selected, state.plan
+    evidence = state.evidence[name]
+    domain = plan['destinations'][name]
+    store, root = Path(domain['store']), Path(domain['root'])
+    confinement = Path(evidence['confinement'])
+    parent, txndir = store / '.transactions', store / '.transactions' / evidence['transaction_id']
+    load = lambda reference: state.blobs[c._blob_reference(reference)]
+    files, contexts = _baseline_bytes(plan, name, state.baselines[name])
+    original = {store / key: raw for key, raw in files.items()}
+    original.update({root / key: raw for key, raw in contexts.items()})
+    changes = {confinement / row['relative_to_confinement']:
+               None if row['after_blob'] is None else load(row['after_blob'])
+               for row in evidence['changes']}
+    observations = {}
+    def file(path, *, private=False):
+        try:
+            raw, info = c._read_checked(path, c._EVIDENCE_BYTES, private=private)
+        except FileNotFoundError:
+            c._path(path)  # A dangling link is not approved absence.
+            observations[str(path)] = None
+            return None
+        observations[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        return raw
+    def directory(path):
+        c._identity(path)
+        info = path.lstat()
+        if not info.st_mode & 0o444 or not info.st_mode & 0o111:
+            raise ValueError('unreadable recovery directory')
+        observations[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+
+    effective = [(path, original.get(path)) for path, after in sorted(changes.items())
+                 if original.get(path) != after]
+    backups = {f'{index:04d}.bak': raw for index, (_, raw) in enumerate(effective) if raw is not None}
+    metadata, kind = {}, 'clean'
+    if parent.exists():
+        directory(parent)
+        children = {path.name for path in parent.iterdir()}
+        if children:
+            if children != {evidence['transaction_id']}:
+                raise ValueError('foreign or extra recovery transaction')
+            directory(txndir)
+            present = {path.name for path in txndir.iterdir()}
+            if 'journal.json' in present:
+                metadata = dict(backups, **{'journal.json': load(evidence['expected_after']['journal']['journal_blob'])})
+                kind = 'journal'
+                if present != set(metadata):
+                    raise ValueError('incomplete or extra selected journal metadata')
+            else:
+                sequence = list(backups)
+                if present != set(sequence[:len(present)]):
+                    raise ValueError('invalid selected prejournal backup prefix')
+                metadata = {key: backups[key] for key in sequence if key in present}
+                kind = 'prejournal'
+            # Enumerate and check EVERY entry before restoring even one target.
+            for key, raw in metadata.items():
+                if file(txndir / key, private=True) != raw:
+                    raise ValueError('selected journal or backup differs from original evidence')
+
+    expected = {row['path']: row for row in domain['inventory'] if row['kind'] != 'absent'}
+    for row in evidence['owned_directories']:
+        path = Path(row['path'])
+        if path.is_relative_to(store):
+            key = '.' if path == store else path.relative_to(store).as_posix()
+            expected[key] = dict(path=key, kind='directory')
+    is_before, is_after = True, True
+    for path, after in changes.items():
+        actual = file(path)
+        before = original.get(path)
+        if actual not in (before, after):
+            raise ValueError('recovery target is neither approved before nor after bytes')
+        is_before &= actual == before
+        is_after &= actual == after
+        if path.is_relative_to(store):
+            key = path.relative_to(store).as_posix()
+            if actual is None:
+                expected.pop(key, None)
+            else:
+                expected[key] = dict(path=key, kind='file', sha256=c._sha(actual))
+    if kind != 'clean':
+        expected['.transactions'] = dict(path='.transactions', kind='directory')
+        prefix = '.transactions/' + evidence['transaction_id']
+        expected[prefix] = dict(path=prefix, kind='directory')
+        for key, raw in metadata.items():
+            key = prefix + '/' + key
+            expected[key] = dict(path=key, kind='file', sha256=c._sha(raw))
+    elif not parent.exists():
+        # Engine cleanup legitimately removes even an originally empty parent.
+        # This is an AFTER topology only; beforestate still requires its original.
+        expected.pop('.transactions', None)
+        if any(row['path'] == '.transactions' for row in domain['inventory']):
+            is_before = False
+    inventory, _, errors = m._tree(store)
+    if errors or inventory != sorted(expected.values(), key=lambda row: row['path']):
+        raise ValueError('recovery complete physical store layout differs')
+    for row in inventory:
+        path = store if row['path'] == '.' else store / row['path']
+        if row['kind'] == 'directory':
+            directory(path)
+        elif row['kind'] == 'file':
+            if c._sha(file(path)) != row['sha256']:
+                raise ValueError('recovery physical store changed during acquisition')
+        else:
+            raise ValueError('unsupported recovery node')
+    surfaces = []
+    after_surfaces = dict(evidence['expected_after']['context_surfaces'])
+    for key, before in sorted(contexts.items()):
+        path, actual = root / key, file(root / key)
+        if path not in changes and actual != before:
+            raise ValueError('unrelated recovery context changed')
+        if (None if actual is None else c._sha(actual)) not in (
+                None if before is None else c._sha(before), after_surfaces[key]):
+            raise ValueError('recovery context differs from approved sides')
+        surfaces.append([key, None if actual is None else c._sha(actual)])
+    if kind == 'prejournal' and not is_before:
+        raise ValueError('prejournal recovery requires complete unchanged beforestate')
+    if kind == 'clean' and not (is_before or is_after):
+        raise ValueError('no-journal recovery requires complete exact before or afterstate')
+    if ('domains/' + name + '/committed.json' in dict(state.closure[3])
+            and (kind != 'clean' or not is_after)):
+        raise ValueError('retained completion requires clean exact afterstate')
+    pins()
+    return _RecoveryWorld(kind, inventory, surfaces, tuple(sorted(observations.items())),
+                          tuple(sorted(metadata.items())), tuple(effective), is_before, is_after)
+
+
+def _recovery_whole_world(*, original_raw, approved, home, state, pins):
+    """Checked mixed physical acquisition + closed logical original comparison.
+
+    Every planner query repeats actual selected IO; all source IO remains real.
+    The selected physical helper consumes actual mixed bytes, not the projection.
+    """
+    first = _recovery_selected_world(state=state, pins=pins)
+    name = state.selected
+    domain = state.plan['destinations'][name]
+    store, root = Path(domain['store']), Path(domain['root'])
+    files, contexts = _baseline_bytes(state.plan, name, state.baselines[name])
+    def check():
+        current = _recovery_selected_world(state=state, pins=pins)
+        if current != first:
+            raise ValueError('selected recovery world changed between queries')
+    def tree(path):
+        check()
+        if path == store:
+            return list(domain['inventory']), dict(files), []
+        if path == store / '.transactions':
+            existed = any(row['path'] == '.transactions' for row in domain['inventory'])
+            return [dict(path='.', kind='directory' if existed else 'absent')], {}, []
+        return m._tree(path)
+    def context(path, key):
+        check()
+        if path == root:
+            if key not in contexts:
+                raise ValueError('unapproved recovery context query')
+            return contexts[key]
+        target = path / key
+        import session_learning_user_store_coordinator as c
+        try:
+            return c._read(target, c.PLAN_BYTES)
+        except FileNotFoundError:
+            c._path(target)
+            return None
+    transition = dict(schema_version=1, kind='committed-prefix-v1',
+                      completed=list(state.completed), baselines=state.baselines)
+    m._validate_transition_world(original_raw, approved, transition, home_dir=home,
+        _tree_reader=tree, _context_reader=context, _active_domain=None)
+    _physical_transition_world(state.plan, approved, transition, _canonical_tree_reader=None,
+                              _selected_world=(store, first.inventory, first.surfaces))
+    for completed in state.completed:
+        if completed in state.evidence:
+            _domain_poststate_body(plan=state.plan, approved=approved, destination=completed,
+                evidence=state.evidence[completed], baselines=state.baselines)
+    check()
+    return first
+
+
 class _StoreProgressUnconfirmed(ValueError):
-    def __init__(self, outcomes, published):
+    def __init__(self, outcomes, published, recovered=()):
         super().__init__('store progress unconfirmed; earlier outcomes retained; '
             'completed writing stores remain published; '
             'private partial state preserved; completed stores: ' +
             ', '.join(row['destination'] for row in outcomes) +
-            '; canonical cleanup observed: ' + ', '.join(published))
+            '; canonical cleanup observed: ' + ', '.join(published) +
+            '; recovered exact prior publication observed: ' + ', '.join(recovered))
         self.completed_outcomes = copy.deepcopy(outcomes)
         self.canonical_publications = tuple(published)
+        self.recovered_publications = tuple(recovered)
 
 
 def _coordinate_stores(*, original_raw, approved_plan_file_sha256, home_dir,
@@ -874,11 +1077,36 @@ def _coordinate_stores(*, original_raw, approved_plan_file_sha256, home_dir,
         if not jobpath.exists():
             c.prepare_job(plan_file=plan_file, approved_plan_file_sha256=approved,
                           authorization_file=authorization_file, home_dir=home)
-    outcomes, published = [], []
+    outcomes, published, recovered = [], [], []
     private_attempted = False
+    def outcome(state, name):
+        row = c._bounded_json(state.closure[0], c.JOB_BYTES)['domains'][name]
+        value = state.evidence.get(name)
+        return dict(status='published-recorded' if value else 'verified-no-write',
+            destination=name, import_id=_marker(state.plan, approved, name)['import_id'],
+            transaction_id=None if value is None else value['transaction_id'],
+            prepared_sha256=row['prepared_sha256'], committed_sha256=row['committed_sha256'])
+
     try:
         with c._ownership(c._base(home)):
+            recovered_successor = None
+            if action == 'resume':
+                authority = {key: val for key, val in request.items() if key != 'original_raw'}
+                recovery_inputs = c._revalidate_store_recovery_authority(**authority)
+                recovery = c._acquire_store_recovery(home_dir=home, job_id=job_id)
+                if original_raw != recovery_inputs.original_raw or recovery.closure[:3] != (
+                        recovery_inputs.job_raw, original_raw, recovery_inputs.authorization_raw):
+                    raise ValueError('fresh store recovery authority changed')
+                if recovery.selected is not None:
+                    outcomes.extend(outcome(recovery, name) for name in recovery.completed)
+                    private_attempted = True
+                    recovered_successor = c._resume_selected_store(request=request, inputs=recovery_inputs,
+                        state=recovery, published=published, recovered=recovered)
             initial = _observe_store_progress(**request)
+            if recovered_successor is not None and (initial.inputs, initial.state.closure,
+                    initial.state.physical) != recovered_successor:
+                raise ValueError('recovery successor changed across selected owner exit')
+            outcomes.clear()
             originals = copy.deepcopy(initial.state.baselines)
             original_job = copy.deepcopy(initial.state.original_job)
             expected = (initial.inputs, initial.state.closure, initial.state.physical)
@@ -891,14 +1119,6 @@ def _coordinate_stores(*, original_raw, approved_plan_file_sha256, home_dir,
                     raise ValueError('whole invocation frozen originals changed')
                 c._evidence_equal(current.state.original_job, original_job, 'whole invocation original J0')
                 return current
-
-            def outcome(state, name):
-                row = c._bounded_json(state.closure[0], c.JOB_BYTES)['domains'][name]
-                value = state.evidence.get(name)
-                return dict(status='published-recorded' if value else 'verified-no-write',
-                    destination=name, import_id=_marker(state.plan, approved, name)['import_id'],
-                    transaction_id=None if value is None else value['transaction_id'],
-                    prepared_sha256=row['prepared_sha256'], committed_sha256=row['committed_sha256'])
 
             outcomes.extend(outcome(initial.state, name) for name in initial.completed)
             while len(outcomes) < len(original_job['domain_order']):
@@ -954,7 +1174,7 @@ def _coordinate_stores(*, original_raw, approved_plan_file_sha256, home_dir,
         return dict(status='stores-complete-finalization-pending', outcomes=outcomes)
     except Exception as exc:
         if private_attempted or published or outcomes:
-            raise _StoreProgressUnconfirmed(outcomes, published) from exc
+            raise _StoreProgressUnconfirmed(outcomes, published, recovered) from exc
         raise
 
 
@@ -1054,7 +1274,7 @@ def _verify_active_journal(*, original_raw, approved_plan_file_sha256, home_dir,
 
 
 def _active_journal_body(*, plan, evidence, baselines, load_blob, destination,
-                         active_transaction, approved, completed, pins):
+                         active_transaction, approved, completed, pins, _target_identities=None):
     """Actual journal/backup/candidate/topology algorithm shared by fixed gates."""
     import session_learning_user_store_coordinator as c
     domain = plan['destinations'][destination]
@@ -1085,6 +1305,8 @@ def _active_journal_body(*, plan, evidence, baselines, load_blob, destination,
         for row in evidence['expected_before']['journal']['target_identities']:
             identity = None if row['device'] is None else (row['device'], row['inode'])
             identities.append((root / row['relative_to_confinement'], identity))
+        if _target_identities is not None:
+            identities = _target_identities
         if active.changes != tuple(effective) or active.target_identities != tuple(identities):
             raise ValueError('active effective candidates or pre-replacement identities differ')
         # Inodes in the descriptor are PRE replacement; comparing them with the

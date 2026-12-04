@@ -282,7 +282,7 @@ def _project_configuration(raw):
         raise ValueError('invalid project configuration executable')
 
 
-def _destination(root, store, *, _tree_reader=None):
+def _destination(root, store, *, _tree_reader=None, _context_reader=None):
     _absolute(store.parent)
     inventory, blobs, errors = (_tree if _tree_reader is None else _tree_reader)(store)
     for entry in inventory:
@@ -343,7 +343,10 @@ def _destination(root, store, *, _tree_reader=None):
     context = []
     for name in sorted(surfaces):
         path = root / name
-        if path.exists() or path.is_symlink():
+        if _context_reader is not None:
+            raw = _context_reader(root, name)
+            context.append([name, None if raw is None else hashlib.sha256(raw).hexdigest()])
+        elif path.exists() or path.is_symlink():
             context.append([name, hashlib.sha256(_read(_absolute(path))).hexdigest()])
         else:
             context.append([name, None])
@@ -907,7 +910,8 @@ def build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED):
                        source_project_roots=source_project_roots, _tree_reader=_tree)
 
 
-def _build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED, _tree_reader):
+def _build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED, _tree_reader,
+                _context_reader=None):
     """One planner; only private active validation binds a verified acquisition."""
     projects = _project_roots({} if project_roots is None else project_roots)
     origins = _source_project_roots({} if source_project_roots is _OMITTED else source_project_roots)
@@ -925,10 +929,11 @@ def _build_plan(*, home_dir, project_roots=None, source_project_roots=_OMITTED, 
             if child.name not in {'projects', 'user'}:
                 blockers.append('unknown learning layout')
     destinations = {}
-    destinations['user'], _ = _destination(home, learning / 'user', _tree_reader=_tree_reader)
+    destinations['user'], _ = _destination(home, learning / 'user', _tree_reader=_tree_reader,
+                                              _context_reader=_context_reader)
     for name, root in projects.items():
         destinations[name], _ = _destination(Path(root), Path(root) / '.session-learning',
-                                            _tree_reader=_tree_reader)
+                                            _tree_reader=_tree_reader, _context_reader=_context_reader)
     if len({d['store'] for d in destinations.values()}) != len(destinations):
         raise ValueError('destination aliases')
     records, receipts, staged_drafts, handoffs = [], [], [], {}
@@ -1377,7 +1382,7 @@ def _validate_transition(original_raw, approved_plan_file_sha256, transition, *,
 
 
 def _validate_transition_world(original_raw, approved_plan_file_sha256, transition, *,
-                               home_dir, _tree_reader, _active_domain):
+                               home_dir, _tree_reader, _active_domain, _context_reader=None):
     """Shared C2 protocol, original review and exact whole-world comparison."""
     from session_learning_user_store_import import _baseline_bytes, _digest, _prepare_domain
     try:
@@ -1416,7 +1421,8 @@ def _validate_transition_world(original_raw, approved_plan_file_sha256, transiti
         contexts = {name: view[1] for name, view in views.items()}
         fresh = (_fresh_plan(plan, home_dir) if _tree_reader is None else
                  _build_plan(home_dir=home_dir, project_roots=plan['project_roots'],
-                     source_project_roots=plan['source_project_roots'], _tree_reader=_tree_reader))
+                     source_project_roots=plan['source_project_roots'], _tree_reader=_tree_reader,
+                     _context_reader=_context_reader))
         # Sources and their historical pins always come from fresh real IO.
         # Review uses original retained bytes, never today's newly imported IDs.
         review = _validate_original_review(plan, fresh, baseline_files=files, baseline_context=contexts)

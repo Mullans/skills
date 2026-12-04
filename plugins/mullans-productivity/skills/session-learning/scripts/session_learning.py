@@ -1468,6 +1468,30 @@ def _apply_file_transaction(
     return sorted(normalized, key=lambda item: str(item))
 
 
+def _rollback_owned_file_transaction(*, checked):
+    """Selected-only executor; its owning migration preflights the entire world.
+
+    Recheck before the FIRST effect. Keep all metadata until exact restored world
+    proof succeeds. No scan, missing-journal inference or ordinary recovery call.
+    Failures retain remaining evidence and propagate their actual cause.
+    """
+    checked.recheck()
+    for target, original in reversed(checked.originals):
+        actual = target.read_bytes() if target.exists() else None
+        if actual == original:
+            continue
+        if original is None:
+            target.unlink()
+        else:
+            _atomic_write_bytes(target, original)
+    checked.restored()
+    for name in checked.metadata:
+        (checked.transaction_dir / name).unlink()
+    checked.transaction_dir.rmdir()
+    if not checked.retain_parent:
+        checked.transaction_dir.parent.rmdir()
+
+
 def recover_transactions(
     root: str | os.PathLike[str], *, transaction_store: Path | None = None
 ) -> int:

@@ -1569,7 +1569,7 @@ def _acquire_next_store_preparation(*, home_dir, job_id):
     return _acquire_writing_store_prefix(home_dir=home_dir, job_id=job_id, prepared=True)
 
 
-def _acquire_writing_store_prefix(*, home_dir, job_id, prepared, progress=False):
+def _acquire_writing_store_prefix(*, home_dir, job_id, prepared, progress=False, recovery=False):
     backend._digest(job_id)
     home = _path(home_dir)
     jobpath = _base(home) / 'jobs' / job_id
@@ -1605,9 +1605,26 @@ def _acquire_writing_store_prefix(*, home_dir, job_id, prepared, progress=False)
     m._shape(summary, JOB_FIELDS, 'completed prefix job')
     approved = backend._digest(summary['approved_plan_file_sha256'])
     auth = _authorization(authraw, approved, home, job_id, 'apply')
+    if recovery:
+        if type(summary['domains']) is not dict:
+            raise ValueError('recovery domains mapping required')
+        prepared = any(type(row) is dict and row.get('state') == 'prepared'
+                       for row in summary['domains'].values())
     state = _derive_writing_store_prefix(summary_raw=summary_raw, original_plan_raw=rawplan,
         authorization_raw=authraw, original_plan_path=auth['original_plan_path'],
         home=home, job_id=job_id, load_file=read, prepared=prepared, progress=progress)
+    completion = None
+    if recovery and state.selected is not None:
+        name = 'domains/' + state.selected + '/committed.json'
+        if (jobpath / name).exists():
+            completion = read(name)
+            raw = dict(state.closure[3])['domains/' + state.selected + '/prepared.json']
+            expected = _prefix_completion(raw, state.plan, state.original_job,
+                state.evidence[state.selected], state.baselines, state.completed)
+            if completion != m.engine._json_bytes(expected):
+                raise ValueError('selected recovery completion exact raw bytes differ')
+            files = dict(state.closure[3], **{name: completion})
+            state = state._replace(closure=(*state.closure[:3], tuple(sorted(files.items()))))
     if state.evidence:
         _close_private_domain_tree(home, job_id, state.blobs, tuple(state.evidence))
         directory(jobpath / 'blobs')
@@ -1619,7 +1636,7 @@ def _acquire_writing_store_prefix(*, home_dir, job_id, prepared, progress=False)
     for name in state.evidence:
         path = jobpath / 'domains' / name
         directory(path)
-        _private_directory(path, ('prepared.json',) if name == state.selected
+        _private_directory(path, ('prepared.json',) if name == state.selected and completion is None
                            else ('prepared.json', 'committed.json'))
     ready, readyraw = _ready(home)
     _evidence_equal(ready, state.original_job['initial_ready'], 'unchanged initial readiness')
@@ -1686,6 +1703,35 @@ def _check_completed_store_bindings(plan, job, baselines, paths, completed, evid
         if not mode & 0o444 or not mode & 0o111 or _identity(path) != pair:
             raise ValueError('original or owned prefix anchor changed or unreadable')
     return union
+
+
+def _acquire_store_recovery(*, home_dir, job_id):
+    """Fixed recovery closure; no relaxation of existing finite/clean readers."""
+    return _acquire_writing_store_prefix(home_dir=home_dir, job_id=job_id,
+        prepared=False, progress=True, recovery=True)
+
+
+def _read_store_recovery_inputs(*, home_dir, job_id):
+    return _acquire_store_recovery(home_dir=home_dir, job_id=job_id).closure
+
+
+def _revalidate_store_recovery_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                       authorization_file, action):
+    if type(action) is not str or action != 'resume':
+        raise ValueError('explicit migration resume action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_store_recovery_inputs)
+
+
+def _revalidate_store_recording_authority(*, home_dir, job_id, approved_plan_file_sha256,
+                                        authorization_file, action):
+    """Fixed missing-summary closure used only by the live completion body."""
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward completion recording action required')
+    return _authority_inputs(home_dir=home_dir, job_id=job_id,
+        approved_plan_file_sha256=approved_plan_file_sha256,
+        authorization_file=authorization_file, action=action, reader=_read_store_recovery_inputs)
 
 
 def _acquire_store_progress(*, home_dir, job_id):
@@ -2985,6 +3031,8 @@ def _held_store_completion(*, request, destination, observed, coordinated, compl
             acquire = _acquire_store_progress_preparation if phase == 'prepared' else _acquire_store_progress
             revalidate = (_revalidate_store_progress_preparation_authority if phase == 'prepared'
                           else _revalidate_store_progress_authority)
+        if phase == 'recording':
+            acquire, revalidate = _acquire_store_recovery, _revalidate_store_recording_authority
         current_inputs = revalidate(**authority)
         if current_inputs != inputs._replace(job_raw=expected_summary):
             raise ValueError('next project invocation authority or summary changed')
@@ -3118,63 +3166,324 @@ def _held_store_completion(*, request, destination, observed, coordinated, compl
             evidence[destination], phase = value, 'prepared'
             same()
             prewrite()
-            needs_clean_proof, clean_proven = False, False
-
-            def active(transaction):
-                nonlocal needs_clean_proof, clean_proven
-                needs_clean_proof, clean_proven = True, False
-                same()
+            def active_check(transaction):
                 validate_active = (m._validate_store_progress_active_transition if coordinated
                                    else m._validate_next_store_active_transition)
                 validate_active(original_raw, approved,
                     **{key: val for key, val in request.items() if key not in
                        {'original_raw', 'approved_plan_file_sha256'}},
                     destination=destination, active_transaction=transaction)
-                same()
-                # Repeat real acquisition before leaving the rollback
-                # boundary, not merely private RAW after the body proof.
-                validate_active(original_raw, approved,
-                    **{key: val for key, val in request.items() if key not in
-                       {'original_raw', 'approved_plan_file_sha256'}},
-                    destination=destination, active_transaction=transaction)
-                same()
 
-            def after_cleanup():
-                nonlocal needs_clean_proof, clean_proven
-                needs_clean_proof, clean_proven = True, False
-                same()
-                backend._writing_prefix_clean(original_raw=original_raw, approved=approved,
-                    home=home, plan=plan, baselines=baselines, completed=(*names, destination),
-                    evidence=evidence, pins=pins)
-                same()
-                clean_proven = True
+            def set_completed():
+                nonlocal phase
+                phase = 'completed'
 
-            yield _HeldProjectPrearm(raw, tuple(sorted(prepared['changes'].items())), prewrite, active, after_cleanup)
-            if not clean_proven:
-                if needs_clean_proof:
-                    raise ValueError('next project completion requires successful cleanup proof')
-                prewrite()
-                raise ValueError('next project completion requires publication and cleanup proof')
-            after_cleanup()
-            committed = m.engine._json_bytes(_prefix_completion(raw, plan, job, value, baselines, names))
-            completed_summary = copy.deepcopy(summary)
-            completed_summary['sequence'] += 1
-            completed_summary['domains'][destination].update(state='committed', committed_sha256=_sha(committed))
-            completed_raw = m.engine._json_bytes(completed_summary)
-            prospective.update({'job.json': completed_raw,
-                'domains/' + destination + '/committed.json': committed})
-            validate_files = _validate_store_progress_file_map if coordinated else _validate_completed_prefix_file_map
-            validate_files(prospective, original_plan_raw=original_raw,
-                original_plan_path=inputs.original_plan_path, home_dir=home, job_id=job_id)
-            after_cleanup()
-            _exclusive(project_dir / 'committed.json', committed)
-            record_file(project_dir / 'committed.json', committed)
-            replace_summary(completed_raw, 'completing')
-            phase = 'completed'
-            after_cleanup()  # Exact complete readback and fresh whole world.
-            after_cleanup()  # True normal terminal proof under the same FD.
+            def set_recording():
+                nonlocal phase
+                phase = 'recording'
+
+            with _held_store_finish(raw=raw, changes=prepared['changes'],
+                    original_raw=original_raw, approved=approved, home=home, plan=plan,
+                    job=job, baselines=baselines, names=names, destination=destination,
+                    evidence=evidence, same=same, pins=pins, prewrite=prewrite,
+                    active_check=active_check, summary=summary, prospective=prospective,
+                    inputs=inputs, job_id=job_id, project_dir=project_dir,
+                    record_file=record_file, replace_summary=replace_summary,
+                    set_completed=set_completed, set_recording=set_recording,
+                    coordinated=coordinated) as held:
+                yield held
         completed_result.append((inputs._replace(job_raw=expected_summary),
             (expected_summary, *prefix.closure[1:3], tuple(sorted(expected_files.items()))),
             tuple(sorted(expected_physical.items()))))
     finally:
         alive = False
+
+class _CheckedSelectedRollback(NamedTuple):
+    originals: tuple
+    metadata: tuple
+    transaction_dir: Path
+    retain_parent: bool
+    recheck: Callable[[], None]
+    restored: Callable[[], None]
+
+
+def _resume_selected_store(*, request, inputs, state, published, recovered):
+    """Adopt only an independently verified retained next-store preparation.
+
+    Called by the locator-only coordinator under its actual private owner. No
+    scaffold creator, baseline recapture or new preparation/UUID is permitted.
+    The actual selected canonical descriptor stays live through terminal proof.
+    """
+    home, job_id = _path(request['home_dir']), request['job_id']
+    original_raw, approved = request['original_raw'], request['approved_plan_file_sha256']
+    authority = {key: val for key, val in request.items() if key != 'original_raw'}
+    if request['action'] != 'resume' or state.selected is None:
+        raise ValueError('retained selected migration resume required')
+    plan, job, baselines = state.plan, state.original_job, state.baselines
+    names, destination = state.completed, state.selected
+    value = state.evidence[destination]
+    evidence = state.evidence
+    root = Path(value['confinement'])
+    store = Path(plan['destinations'][destination]['store'])
+    jobpath = _base(home) / 'jobs' / job_id
+    project_dir = jobpath / 'domains' / destination
+    raw = dict(state.closure[3])['domains/' + destination + '/prepared.json']
+    expected_files, expected_physical = dict(state.closure[3]), dict(state.physical)
+    expected_summary = state.closure[0]
+    phase, alive, descriptor = 'prepared', True, None
+    paths = _locations(plan, home, approved, _path(inputs.original_plan_path),
+                       _path(inputs.authorization_file))
+    # The canonical inventory cannot see atomic-writer remnants adjacent to
+    # out-of-store context. Only inspect those namespaces, never project contents.
+    context_temp_names = {}
+    domain = plan['destinations'][destination]
+    for name, _ in domain['context_surfaces']:
+        target = Path(domain['root']) / name
+        if not target.is_relative_to(store):
+            context_temp_names.setdefault(target.parent, set()).add('.' + target.name + '.')
+
+    def pins():
+        if not alive:
+            raise ValueError('recovery owner expired')
+        _check_completed_store_bindings(plan, job, baselines, paths,
+                                        (*names, destination), evidence)
+        for parent, prefixes in context_temp_names.items():
+            _path(parent)
+            try:
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if entry.name.endswith('.tmp') and any(
+                                entry.name.startswith(prefix) for prefix in prefixes):
+                            raise ValueError('recovery context atomic temporary requires maintenance')
+            except FileNotFoundError:
+                # An absent context parent supplies no adjacent namespace.
+                _path(parent)
+        binding = value['lock_binding']
+        if _identity(root) != (binding['device'], binding['inode']):
+            raise ValueError('recovery selected lock root changed')
+        if descriptor is not None:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISDIR(info.st_mode)
+                    or (info.st_dev, info.st_ino) != (binding['device'], binding['inode'])):
+                raise ValueError('actual held recovery descriptor differs from saved root')
+
+    def same():
+        pins()
+        current_inputs = _revalidate_store_recovery_authority(**authority)
+        current = _acquire_store_recovery(home_dir=home, job_id=job_id)
+        if (current_inputs != inputs._replace(job_raw=expected_summary)
+                or current.closure != (expected_summary, *state.closure[1:3], tuple(sorted(expected_files.items())))
+                or dict(current.physical) != expected_physical):
+            raise ValueError('recovery invocation authority/raw/physical closure changed')
+        _evidence_equal(current.original_job, job, 'recovery original J0')
+        if current.baselines != baselines:
+            raise ValueError('recovery immutable originals changed')
+        if phase == 'completed' and current.selected is not None:
+            raise ValueError('recovery completion readback is not clean')
+        pins()
+
+    def world():
+        same()
+        result = backend._recovery_whole_world(original_raw=original_raw,
+            approved=approved, home=home, state=state, pins=pins)
+        same()
+        return result
+
+    def record_file(path, content):
+        actual, info = _read_checked(path, _EVIDENCE_BYTES, private=True)
+        if actual != content:
+            raise ValueError('recovery completion exact readback differs')
+        expected_physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        expected_files[path.relative_to(jobpath).as_posix()] = content
+
+    def replace_summary(content, suffix):
+        nonlocal expected_summary
+        temporary = jobpath / ('.job.json.' + suffix)
+        _exclusive(temporary, content)
+        actual, info = _read_checked(temporary, JOB_BYTES, private=True)
+        if actual != content:
+            raise ValueError('recovery summary exact readback differs')
+        os.replace(temporary, jobpath / 'job.json')
+        _fsync_directory(jobpath)
+        expected_summary = content
+        expected_files['job.json'] = content
+        expected_physical[str(jobpath / 'job.json')] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+
+    def set_completed():
+        nonlocal phase
+        phase = 'completed'
+
+    pins()
+    if os.name == 'nt':
+        raise OSError('checked recovery directory-FD locking unsupported on Windows')
+    try:
+        with m.engine._posix_writer_lock(root, time.monotonic() + m.engine.WRITER_LOCK_TIMEOUT_SECONDS) as fd:
+            descriptor = fd
+            pins()
+            observed = world()
+            if observed.kind != 'clean':
+                def recheck():
+                    if world() != observed:
+                        raise ValueError('selected transaction changed before rollback')
+                def restored():
+                    current = world()
+                    targets = {str(path) for path, _ in observed.originals}
+                    retained = lambda value: tuple((path, identity) for path, identity
+                        in value.observations if path not in targets)
+                    if retained(current) != retained(observed):
+                        raise ValueError('selected metadata or untouched physical inputs changed during rollback')
+                    if not current.before:
+                        raise ValueError('selected rollback did not restore whole original beforestate')
+                    errors = m.engine._validate_store_snapshot(
+                        Path(plan['destinations'][destination]['root']), store=store,
+                        authority='local' if destination == 'user' else 'project', home_dir=home)
+                    if errors:
+                        raise ValueError('actual restored canonical graph invalid: ' + '; '.join(errors))
+                    if world() != current:
+                        raise ValueError('restored world changed during actual graph validation')
+                checked = _CheckedSelectedRollback(observed.originals,
+                    tuple(key for key, _ in observed.metadata),
+                    store / '.transactions' / value['transaction_id'],
+                    any(row['path'] == '.transactions' for row in plan['destinations'][destination]['inventory']),
+                    recheck, restored)
+                m.engine._rollback_owned_file_transaction(checked=checked)
+                observed = world()
+                if not observed.before or observed.kind != 'clean':
+                    raise ValueError('selected metadata cleanup did not leave exact beforestate')
+
+            # New invocation target identities bind actual retry IO; immutable
+            # preparation still binds ORIGINAL bytes, journal, UUID and backups.
+            identities, target_observations = [], []
+            changes = backend._prepare_domain(plan, approved, destination,
+                                              baseline=baselines[destination])['changes']
+            for path, after in sorted(changes.items()):
+                try:
+                    before, info = _read_checked(path, PLAN_BYTES)
+                except FileNotFoundError:
+                    before, info = None, None
+                identity = None if info is None else (info.st_dev, info.st_ino)
+                target_observations.append((path, before, None if info is None else
+                    (info.st_dev, info.st_ino, info.st_mode)))
+                if before != after:
+                    identities.append((path, identity))
+
+            def prewrite():
+                if not world().before:
+                    raise ValueError('recovery retry requires exact beforestate')
+                backend._writing_prefix_prewrite(original_raw=original_raw, approved=approved,
+                    home=home, plan=plan, baselines=baselines, completed=names,
+                    evidence=evidence, destination=destination,
+                    project_owned=value['owned_directories'], pins=pins)
+                for path, expected, identity in target_observations:
+                    try:
+                        actual, info = _read_checked(path, PLAN_BYTES)
+                    except FileNotFoundError:
+                        actual, info = None, None
+                    if actual != expected or (None if info is None else
+                            (info.st_dev, info.st_ino, info.st_mode)) != identity:
+                        raise ValueError('fresh recovery retry target identity or bytes changed')
+                same()
+
+            def active_check(transaction):
+                current = world()
+                if current.kind != 'journal' or not current.after:
+                    raise ValueError('recovery forward callback requires full afterstate and own journal')
+                backend._active_journal_body(plan=plan, evidence=value, baselines=baselines,
+                    load_blob=lambda reference: state.blobs[_blob_reference(reference)],
+                    destination=destination, active_transaction=transaction, approved=approved,
+                    completed=list((*names, destination)), pins=pins, _target_identities=identities)
+
+            with _held_store_finish(raw=raw, changes=changes, original_raw=original_raw,
+                    approved=approved, home=home, plan=plan, job=job, baselines=baselines,
+                    names=names, destination=destination, evidence=evidence, same=same,
+                    pins=pins, prewrite=prewrite, active_check=active_check,
+                    summary=_bounded_json(expected_summary, JOB_BYTES), prospective=expected_files,
+                    inputs=inputs, job_id=job_id, project_dir=project_dir, record_file=record_file,
+                    replace_summary=replace_summary, set_completed=set_completed,
+                    set_recording=lambda: None, coordinated=True) as held:
+                if observed.after:
+                    recovered.append(destination)  # Observed prior publication, NOT core cleanup here.
+                else:
+                    held.prewrite()
+                    def validate(transaction):
+                        held.active(transaction)
+                        return []
+                    m.engine._apply_guarded_file_transaction(root, dict(held.changes),
+                        transaction_store=store, transaction_id=value['transaction_id'], active_validator=validate)
+                    published.append(destination)  # FIRST operation after actual canonical cleanup.
+                held.after_cleanup()
+            # Shared completion performed fresh clean proof while same FD live.
+            same()
+            backend._writing_prefix_clean(original_raw=original_raw, approved=approved,
+                home=home, plan=plan, baselines=baselines, completed=(*names, destination),
+                evidence=evidence, pins=pins)
+            same()
+        return (inputs._replace(job_raw=expected_summary),
+            (expected_summary, *state.closure[1:3], tuple(sorted(expected_files.items()))),
+            tuple(sorted(expected_physical.items())))
+    finally:
+        alive = False
+
+
+@contextmanager
+def _held_store_finish(*, raw, changes, original_raw, approved, home, plan, job,
+        baselines, names, destination, evidence, same, pins, prewrite, active_check,
+        summary, prospective, inputs, job_id, project_dir, record_file,
+        replace_summary, set_completed, set_recording, coordinated):
+    """Shared held forward callbacks, clean proof and missing completion IO."""
+    import copy
+    needs_clean_proof, clean_proven = False, False
+
+    def active(transaction):
+        nonlocal needs_clean_proof, clean_proven
+        needs_clean_proof, clean_proven = True, False
+        same()
+        active_check(transaction)
+        same()
+        active_check(transaction)
+        same()
+
+    def after_cleanup():
+        nonlocal needs_clean_proof, clean_proven
+        needs_clean_proof, clean_proven = True, False
+        same()
+        backend._writing_prefix_clean(original_raw=original_raw, approved=approved,
+            home=home, plan=plan, baselines=baselines, completed=(*names, destination),
+            evidence=evidence, pins=pins)
+        same()
+        clean_proven = True
+
+    yield _HeldProjectPrearm(raw, tuple(sorted(changes.items())), prewrite, active, after_cleanup)
+    if not clean_proven:
+        if needs_clean_proof:
+            raise ValueError('next project completion requires successful cleanup proof')
+        prewrite()
+        raise ValueError('next project completion requires publication and cleanup proof')
+    after_cleanup()
+    value = evidence[destination]
+    committed = m.engine._json_bytes(_prefix_completion(raw, plan, job, value, baselines, names))
+    completed_summary = copy.deepcopy(summary)
+    completed_summary['sequence'] += 1
+    completed_summary['domains'][destination].update(state='committed', committed_sha256=_sha(committed))
+    completed_raw = m.engine._json_bytes(completed_summary)
+    receipt_name = 'domains/' + destination + '/committed.json'
+    existing = prospective.get(receipt_name)
+    prospective = dict(prospective, **{'job.json': completed_raw, receipt_name: committed})
+    validate_files = _validate_store_progress_file_map if coordinated else _validate_completed_prefix_file_map
+    validate_files(prospective, original_plan_raw=original_raw,
+        original_plan_path=inputs.original_plan_path, home_dir=home, job_id=job_id)
+    after_cleanup()
+    if existing is None:
+        _exclusive(project_dir / 'committed.json', committed)
+        record_file(project_dir / 'committed.json', committed)
+        set_recording()
+        # Recording/readback may have exposed source or authority drift. Never
+        # overwrite a substituted valid prefix with a stale summary afterwards.
+        after_cleanup()
+    else:
+        _evidence_equal(_bounded_json(existing, _EVIDENCE_BYTES),
+                        _bounded_json(committed, _EVIDENCE_BYTES), 'retained selected completion')
+    replace_summary(completed_raw, 'completing')
+    set_completed()
+    after_cleanup()
+    after_cleanup()
