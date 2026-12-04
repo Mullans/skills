@@ -1,8 +1,9 @@
-"""Private single-domain import adapter. Not a migration coordinator or CLI.
+"""Private import adapter and locator-only reviewed migration controller.
 
-The caller supplies external approval of exact private plan-file bytes. This
-module does not establish human consent, fence legacy binaries, publish ready,
-copy old receipts, or own multi-domain recovery/rollback bookkeeping.
+The caller supplies external approval of exact private plan-file bytes. The
+ordinary adapter remains stores-only; the explicit private whole-job entry owns
+history and readiness finalization. No CLI, implicit consent, legacy fencing,
+old receipt copying or whole-job compensating rollback is provided here.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import NamedTuple, TYPE_CHECKING
+from typing import Callable, NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from session_learning_user_store_coordinator import _AuthorityInputs, _CompletedStorePrefix
@@ -559,9 +560,13 @@ def _physical_transition_world(plan, approved, transition, *, _canonical_tree_re
         stores.add(str(store))
     # Exactly declared retained inputs already inspected by C2's fresh planner,
     # not arbitrary checkouts under home or every source-project mapping.
-    retained = {link['canonical_domain']['store'] for link in plan['historical_links']
-                if 'canonical_domain' in link} - stores
-    for name in sorted(retained):
+    retained, source_pins = c._historical_location_claims(plan, Path(plan['home']))
+    for path, expected in source_pins.items():
+        if c._identity(path) != expected:
+            raise ValueError('historical source directory identity changed')
+    # Source files already passed the real descriptor inventory above. Their
+    # staging layout is not a destination schema or projection context.
+    for name in sorted(str(path) for path in retained if str(path) not in stores):
         store = c._path(name)
         domain, _ = m._destination(store.parent, store)
         if domain['blockers']:
@@ -1078,7 +1083,843 @@ def _coordinate_stores(*, original_raw, approved_plan_file_sha256, home_dir,
             c.prepare_job(plan_file=plan_file, approved_plan_file_sha256=approved,
                           authorization_file=authorization_file, home_dir=home)
     outcomes, published, recovered = [], [], []
-    private_attempted = False
+    effects = {'private_attempted': False}
+    try:
+        with c._ownership(c._base(home)):
+            _coordinate_stores_held(request=request, outcomes=outcomes,
+                published=published, recovered=recovered, effects=effects)
+        return dict(status='stores-complete-finalization-pending', outcomes=outcomes)
+    except Exception as exc:
+        if effects['private_attempted'] or published or outcomes:
+            raise _StoreProgressUnconfirmed(outcomes, published, recovered) from exc
+        raise
+
+
+def _observe_ready_finalization(**request):
+    """Fresh separate authority/physical and real whole-world acquisitions."""
+    import session_learning_user_store_coordinator as c
+    authority = {key: value for key, value in request.items() if key != 'original_raw'}
+    inputs = c._revalidate_ready_finalization_authority(**authority)
+    state = c._acquire_ready_finalization(home_dir=request['home_dir'], job_id=request['job_id'])
+    prefix = 'jobs/' + request['job_id'] + '/'
+    files = dict(state.files)
+    if (request['original_raw'] != inputs.original_raw or tuple(files[prefix + name]
+            for name in ('job.json', 'approved-plan.json', 'authorization.json')) !=
+            (inputs.job_raw, inputs.original_raw, inputs.authorization_raw)):
+        raise ValueError('fresh finalization authority changed')
+    home = c._path(request['home_dir'])
+    paths = c._locations(state.store.plan, home, request['approved_plan_file_sha256'],
+        c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
+    bindings = c._bindings(paths)
+    store = state.store
+    if not store.evidence:
+        c._check_bindings(store.original_job['initial_directory_bindings'], paths)
+        validation = m.validate_plan(store.plan, home_dir=home)
+        if not validation['complete']:
+            raise ValueError('pristine original review incomplete')
+        baselines = {name: _capture_baseline(store.plan, name) for name in store.plan['destinations']}
+        for name, baseline in baselines.items():
+            _baseline_bytes(store.plan, name, baseline)
+        store = store._replace(baselines=baselines)
+        state = state._replace(store=store)
+    proof = dict(original_raw=request['original_raw'], approved=request['approved_plan_file_sha256'],
+        home=home, state=store, paths=paths)
+    _completed_store_world_body(**proof)
+    closing_inputs = c._revalidate_ready_finalization_authority(**authority)
+    closing = c._acquire_ready_finalization(home_dir=home, job_id=request['job_id'])
+    if not closing.store.evidence:
+        closing = closing._replace(store=closing.store._replace(baselines=store.baselines))
+    if closing_inputs != inputs or closing != state or c._bindings(paths) != bindings:
+        raise ValueError('finalization authority/raw/physical closure changed')
+    _completed_store_world_body(**proof)
+    terminal_inputs = c._revalidate_ready_finalization_authority(**authority)
+    terminal = c._acquire_ready_finalization(home_dir=home, job_id=request['job_id'])
+    if not terminal.store.evidence:
+        terminal = terminal._replace(store=terminal.store._replace(baselines=store.baselines))
+    if terminal_inputs != inputs or terminal != state or c._bindings(paths) != bindings:
+        raise ValueError('finalization terminal authority/raw/physical closure changed')
+    return inputs, state, bindings
+
+
+def _unready_world_body(*, original_raw, approved, home, state, paths):
+    """Prove the real target/control closure before each projected acquisition.
+
+    Only the fixed proved ready row is removed. Sources, context, receipts and
+    retained domains remain actual IO, including repeated planner queries.
+    """
+    import session_learning_user_store_coordinator as c
+    def target_proof():
+        current = c._acquire_unready_finalization(home_dir=home,
+                                                 job_id=state.store.original_job['job_id'])
+        if current != state:
+            raise ValueError('unready control/target closure changed during world acquisition')
+    _unready_world_checked(original_raw=original_raw, approved=approved, home=home,
+                           state=state, paths=paths, target_proof=target_proof)
+
+
+def _unready_pointer_prewrite_world(*, original_raw, approved, home, state, paths,
+                                   temporary, written, owner):
+    """Only the real live owner's exact pointer temporary; never resume admission."""
+    import session_learning_user_store_coordinator as c
+    def target_proof():
+        owner.require_alive()
+        files, physical = c._unready_finalization_tree(home, state.store.original_job['job_id'])
+        identity = (written.st_dev, written.st_ino, written.st_mode, written.st_nlink)
+        if (files.pop('history/.active.json.activating', None) != state.pointer_raw
+                or physical.pop(str(temporary), None) != identity
+                or files != dict(state.files) or physical != dict(state.physical)
+                or c._ready(home)[0] != state.store.original_job['initial_ready']):
+            raise ValueError('live unready pointer temporary/control/ready closure changed')
+    _unready_world_checked(original_raw=original_raw, approved=approved, home=home,
+                           state=state, paths=paths, target_proof=target_proof)
+
+
+def _unready_world_checked(*, original_raw, approved, home, state, paths, target_proof,
+                            _creator=None):
+    """Shared comparator body; only fixed internal live/closed acquisition callers."""
+    import session_learning_user_store_coordinator as c
+    store = state.store
+    readiness_rows = c._unready_readiness_rows(state)
+    if _creator is None:
+        c._check_completed_store_bindings(store.plan, store.original_job, store.baselines,
+            paths, store.completed, store.evidence, _readiness_rows=readiness_rows)
+    else:
+        _creator.check()
+        readiness_rows = _creator.owned
+    expected_user = store.evidence.get('user', {}).get('expected_after',
+        store.plan['destinations']['user'])['inventory']
+    def tree(root):
+        target_proof()
+        inventory, blobs, errors = m._tree(root)
+        if Path(root) != home / '.agents/learning/user':
+            return inventory, blobs, errors
+        # The closed reader has already proved exact intent, absence/preimage,
+        # raw ready bytes, all snapshot references and the legal summary level.
+        inventory, blobs = list(inventory), dict(blobs)
+        if 'ready.json' in blobs:
+            ready = e._json_bytes(e.USER_STORE_READY)
+            if blobs.pop('ready.json') != ready:
+                raise ValueError('unready published target changed')
+            inventory = [row for row in inventory if row['path'] != 'ready.json']
+        if (readiness_rows is not None and expected_user == [dict(path='.', kind='absent')]
+                and inventory != expected_user):
+            if inventory != [dict(path='.', kind='directory')]:
+                raise ValueError('readiness-only USER root is not exactly empty')
+            inventory = [dict(path='.', kind='absent')]
+        if errors or inventory != expected_user:
+            raise ValueError('unready real complete user afterworld differs')
+        return inventory, blobs, errors
+    store = state.store
+    transition = dict(schema_version=1, kind='committed-prefix-v1',
+                      completed=list(store.completed), baselines=store.baselines)
+    m._validate_transition_world(original_raw, approved, transition, home_dir=home,
+        _tree_reader=tree, _active_domain=None)
+    _physical_transition_world(store.plan, approved, transition, _canonical_tree_reader=tree)
+    if _creator is None:
+        c._check_completed_store_bindings(store.plan, store.original_job, store.baselines,
+            paths, store.completed, store.evidence, _readiness_rows=readiness_rows)
+    else:
+        _creator.check()
+    for name in store.completed:
+        _snapshot(store.plan, name)  # Actual payload graph, also for no-write domains.
+        domain_plan = store.plan['destinations'][name]
+        if name not in store.evidence:
+            actual, _ = m._destination(Path(domain_plan['root']), Path(domain_plan['store']),
+                                        _tree_reader=tree)
+            if actual != domain_plan:
+                raise ValueError('unready unchanged complete domain changed')
+            continue
+        domain_plan = store.plan['destinations'][name]
+        canonical = Path(domain_plan['store'])
+        actual, _ = m._destination(Path(domain_plan['root']), canonical, _tree_reader=tree)
+        after = store.evidence[name]['expected_after']
+        if (actual['inventory'] != after['inventory']
+                or actual['context_surfaces'] != after['context_surfaces']
+                or _revision(actual) != after['domain_revision'] or actual['blockers']):
+            raise ValueError('unready completed domain changed')
+        prepared = _prepare_domain(store.plan, approved, name, baseline=store.baselines[name])
+        marker = canonical / '.import-completions' / (store.evidence[name]['import_id'] + '.json')
+        if c._read(marker, 1048576) != e._json_bytes(prepared['marker']):
+            raise ValueError('unready completed import marker changed')
+        _snapshot(store.plan, name)  # Actual complete graph/projections, not logical inventory.
+
+
+def _observe_unready_finalization(**request):
+    """Fresh separate authority/physical and real whole-world acquisitions."""
+    import session_learning_user_store_coordinator as c
+    authority = {key: value for key, value in request.items() if key != 'original_raw'}
+    inputs = c._revalidate_unready_finalization_authority(**authority)
+    state = c._acquire_unready_finalization(home_dir=request['home_dir'], job_id=request['job_id'])
+    prefix = 'jobs/' + request['job_id'] + '/'
+    files = dict(state.files)
+    if (request['original_raw'] != inputs.original_raw or tuple(files[prefix + name]
+            for name in ('job.json', 'approved-plan.json', 'authorization.json')) !=
+            (inputs.job_raw, inputs.original_raw, inputs.authorization_raw)):
+        raise ValueError('fresh finalization authority changed')
+    home = c._path(request['home_dir'])
+    paths = c._locations(state.store.plan, home, request['approved_plan_file_sha256'],
+        c._path(inputs.original_plan_path), c._path(inputs.authorization_file))
+    bindings = c._bindings(paths)
+    store = state.store
+    proof = dict(original_raw=request['original_raw'], approved=request['approved_plan_file_sha256'],
+        home=home, state=state, paths=paths)
+    _unready_world_body(**proof)
+    closing_inputs = c._revalidate_unready_finalization_authority(**authority)
+    closing = c._acquire_unready_finalization(home_dir=home, job_id=request['job_id'])
+    if closing_inputs != inputs or closing != state or c._bindings(paths) != bindings:
+        raise ValueError('finalization authority/raw/physical closure changed')
+    _unready_world_body(**proof)
+    terminal_inputs = c._revalidate_unready_finalization_authority(**authority)
+    terminal = c._acquire_unready_finalization(home_dir=home, job_id=request['job_id'])
+    if terminal_inputs != inputs or terminal != state or c._bindings(paths) != bindings:
+        raise ValueError('finalization terminal authority/raw/physical closure changed')
+    return inputs, state, bindings
+
+
+class _FinalizationUnconfirmed(ValueError):
+    def __init__(self, outcomes, published, recovered, effects):
+        super().__init__('migration finalization unconfirmed; retained evidence; no compensation')
+        self.completed_outcomes = copy.deepcopy(outcomes)
+        self.canonical_publications = tuple(published)
+        self.recovered_publications = tuple(recovered)
+        self.effects = dict(effects)
+
+
+def _inspect_unready_migration(**request):
+    """Read-only fixed initially-unready inspector, never writer ownership."""
+    _, state, _ = _observe_unready_finalization(**request)
+    return dict(status='finalized' if state.level == 5 else 'finalization-pending',
+                job=copy.deepcopy(state.summary))
+
+
+def _inspect_ready_migration(**request):
+    """Read-only real-world inspection; no owners, recovery or publication."""
+    _, state, _ = _observe_ready_finalization(**request)
+    return dict(status='finalized' if state.level == 3 else 'finalization-pending',
+        job=copy.deepcopy(state.summary))
+
+
+def _finish_ready_migration_held(*, request, prior, effects, owner):
+    """Fixed stage/copy/arm/activate/result/summary sequence under actual owner."""
+    import stat
+    import session_learning_user_store_coordinator as c
+    home, job_id = c._path(request['home_dir']), request['job_id']
+    base = c._base(home)
+    prefix = 'jobs/' + job_id + '/'
+    inputs, first, bindings = _observe_ready_finalization(**request)
+    if prior is not None:
+        if inputs != prior.inputs or first.store.closure != prior.state.closure:
+            raise ValueError('store completion changed before finalization')
+        for path, identity in prior.state.physical:
+            if dict(first.physical).get(path) != identity:
+                raise ValueError('store completion physical successor changed')
+        if first.store.baselines != prior.state.baselines or bindings != prior.bindings:
+            raise ValueError('store completion originals/bindings changed')
+    expected_files, expected_physical = dict(first.files), dict(first.physical)
+    expected_inputs = inputs
+    originals = copy.deepcopy(first.store.baselines)
+    def boundary():
+        owner.require_alive()
+        current_inputs, current, current_bindings = _observe_ready_finalization(**request)
+        if (current_inputs != expected_inputs or dict(current.files) != expected_files
+                or dict(current.physical) != expected_physical or current_bindings != bindings
+                or current.store.baselines != originals):
+            raise ValueError('finalization invocation raw/physical authority successor changed')
+        return current
+    def parent_identity(path, before, *, directory_added=False):
+        info = path.lstat()
+        after = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        # Some supported Linux filesystems keep directory link counts fixed.
+        allowed_links = {before[3], before[3] + 1} if directory_added else {before[3]}
+        if after[:3] != before[:3] or after[3] not in allowed_links:
+            raise ValueError('private parent changed during owned write')
+        expected_physical[str(path)] = after
+    def mkdir(path):
+        if str(path) in expected_physical:
+            if not stat.S_ISDIR(expected_physical[str(path)][2]):
+                raise ValueError('private file/directory collision')
+            return
+        mkdir(path.parent)
+        before = expected_physical[str(path.parent)]
+        effects['private_attempted'] = True
+        path.mkdir(mode=0o700)  # Exclusive; never adopt an unexpected directory.
+        c._fsync_directory(path)
+        c._fsync_directory(path.parent)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('created private directory differs')
+        expected_physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        parent_identity(path.parent, before, directory_added=True)
+    def immutable(name, raw):
+        if name in expected_files:
+            if expected_files[name] != raw:
+                raise ValueError('immutable finalization collision')
+            return
+        path = base / name
+        mkdir(path.parent)
+        before = expected_physical[str(path.parent)]
+        effects['private_attempted'] = True
+        written = c._exclusive(path, raw)
+        actual, info = c._read_checked(path, c._EVIDENCE_BYTES, private=True)
+        if actual != raw or (info.st_dev, info.st_ino) != (written.st_dev, written.st_ino):
+            raise ValueError('owned immutable write readback differs')
+        expected_files[name] = raw
+        expected_physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        parent_identity(path.parent, before)
+    def summary(level):
+        nonlocal expected_inputs
+        # Always derive from the independently replayed completed store summary.
+        value = c._bounded_json(first.store.closure[0], c.JOB_BYTES)
+        value['sequence'] += level
+        value['history'] = dict(generation=first.generation.generation,
+            contexts_sha256=first.generation.contexts_sha256, state='staged' if level == 1 else 'active')
+        value['phase'] = 'applying' if level == 1 else 'history-durable' if level == 2 else 'finalized'
+        raw = e._json_bytes(value)
+        boundary()
+        name = prefix + 'job.json'
+        temporary = base / (prefix + '.job.json.finalizing')
+        effects['private_attempted'] = True
+        written = c._exclusive(temporary, raw)
+        actual, info = c._read_checked(temporary, c.JOB_BYTES, private=True)
+        if actual != raw or (info.st_dev, info.st_ino) != (written.st_dev, written.st_ino):
+            raise ValueError('owned summary readback differs')
+        os.replace(temporary, base / name)
+        c._fsync_directory((base / name).parent)
+        expected_files[name] = raw
+        expected_physical[str(base / name)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        expected_inputs = expected_inputs._replace(job_raw=raw)
+        boundary()
+        effects['summary_confirmed'] = level
+    current = boundary()
+    if current.level == 0:
+        for name, raw in first.staged:
+            immutable(name, raw)
+        boundary()  # Complete staging, not an unknown partial tree.
+        for name, raw in first.copied:
+            immutable(name, raw)
+        boundary()
+        summary(1)
+    current = boundary()
+    intentname = prefix + 'controls/history/activate.intent.json'
+    if intentname not in expected_files:
+        for name, raw in first.arm:
+            if name != intentname:
+                immutable(name, raw)
+        immutable(intentname, first.intent_raw)  # Intent last; all references durable.
+        boundary()
+    if 'history/active.json' not in expected_files:
+        boundary()  # Exact prestate and complete arm/world immediately before effect.
+        temporary = base / 'history/.active.json.activating'
+        effects['private_attempted'] = True
+        written = c._exclusive(temporary, first.pointer_raw)
+        raw, info = c._read_checked(temporary, c._EVIDENCE_BYTES, private=True)
+        if raw != first.pointer_raw or (info.st_dev, info.st_ino) != (written.st_dev, written.st_ino):
+            raise ValueError('history pointer temporary readback differs')
+        def prewrite():
+            owner.require_alive()
+            # Only this actual invocation's exact temporary is operational
+            # progress. Fresh entry/inspectors still reject every temporary.
+            files, physical = c._ready_finalization_tree(home, job_id)
+            if files.pop('history/.active.json.activating', None) != first.pointer_raw:
+                raise ValueError('owned pointer temporary changed')
+            identity = physical.pop(str(temporary), None)
+            if identity != (info.st_dev, info.st_ino, info.st_mode, info.st_nlink):
+                raise ValueError('owned pointer temporary identity changed')
+            if files != expected_files or physical != expected_physical:
+                raise ValueError('activation prewrite private closure changed')
+            authraw = c._read(c._path(expected_inputs.authorization_file), c.AUTH_BYTES)
+            c._authorization(authraw, expected_inputs.approved_plan_file_sha256,
+                home, job_id, request['action'])
+            if authraw != expected_inputs.authorization_raw:
+                raise ValueError('activation prewrite external authority changed')
+            try:
+                status = 'exact' if c._read(c._path(expected_inputs.original_plan_path), c.PLAN_BYTES) == request['original_raw'] else 'changed'
+            except FileNotFoundError:
+                status = 'missing'
+            if status != expected_inputs.original_plan_status:
+                raise ValueError('activation prewrite original locator changed')
+            paths = c._locations(first.store.plan, home, expected_inputs.approved_plan_file_sha256,
+                c._path(expected_inputs.original_plan_path), c._path(expected_inputs.authorization_file))
+            _completed_store_world_body(original_raw=request['original_raw'],
+                approved=expected_inputs.approved_plan_file_sha256, home=home,
+                state=first.store, paths=paths)
+            if c._bindings(paths) != bindings:
+                raise ValueError('activation prewrite role bindings changed')
+            closing_files, closing_physical = c._ready_finalization_tree(home, job_id)
+            if (closing_files.pop('history/.active.json.activating', None) != first.pointer_raw
+                    or closing_physical.pop(str(temporary), None) != identity
+                    or closing_files != expected_files or closing_physical != expected_physical
+                    or c._read(c._path(expected_inputs.authorization_file), c.AUTH_BYTES) != authraw):
+                raise ValueError('activation terminal prewrite authority/physical closure changed')
+        prewrite()
+        prewrite()
+        effects['history_attempted'] = True
+        os.replace(temporary, base / 'history/active.json')
+        effects['history_activated'] = True  # First operation after real replace.
+        c._fsync_directory(base / 'history')
+        expected_files['history/active.json'] = first.pointer_raw
+        expected_physical[str(base / 'history/active.json')] = (
+            info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        boundary()  # Actual complete afterworld, not pointer-byte equality alone.
+    else:
+        effects['history_activated'] = True
+    resultname = prefix + 'controls/history/activate.result.json'
+    if resultname not in expected_files:
+        boundary()
+        immutable(resultname, first.result_raw)
+        boundary()
+    effects['history_result_confirmed'] = True
+    current = boundary()
+    if current.level < 2:
+        summary(2)
+    current = boundary()
+    if current.level < 3:
+        summary(3)
+    boundary()
+    return boundary
+
+
+class _UnreadyReadyOwner:
+    """Invocation-only guard for the actual ready writer's canonical FD."""
+    def __init__(self, root, descriptor, identity, private_owner):
+        self.root, self.descriptor, self.identity = root, descriptor, identity
+        self.private_owner = private_owner
+        self.active = True
+        self.terminal: Callable | None = None
+
+    def require_alive(self):
+        import stat
+        self.private_owner.require_alive()
+        if not self.active:
+            raise ValueError('ready canonical owner guard expired')
+        actual = os.fstat(self.descriptor)
+        current = self.root.lstat()
+        if (not stat.S_ISDIR(actual.st_mode) or not stat.S_ISDIR(current.st_mode)
+                or (actual.st_dev, actual.st_ino) != self.identity
+                or (current.st_dev, current.st_ino, current.st_mode) !=
+                   (actual.st_dev, actual.st_ino, actual.st_mode)):
+            raise ValueError('actual ready canonical descriptor/path identity changed')
+
+
+def _owned_unready_ready(*, request, expected, owner):
+    """Fixed real owner; normal terminal callback runs BEFORE actual FD release."""
+    from contextlib import contextmanager
+    import time
+    import session_learning_user_store_coordinator as c
+    @contextmanager
+    def acquire():
+        owner.require_alive()
+        observed = _observe_unready_finalization(**request)
+        if observed != expected:
+            raise ValueError('ready canonical acquisition authority/world changed')
+        root = c._path(request['home_dir']) / '.agents/learning/user'
+        identity = c._identity(root)
+        if os.name == 'nt':
+            raise OSError('ready directory-FD ownership requires POSIX')
+        with e._posix_writer_lock(root, time.monotonic() + e.WRITER_LOCK_TIMEOUT_SECONDS) as fd:
+            held = _UnreadyReadyOwner(root, fd, identity, owner)
+            try:
+                held.require_alive()
+                if _observe_unready_finalization(**request) != expected:
+                    raise ValueError('ready canonical locked authority/world changed')
+                yield held
+                held.require_alive()
+                if held.terminal is None:
+                    raise ValueError('ready canonical terminal proof was not registered')
+                held.terminal()
+                held.require_alive()
+            finally:
+                held.active = False
+                held.terminal = None
+    return acquire()
+
+
+def _finish_unready_migration_held(*, request, prior, effects, owner):
+    """Fixed stage/copy/arm/activate/result/summary sequence under actual owner."""
+    import stat
+    import time
+    import session_learning_user_store_coordinator as c
+    home, job_id = c._path(request['home_dir']), request['job_id']
+    base = c._base(home)
+    prefix = 'jobs/' + job_id + '/'
+    inputs, first, bindings = _observe_unready_finalization(**request)
+    if prior is not None:
+        if inputs != prior.inputs or first.store.closure != prior.state.closure:
+            raise ValueError('store completion changed before finalization')
+        for path, identity in prior.state.physical:
+            if dict(first.physical).get(path) != identity:
+                raise ValueError('store completion physical successor changed')
+        if first.store.baselines != prior.state.baselines or bindings != prior.bindings:
+            raise ValueError('store completion originals/bindings changed')
+    expected_files, expected_physical = dict(first.files), dict(first.physical)
+    expected_inputs = inputs
+    originals = copy.deepcopy(first.store.baselines)
+    descriptor = None
+    root = home / '.agents/learning/user'
+    def fd_check():
+        if descriptor is None:
+            return
+        actual = os.fstat(descriptor)
+        if ((actual.st_dev, actual.st_ino) != c._identity(root)
+                or not stat.S_ISDIR(actual.st_mode)):
+            raise ValueError('actual ready writer descriptor/path changed')
+    def boundary():
+        owner.require_alive()
+        fd_check()
+        current_inputs, current, current_bindings = _observe_unready_finalization(**request)
+        if (current_inputs != expected_inputs or dict(current.files) != expected_files
+                or dict(current.physical) != expected_physical or current_bindings != bindings
+                or current.store.baselines != originals):
+            raise ValueError('finalization invocation raw/physical authority successor changed')
+        return current
+    def parent_identity(path, before, *, directory_added=False):
+        info = path.lstat()
+        after = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        # Some supported Linux filesystems keep directory link counts fixed.
+        allowed_links = {before[3], before[3] + 1} if directory_added else {before[3]}
+        if after[:3] != before[:3] or after[3] not in allowed_links:
+            raise ValueError('private parent changed during owned write')
+        expected_physical[str(path)] = after
+    def mkdir(path):
+        if str(path) in expected_physical:
+            if not stat.S_ISDIR(expected_physical[str(path)][2]):
+                raise ValueError('private file/directory collision')
+            return
+        mkdir(path.parent)
+        before = expected_physical[str(path.parent)]
+        effects['private_attempted'] = True
+        path.mkdir(mode=0o700)  # Exclusive; never adopt an unexpected directory.
+        c._fsync_directory(path)
+        c._fsync_directory(path.parent)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('created private directory differs')
+        expected_physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        parent_identity(path.parent, before, directory_added=True)
+    def immutable(name, raw):
+        if name in expected_files:
+            if expected_files[name] != raw:
+                raise ValueError('immutable finalization collision')
+            return
+        path = base / name
+        mkdir(path.parent)
+        before = expected_physical[str(path.parent)]
+        effects['private_attempted'] = True
+        written = c._exclusive(path, raw)
+        actual, info = c._read_checked(path, c._EVIDENCE_BYTES, private=True)
+        if actual != raw or (info.st_dev, info.st_ino) != (written.st_dev, written.st_ino):
+            raise ValueError('owned immutable write readback differs')
+        expected_files[name] = raw
+        expected_physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        parent_identity(path.parent, before)
+    def summary(level):
+        nonlocal expected_inputs
+        value = c._unready_summary(first.store, first.generation, level)
+        raw = e._json_bytes(value)
+        boundary()
+        name = prefix + 'job.json'
+        temporary = base / (prefix + '.job.json.finalizing')
+        effects['private_attempted'] = True
+        written = c._exclusive(temporary, raw)
+        actual, info = c._read_checked(temporary, c.JOB_BYTES, private=True)
+        if actual != raw or (info.st_dev, info.st_ino) != (written.st_dev, written.st_ino):
+            raise ValueError('owned summary readback differs')
+        os.replace(temporary, base / name)
+        c._fsync_directory((base / name).parent)
+        expected_files[name] = raw
+        expected_physical[str(base / name)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        expected_inputs = expected_inputs._replace(job_raw=raw)
+        boundary()
+        effects['summary_confirmed'] = level
+    current = boundary()
+    if current.level == 0:
+        for name, raw in first.staged:
+            immutable(name, raw)
+        boundary()  # Complete staging, not an unknown partial tree.
+        for name, raw in first.copied:
+            immutable(name, raw)
+        boundary()
+        summary(1)
+    current = boundary()
+    intentname = prefix + 'controls/history/activate.intent.json'
+    if intentname not in expected_files:
+        for name, raw in first.arm:
+            if name != intentname:
+                immutable(name, raw)
+        immutable(intentname, first.intent_raw)  # Intent last; all references durable.
+        boundary()
+    if 'history/active.json' not in expected_files:
+        pointer_prestate = boundary()  # Exact prestate and complete arm/world immediately before effect.
+        temporary = base / 'history/.active.json.activating'
+        effects['private_attempted'] = True
+        written = c._exclusive(temporary, first.pointer_raw)
+        raw, info = c._read_checked(temporary, c._EVIDENCE_BYTES, private=True)
+        if raw != first.pointer_raw or (info.st_dev, info.st_ino) != (written.st_dev, written.st_ino):
+            raise ValueError('history pointer temporary readback differs')
+        def prewrite():
+            owner.require_alive()
+            # Only this actual invocation's exact temporary is operational
+            # progress. Fresh entry/inspectors still reject every temporary.
+            files, physical = c._unready_finalization_tree(home, job_id)
+            if files.pop('history/.active.json.activating', None) != first.pointer_raw:
+                raise ValueError('owned pointer temporary changed')
+            identity = physical.pop(str(temporary), None)
+            if identity != (info.st_dev, info.st_ino, info.st_mode, info.st_nlink):
+                raise ValueError('owned pointer temporary identity changed')
+            if files != expected_files or physical != expected_physical:
+                raise ValueError('activation prewrite private closure changed')
+            authraw = c._read(c._path(expected_inputs.authorization_file), c.AUTH_BYTES)
+            c._authorization(authraw, expected_inputs.approved_plan_file_sha256,
+                home, job_id, request['action'])
+            if authraw != expected_inputs.authorization_raw:
+                raise ValueError('activation prewrite external authority changed')
+            try:
+                status = 'exact' if c._read(c._path(expected_inputs.original_plan_path), c.PLAN_BYTES) == request['original_raw'] else 'changed'
+            except FileNotFoundError:
+                status = 'missing'
+            if status != expected_inputs.original_plan_status:
+                raise ValueError('activation prewrite original locator changed')
+            paths = c._locations(first.store.plan, home, expected_inputs.approved_plan_file_sha256,
+                c._path(expected_inputs.original_plan_path), c._path(expected_inputs.authorization_file))
+            _unready_pointer_prewrite_world(original_raw=request['original_raw'],
+                approved=expected_inputs.approved_plan_file_sha256, home=home,
+                state=pointer_prestate, paths=paths, temporary=temporary,
+                written=info, owner=owner)
+            if c._bindings(paths) != bindings:
+                raise ValueError('activation prewrite role bindings changed')
+            closing_files, closing_physical = c._unready_finalization_tree(home, job_id)
+            if (closing_files.pop('history/.active.json.activating', None) != first.pointer_raw
+                    or closing_physical.pop(str(temporary), None) != identity
+                    or closing_files != expected_files or closing_physical != expected_physical
+                    or c._read(c._path(expected_inputs.authorization_file), c.AUTH_BYTES) != authraw):
+                raise ValueError('activation terminal prewrite authority/physical closure changed')
+        prewrite()
+        prewrite()
+        effects['history_attempted'] = True
+        os.replace(temporary, base / 'history/active.json')
+        effects['history_activated'] = True  # First operation after real replace.
+        c._fsync_directory(base / 'history')
+        expected_files['history/active.json'] = first.pointer_raw
+        expected_physical[str(base / 'history/active.json')] = (
+            info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        boundary()  # Actual complete afterworld, not pointer-byte equality alone.
+    else:
+        effects['history_activated'] = True
+    resultname = prefix + 'controls/history/activate.result.json'
+    if resultname not in expected_files:
+        boundary()
+        immutable(resultname, first.result_raw)
+        boundary()
+    effects['history_result_confirmed'] = True
+    current = boundary()
+    if current.level < 2:
+        summary(2)
+    current = boundary()
+    if current.level == 5:
+        return boundary  # Finalized reentry performs no canonical ownership/IO.
+    # The unarmed N+3 is closed with ORIGINAL roots. A real creator bridges the
+    # mkdir -> complete-intent interval; fresh readers never adopt that interval.
+    if 'user' not in first.store.evidence:
+        intentname = prefix + 'controls/readiness/publish.intent.json'
+        if intentname not in expected_files:
+            if current.level < 3:
+                summary(3)
+            current = boundary()
+            paths = c._locations(first.store.plan, home, expected_inputs.approved_plan_file_sha256,
+                c._path(expected_inputs.original_plan_path), c._path(expected_inputs.authorization_file))
+            prefix_rows = [row for value in first.store.evidence.values()
+                           for row in value['owned_directories']]
+            creator = c._DirectoryCreation(first.store.plan, first.store.original_job,
+                originals, 'user', None, paths, prefix_rows=prefix_rows)
+            # Capacity reservation is representation-only: no guessed inode rows.
+            # Three future blobs plus intent/result; each snapshot grows only by
+            # the bounded six-field ownership rows and fixed ready/control fields.
+            import session_learning_effective_history as h
+            largest = max([len(raw) for _, raw in current.arm] + [0])
+            allowance = sum(2 * len(str(path)) + 512 for path in creator.required) * 4 + 8192
+            reserve = {prefix + 'blobs/' + ('%064x' % n): b' ' * (largest + allowance)
+                       for n in range(3)}
+            reserve.update({prefix + 'controls/readiness/' + name: b' ' * (largest + allowance)
+                for name in ('publish.intent.json', 'publish.result.json')})
+            h.preflight_file_union(expected_files, reserve)
+            def live():
+                owner.require_alive()
+                creator.check()
+                files, physical = c._unready_finalization_tree(home, job_id)
+                if files != expected_files or physical != expected_physical:
+                    raise ValueError('live readiness creator private/target closure changed')
+                if c._ready(home)[0] != first.store.original_job['initial_ready']:
+                    raise ValueError('foreign readiness appeared during directory creation')
+                if c._read(c._path(expected_inputs.authorization_file), c.AUTH_BYTES) != expected_inputs.authorization_raw:
+                    raise ValueError('readiness creator external authority changed')
+                try:
+                    status = 'exact' if c._read(c._path(expected_inputs.original_plan_path), c.PLAN_BYTES) == request['original_raw'] else 'changed'
+                except FileNotFoundError:
+                    status = 'missing'
+                if status != expected_inputs.original_plan_status:
+                    raise ValueError('readiness creator original locator changed')
+            def world():
+                _unready_world_checked(original_raw=request['original_raw'],
+                    approved=expected_inputs.approved_plan_file_sha256, home=home,
+                    state=current, paths=paths, target_proof=live, _creator=creator)
+                live()
+            world()
+            for path in creator.required:
+                world()  # Every exclusive mkdir still pins source/earlier stores.
+                effects['directories_attempted'] = True
+                creator.create(path)
+                effects['directories_confirmed'] += 1
+                world()
+            c._check_completed_store_bindings(first.store.plan, first.store.original_job,
+                originals, paths, first.store.completed, first.store.evidence,
+                _readiness_rows=creator.owned)
+            readyarm, _, _, _ = c._unready_publish_model(first.store, first.pointer_raw,
+                                                        readiness_rows=creator.owned)
+            h.preflight_file_union(expected_files, {prefix + key: raw for key, raw in readyarm.items()})
+            for name, raw in readyarm.items():
+                if name != 'controls/readiness/publish.intent.json':
+                    world()
+                    immutable(prefix + name, raw)
+            world()
+            immutable(intentname, readyarm['controls/readiness/publish.intent.json'])
+            # Rebase ONLY the exact actual creator rows, never wholesale sampling.
+            bindings = c._directory_successor_bindings(bindings, creator.owned)
+            boundary()
+    # Select canonical ownership only after COMPLETE saved ownership evidence.
+    current = boundary()
+    with _owned_unready_ready(request=request,
+            expected=(expected_inputs, current, bindings), owner=owner) as held:
+        descriptor = held.descriptor
+        held.terminal = boundary
+        fd_check()
+        boundary()
+        current = boundary()
+        if current.level < 3:
+            summary(3)
+        rows = c._unready_readiness_rows(current)
+        readyarm, _, readyresult, readyraw = c._unready_publish_model(first.store, first.pointer_raw,
+            readiness_rows=() if rows is None else rows)
+        intentname = prefix + 'controls/readiness/publish.intent.json'
+        if intentname not in expected_files:
+            for name, raw in readyarm.items():
+                if name != 'controls/readiness/publish.intent.json':
+                    immutable(prefix + name, raw)
+            immutable(intentname, readyarm['controls/readiness/publish.intent.json'])
+            boundary()
+        target = root / 'ready.json'
+        if str(target) not in expected_physical:
+            boundary()  # Durable absent preimage + intent + all real world/FD proofs.
+            effects['ready_attempted'] = True
+            written = c._exclusive(target, readyraw)  # Absent-only, never replace an initializer.
+            effects['ready_published'] = True
+            raw, info = c._read_checked(target, c.READY_BYTES)
+            if raw != readyraw or (info.st_dev, info.st_ino) != (written.st_dev, written.st_ino):
+                raise ValueError('owned ready effect/readback identity differs')
+            expected_physical[str(target)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+            boundary()  # Target/full afterworld before result; no public-byte adoption.
+        else:
+            effects['ready_published'] = True
+        resultname = prefix + 'controls/readiness/publish.result.json'
+        if resultname not in expected_files:
+            boundary()
+            immutable(resultname, readyresult)
+            boundary()
+        effects['ready_result_confirmed'] = True
+        current = boundary()
+        if current.level < 4:
+            summary(4)
+        current = boundary()
+        if current.level < 5:
+            summary(5)
+        boundary()  # Normal canonical-exit real world proof while actual FD is held.
+        fd_check()
+    descriptor = None
+    boundary()  # Private-held proof after actual canonical release.
+    return boundary
+
+
+def _coordinate_migration(*, original_raw, approved_plan_file_sha256, home_dir,
+                          job_id, authorization_file, action, plan_file=None):
+    """Locator-only ready/unready finalization; stores-only API is unchanged."""
+    import session_learning_user_store_coordinator as c
+    approved = _digest(approved_plan_file_sha256)
+    _digest(job_id)
+    if type(action) is not str or action not in {'apply', 'resume'}:
+        raise ValueError('explicit forward migration apply/resume required')
+    home = c._path(home_dir)
+    if job_id != c._job_id(approved, home):
+        raise ValueError('external job identity mismatch')
+    if type(original_raw) is not bytes or len(original_raw) > c.PLAN_BYTES or c._sha(original_raw) != approved:
+        raise ValueError('exact approved original raw bytes required')
+    request = dict(original_raw=original_raw, approved_plan_file_sha256=approved,
+        home_dir=home, job_id=job_id, authorization_file=authorization_file, action=action)
+    jobpath = c._base(home) / 'jobs' / job_id
+    if plan_file is not None:
+        if action != 'apply' or c._read(c._path(plan_file), c.PLAN_BYTES) != original_raw:
+            raise ValueError('start requires exact approved original plan')
+        if not jobpath.exists():
+            c.prepare_job(plan_file=plan_file, approved_plan_file_sha256=approved,
+                authorization_file=authorization_file, home_dir=home)
+    outcomes, published, recovered = [], [], []
+    effects = dict(private_attempted=False, history_attempted=False,
+        history_activated=False, history_result_confirmed=False, summary_confirmed=None,
+        ready_attempted=False, ready_published=False, ready_result_confirmed=False,
+        directories_attempted=False, directories_confirmed=0)
+    terminal = None
+    try:
+        with c._ownership(c._base(home)) as owner:
+            # Select a strict reader, not a caller-selected permission/skip flag.
+            claimed = c._bounded_json(c._read(jobpath / 'job.json', c.JOB_BYTES, private=True), c.JOB_BYTES)
+            late = (claimed.get('history', {}).get('state') != 'absent'
+                    or (jobpath / 'history-staged').exists()
+                    or (c._base(home) / 'history').exists())
+            if late:
+                prior = None
+                # This claim selects only a strict reader; it grants no authority.
+                unready = claimed.get('initial_ready', {}).get('existed') is False
+            else:
+                authority = {key: value for key, value in request.items() if key != 'original_raw'}
+                reader = c._revalidate_store_recovery_authority if action == 'resume' else c._revalidate_store_progress_authority
+                acquire = c._acquire_store_recovery if action == 'resume' else c._acquire_store_progress
+                inputs = reader(**authority)
+                state = acquire(home_dir=home, job_id=job_id)
+                if original_raw != inputs.original_raw or state.closure[:3] != (
+                        inputs.job_raw, original_raw, inputs.authorization_raw):
+                    raise ValueError('initial migration authority changed')
+                unready = not state.original_job['initial_ready']['existed']
+                entry = (inputs, state.closure, state.physical)
+                prior = _coordinate_stores_held(request=request, outcomes=outcomes,
+                    published=published, recovered=recovered, effects=effects, entry=entry)
+            finish = _finish_unready_migration_held if unready else _finish_ready_migration_held
+            terminal = finish(request=request, prior=prior, effects=effects, owner=owner)
+            owner.terminal = terminal
+            terminal()  # Also repeated by the real descriptor-owning normal exit.
+        return dict(status='finalized', outcomes=outcomes)
+    except Exception as exc:
+        if (effects['private_attempted'] or effects['history_attempted']
+                or effects['history_activated'] or effects['ready_attempted']
+                or effects['ready_published'] or effects['directories_attempted'] or published or outcomes):
+            raise _FinalizationUnconfirmed(outcomes, published, recovered, effects) from exc
+        raise
+    finally:
+        terminal = None
+
+
+def _coordinate_stores_held(*, request, outcomes, published, recovered, effects, entry=None):
+    """Substantive ordered/recovery loop for internally owning entries only.
+
+    The caller retains the ONE actual private owner through this entire body and
+    any future dependent finalization. This is not an ownership-acquiring entry, and no
+    public caller can select an alternate lock, reader, phase or world view.
+    Mutable effect tracking belongs to the outer invocation: helper or owner
+    exit failures must not erase the last observed canonical/private operation.
+    """
+    import session_learning_user_store_coordinator as c
+    original_raw = request['original_raw']
+    approved = request['approved_plan_file_sha256']
+    home = c._path(request['home_dir'])
+    job_id, action = request['job_id'], request['action']
+    jobpath = c._base(home) / 'jobs' / job_id
     def outcome(state, name):
         row = c._bounded_json(state.closure[0], c.JOB_BYTES)['domains'][name]
         value = state.evidence.get(name)
@@ -1086,96 +1927,93 @@ def _coordinate_stores(*, original_raw, approved_plan_file_sha256, home_dir,
             destination=name, import_id=_marker(state.plan, approved, name)['import_id'],
             transaction_id=None if value is None else value['transaction_id'],
             prepared_sha256=row['prepared_sha256'], committed_sha256=row['committed_sha256'])
+    recovered_successor = None
+    if action == 'resume':
+        authority = {key: val for key, val in request.items() if key != 'original_raw'}
+        recovery_inputs = c._revalidate_store_recovery_authority(**authority)
+        recovery = c._acquire_store_recovery(home_dir=home, job_id=job_id)
+        if original_raw != recovery_inputs.original_raw or recovery.closure[:3] != (
+                recovery_inputs.job_raw, original_raw, recovery_inputs.authorization_raw):
+            raise ValueError('fresh store recovery authority changed')
+        if entry is not None and (recovery_inputs, recovery.closure, recovery.physical) != entry:
+            raise ValueError('migration entry authority changed before recovery ownership')
+        if recovery.selected is not None:
+            outcomes.extend(outcome(recovery, name) for name in recovery.completed)
+            effects['private_attempted'] = True
+            recovered_successor = c._resume_selected_store(request=request, inputs=recovery_inputs,
+                state=recovery, published=published, recovered=recovered)
+    initial = _observe_store_progress(**request)
+    if entry is not None and recovered_successor is None and (
+            initial.inputs, initial.state.closure, initial.state.physical) != entry:
+        raise ValueError('migration entry authority changed before store ownership')
+    if recovered_successor is not None and (initial.inputs, initial.state.closure,
+            initial.state.physical) != recovered_successor:
+        raise ValueError('recovery successor changed across selected owner exit')
+    outcomes.clear()
+    originals = copy.deepcopy(initial.state.baselines)
+    original_job = copy.deepcopy(initial.state.original_job)
+    expected = (initial.inputs, initial.state.closure, initial.state.physical)
 
-    try:
-        with c._ownership(c._base(home)):
-            recovered_successor = None
-            if action == 'resume':
-                authority = {key: val for key, val in request.items() if key != 'original_raw'}
-                recovery_inputs = c._revalidate_store_recovery_authority(**authority)
-                recovery = c._acquire_store_recovery(home_dir=home, job_id=job_id)
-                if original_raw != recovery_inputs.original_raw or recovery.closure[:3] != (
-                        recovery_inputs.job_raw, original_raw, recovery_inputs.authorization_raw):
-                    raise ValueError('fresh store recovery authority changed')
-                if recovery.selected is not None:
-                    outcomes.extend(outcome(recovery, name) for name in recovery.completed)
-                    private_attempted = True
-                    recovered_successor = c._resume_selected_store(request=request, inputs=recovery_inputs,
-                        state=recovery, published=published, recovered=recovered)
-            initial = _observe_store_progress(**request)
-            if recovered_successor is not None and (initial.inputs, initial.state.closure,
-                    initial.state.physical) != recovered_successor:
-                raise ValueError('recovery successor changed across selected owner exit')
-            outcomes.clear()
-            originals = copy.deepcopy(initial.state.baselines)
-            original_job = copy.deepcopy(initial.state.original_job)
-            expected = (initial.inputs, initial.state.closure, initial.state.physical)
+    def boundary():
+        current = _observe_store_progress(**request)
+        if (current.inputs, current.state.closure, current.state.physical) != expected:
+            raise ValueError('whole store invocation authority/raw/physical prefix changed')
+        if current.state.baselines != originals:
+            raise ValueError('whole invocation frozen originals changed')
+        c._evidence_equal(current.state.original_job, original_job, 'whole invocation original J0')
+        return current
 
-            def boundary():
-                current = _observe_store_progress(**request)
-                if (current.inputs, current.state.closure, current.state.physical) != expected:
-                    raise ValueError('whole store invocation authority/raw/physical prefix changed')
-                if current.state.baselines != originals:
-                    raise ValueError('whole invocation frozen originals changed')
-                c._evidence_equal(current.state.original_job, original_job, 'whole invocation original J0')
-                return current
-
-            outcomes.extend(outcome(initial.state, name) for name in initial.completed)
-            while len(outcomes) < len(original_job['domain_order']):
-                observed = boundary()
-                destination = original_job['domain_order'][len(observed.completed)]
-                writing = any(t['destination'] == destination for r in observed.state.plan['records']
-                              for t in r['review']['targets'])
-                if writing:
-                    completed_result = []
-                    private_attempted = True
-                    with c._held_store_completion(request=request, destination=destination,
-                            observed=observed, coordinated=True, completed_result=completed_result) as held:
-                        evidence = c._closed_json(held.prepared_raw, c._EVIDENCE_BYTES)
-                        confinement = c._path(evidence['confinement'])
-                        store = c._path(observed.state.plan['destinations'][destination]['store'])
-                        def validate(transaction):
-                            held.active(transaction)
-                            return []
-                        held.prewrite()
-                        e._apply_guarded_file_transaction(confinement, dict(held.changes),
-                            transaction_store=store, transaction_id=evidence['transaction_id'],
-                            active_validator=validate)
-                        published.append(destination)  # FIRST operation after actual cleanup.
-                        held.after_cleanup()
-                    expected = completed_result[0]
-                else:
-                    summary = copy.deepcopy(c._bounded_json(observed.state.closure[0], c.JOB_BYTES))
-                    summary['phase'] = 'applying'
-                    summary['sequence'] += 1
-                    summary['domains'][destination]['state'] = 'verified-no-write'
-                    raw = e._json_bytes(summary)
-                    files = dict(observed.state.closure[3], **{'job.json': raw})
-                    c._validate_store_progress_file_map(files, original_plan_raw=original_raw,
-                        original_plan_path=initial.inputs.original_plan_path, home_dir=home, job_id=job_id)
-                    boundary()  # Real source/graph/absence/authority proof immediately before IO.
-                    temporary = jobpath / '.job.json.no-write'
-                    private_attempted = True
-                    c._exclusive(temporary, raw)
-                    actual, info = c._read_checked(temporary, c.JOB_BYTES, private=True)
-                    if actual != raw:
-                        raise ValueError('no-write private summary exact readback differs')
-                    os.replace(temporary, jobpath / 'job.json')
-                    c._fsync_directory(jobpath)
-                    physical = dict(observed.state.physical)
-                    physical[str(jobpath / 'job.json')] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
-                    expected = (initial.inputs._replace(job_raw=raw),
-                        (raw, *initial.state.closure[1:3], tuple(sorted(files.items()))),
-                        tuple(sorted(physical.items())))
-                current = boundary()  # Exact own successor, not any currently valid rehash.
-                outcomes.append(outcome(current.state, destination))
-            boundary()
-            boundary()  # Last real whole-world proof under actual private ownership.
-        return dict(status='stores-complete-finalization-pending', outcomes=outcomes)
-    except Exception as exc:
-        if private_attempted or published or outcomes:
-            raise _StoreProgressUnconfirmed(outcomes, published, recovered) from exc
-        raise
+    outcomes.extend(outcome(initial.state, name) for name in initial.completed)
+    while len(outcomes) < len(original_job['domain_order']):
+        observed = boundary()
+        destination = original_job['domain_order'][len(observed.completed)]
+        writing = any(t['destination'] == destination for r in observed.state.plan['records']
+                      for t in r['review']['targets'])
+        if writing:
+            completed_result = []
+            effects['private_attempted'] = True
+            with c._held_store_completion(request=request, destination=destination,
+                    observed=observed, coordinated=True, completed_result=completed_result) as held:
+                evidence = c._closed_json(held.prepared_raw, c._EVIDENCE_BYTES)
+                confinement = c._path(evidence['confinement'])
+                store = c._path(observed.state.plan['destinations'][destination]['store'])
+                def validate(transaction):
+                    held.active(transaction)
+                    return []
+                held.prewrite()
+                e._apply_guarded_file_transaction(confinement, dict(held.changes),
+                    transaction_store=store, transaction_id=evidence['transaction_id'],
+                    active_validator=validate)
+                published.append(destination)  # FIRST operation after actual cleanup.
+                held.after_cleanup()
+            expected = completed_result[0]
+        else:
+            summary = copy.deepcopy(c._bounded_json(observed.state.closure[0], c.JOB_BYTES))
+            summary['phase'] = 'applying'
+            summary['sequence'] += 1
+            summary['domains'][destination]['state'] = 'verified-no-write'
+            raw = e._json_bytes(summary)
+            files = dict(observed.state.closure[3], **{'job.json': raw})
+            c._validate_store_progress_file_map(files, original_plan_raw=original_raw,
+                original_plan_path=initial.inputs.original_plan_path, home_dir=home, job_id=job_id)
+            boundary()  # Real source/graph/absence/authority proof immediately before IO.
+            temporary = jobpath / '.job.json.no-write'
+            effects['private_attempted'] = True
+            c._exclusive(temporary, raw)
+            actual, info = c._read_checked(temporary, c.JOB_BYTES, private=True)
+            if actual != raw:
+                raise ValueError('no-write private summary exact readback differs')
+            os.replace(temporary, jobpath / 'job.json')
+            c._fsync_directory(jobpath)
+            physical = dict(observed.state.physical)
+            physical[str(jobpath / 'job.json')] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+            expected = (initial.inputs._replace(job_raw=raw),
+                (raw, *initial.state.closure[1:3], tuple(sorted(files.items()))),
+                tuple(sorted(physical.items())))
+        current = boundary()  # Exact own successor, not any currently valid rehash.
+        outcomes.append(outcome(current.state, destination))
+    boundary()
+    return boundary()  # Last real whole-world proof under actual private ownership.
 
 
 def _prepare_after_committed_user(*, original_raw, approved_plan_file_sha256,

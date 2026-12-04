@@ -1,8 +1,11 @@
-"""Explicit C1 authority, private prearm and first USER completion ownership.
+"""Explicit private store coordination and history/readiness finalization.
 
-Pure first-PROJECT codecs describe prospective P3/P4, never admit them to IO.
+Old C1/finite/prepared inspectors retain their exact per-job phase contracts.
+Dedicated finalization readers derive closed stage/copy/control/world
+expectations; they do not grant ownership. The owning controller supports
+initially-ready stores and initially-unready readiness publication. No public
+CLI, rollback expansion, or successor-history maintenance is provided.
 Linux/POSIX process-interruption ordering only (kernel/filesystem remain alive).
-No CLI, domain writes, readiness publication, history, or canonical recovery.
 Quiescence is an explicit human assertion, not fencing of other writers. Path
 checks do not promise protection against hostile concurrent ancestor renames.
 """
@@ -12,10 +15,11 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import time
-from typing import NamedTuple, Callable
+from typing import NamedTuple, Callable, Any
 
 import session_learning_user_store_migrate as m
 import session_learning_user_store_import as backend
@@ -198,12 +202,184 @@ def _overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
+class _LocationClaims(dict):
+    """Pure paths with historical source inode claims, not live authority."""
+    def __init__(self, paths, source_pins):
+        super().__init__(paths)
+        self.source_pins = source_pins
+
+
+def _historical_location_claims(plan, home):
+    """Separate exact legacy incoming provenance from publication inputs.
+
+    This is a structural codec over the bound plan, NOT fresh producer proof.
+    Raw originals/hashes and full producer schemas are independently re-derived
+    by M on acquisition; normalized records are never serialized as raw input.
+    """
+    canonical, pins = set(), {}
+    source = home / '.agents/learning/projects'
+    inventory = {row['path']: row for row in plan['source_inventory']}
+    if len(inventory) != len(plan['source_inventory']):
+        raise ValueError('duplicate source inventory path')
+
+    def require(condition):
+        if not condition:
+            raise ValueError('invalid legacy incoming source provenance')
+
+    def endpoint(path, digest):
+        require(type(digest) is str and re.fullmatch(r'[0-9a-f]{64}', digest) is not None)
+        require(inventory.get(path) == dict(path=path, kind='file', sha256=digest))
+
+    def directories(rows: list[dict], expected: set[str], store: Path):
+        require(type(rows) is list and len(rows) == len(expected))
+        require([row['path'] for row in rows] == sorted(expected))
+        for row in rows:
+            require(set(row) == {'path', 'device', 'inode'})
+            require(all(type(row[k]) is int and row[k] >= 0 for k in ('device', 'inode')))
+            path = store if row['path'] == '.' else store / row['path']
+            require(inventory.get(path.relative_to(source).as_posix()) ==
+                    dict(path=path.relative_to(source).as_posix(), kind='directory'))
+            pair = row['device'], row['inode']
+            require(path not in pins or pins[path] == pair)
+            pins[path] = pair
+
+    for link in plan['historical_links']:
+        if 'canonical_domain' not in link:
+            require(link.get('family') != 'legacy-local-incoming-v1')
+            continue
+        domain = link['canonical_domain']
+        require(isinstance(domain, dict) and type(domain.get('store')) is str)
+        store = _lexical_path(domain['store'])
+        candidate = (link.get('family') == 'legacy-local-incoming-v1'
+                     or link.get('association') == 'incoming-private-v1'
+                     or _overlap(store, source))
+        if not candidate:
+            canonical.add(store)
+            continue
+        try:
+            require(type(link['link_schema_version']) is int and link['link_schema_version'] == 5)
+            require(link['family'] == 'legacy-local-incoming-v1'
+                    and link['association'] == 'incoming-private-v1'
+                    and link['acceptance_state'] == 'committed-unfinalized')
+            require(set(link) == {'link_schema_version', 'draft', 'receipt_identity', 'receipt_binding',
+                    'result_sources', 'reference_sources', 'handoff', 'review', 'acceptance_state',
+                    'input_revision', 'family', 'association', 'canonical_domain',
+                    'canonical_directories', 'staging_binding'})
+            draft_binding, handoff = link['draft'], link['handoff']
+            require(set(draft_binding) == {'partition', 'id', 'path', 'sha256', 'original'})
+            partition = draft_binding['partition']
+            require(type(partition) is str and re.fullmatch(r'[0-9a-f]{16}', partition) is not None)
+            require(domain == dict(authority='local', store=str(source / partition), canonical_binding=None))
+            require(store == source / partition)
+            draft = draft_binding['original']
+            require(draft_binding['id'] == draft['id'] and draft['target_authority'] == 'local'
+                    and draft['accepted'] is None and draft['review_reason'] is None
+                    and draft['disposition'] == 'pending')
+            require(draft_binding['path'] == partition + '/staging/drafts/' + draft['id'] + '.json')
+            endpoint(draft_binding['path'], draft_binding['sha256'])
+            revision = m.engine.canonical_record_sha256(draft)
+            require(link['input_revision'] == dict(protocol='producer-json-record-v1', sha256=revision))
+            operation = 'accept.' + _sha((draft['id'] + revision).encode())[:24]
+            require(set(handoff) == {'path', 'sha256', 'protocol', 'original'})
+            require(handoff['path'] == partition + '/staging/acceptance/' + operation + '.json')
+            endpoint(handoff['path'], handoff['sha256'])
+            prepared = handoff['original']
+            require(set(prepared) == {'manifest', 'draft_id', 'draft_sha256', 'authority', 'reason'})
+            require(prepared['draft_id'] == draft['id'] and prepared['draft_sha256'] == revision
+                    and prepared['authority'] == 'local'
+                    and prepared['reason'] in ('useful_new', 'useful_refinement', 'confirmation'))
+            manifest = prepared['manifest']
+            require(manifest['operation_id'] == operation and manifest['origin'] == 'current_session'
+                    and type(manifest['manifest_schema_version']) is int
+                    and manifest['manifest_schema_version'] == 3)
+            fingerprint = m._hash({k: v for k, v in manifest.items() if k != 'operation_id'})
+            identity = dict(partition=partition, operation_id=operation, manifest_fingerprint=fingerprint)
+            require(link['receipt_identity'] == identity)
+            receipt = link['receipt_binding']
+            require(set(receipt) == {'path', 'sha256'}
+                    and receipt['path'] == partition + '/receipts/' + operation + '.json')
+            endpoint(receipt['path'], receipt['sha256'])
+            receipts = [r for r in plan['receipts'] if r['identity'] == identity]
+            require(len(receipts) == 1)
+            archived = receipts[0]
+            require(archived['path'] == receipt['path'] and archived['sha256'] == receipt['sha256'])
+            require(archived['original']['operation_id'] == operation
+                    and archived['original']['manifest_fingerprint'] == fingerprint)
+            results, references = {}, []
+            for change in manifest['changes']:
+                require(set(change) in ({'path', 'json'}, {'path', 'lesson_patch'}))
+                match = re.fullmatch(r'\.session-learning/(lessons|evidence|cases)/([a-z0-9][a-z0-9._-]*)\.json', change['path'])
+                if match is None:
+                    raise ValueError('invalid legacy incoming source provenance')
+                folder, identifier = match.groups()
+                require(identifier not in results)
+                results[identifier] = m.CANONICAL[folder]
+                if 'json' in change:
+                    require(change['json']['id'] == identifier)
+                else:
+                    require(folder == 'lessons')
+                    patch = change['lesson_patch']
+                    require(set(patch) == {'expected_sha256', 'intent', 'operations'}
+                            and patch['intent'] == 'confirm' and len(patch['operations']) == 1)
+                    append = patch['operations'][0]
+                    require(set(append) == {'op', 'value'} and append['op'] == 'append_provenance'
+                            and set(append['value']) == {'evidence_id', 'signal'})
+                    if append['value'] not in references:
+                        references.append(append['value'])
+            require(sorted(results) == sorted(archived['original']['resulting_ids']))
+            require(handoff['protocol'] == 'legacy-unfinalized-' +
+                    ('confirmation-v1' if references else 'creation-v1'))
+            require(len(link['result_sources']) == len(results))
+            require({s['id']: s['type'] for s in link['result_sources']} == results)
+            require({s['id'] for s in link['reference_sources']} == {r['evidence_id'] for r in references}
+                    and len(link['reference_sources']) == len({r['evidence_id'] for r in references}))
+            canonical_paths = ['receipts/' + operation + '.json']
+            for binding in link['result_sources'] + link['reference_sources']:
+                require(set(binding) == {'partition', 'type', 'id', 'sha256'}
+                        and binding['partition'] == partition and binding['type'] in m.CANONICAL.values())
+                folder = next(k for k, v in m.CANONICAL.items() if v == binding['type'])
+                relative = folder + '/' + binding['id'] + '.json'
+                endpoint(partition + '/' + relative, binding['sha256'])
+                records = [r for r in plan['records'] if r['source'] == binding]
+                require(len(records) == 1 and records[0]['path'] == partition + '/' + relative)
+                for reference in references:
+                    if reference['evidence_id'] == binding['id']:
+                        require(binding['type'] == 'evidence'
+                                and records[0]['record']['signal'] == reference['signal'])
+                canonical_paths.append(relative)
+            canonical_dirs = {'.', *[str(Path(p).parent) for p in canonical_paths]}
+            directories(link['canonical_directories'], canonical_dirs, store)
+            staging = link['staging_binding']
+            require(set(staging) == {'root', 'directory_identities'} and staging['root'] == str(store))
+            directories(staging['directory_identities'],
+                        {'.', 'staging', 'staging/acceptance', 'staging/drafts'}, store)
+        except (KeyError, TypeError, AttributeError, StopIteration) as exc:
+            raise ValueError('invalid legacy incoming source provenance') from exc
+    return canonical, pins
+
+
 def _locations(plan, home, approved, original=None, authorization=None):
     """Original physical path checks, over the same closed lexical role map."""
     paths = _location_claims(plan, home, approved, original, authorization)
     _identity(home)
     for path in {*paths.values(), *[p for p in (original, authorization) if p is not None]}:
         _path(path)
+    for path, expected in paths.source_pins.items():
+        if _identity(path) != expected:
+            raise ValueError('historical source directory identity changed')
+    if paths.source_pins:
+        # M has already inventoried/derived the producer. Reuse that inventory,
+        # not another tree scan, for C1's nofollow/single-link descriptors before
+        # private preparation effects. Never serialize normalized source rows.
+        source = home / '.agents/learning/projects'
+        partitions = {path.relative_to(source).parts[0] for path in paths.source_pins}
+        for row in plan['source_inventory']:
+            if row['kind'] == 'file' and row['path'].split('/')[0] in partitions:
+                if _sha(_read(source / row['path'], PLAN_BYTES)) != row['sha256']:
+                    raise ValueError('physical historical source bytes changed')
+        for path, expected in paths.source_pins.items():
+            if _identity(path) != expected:
+                raise ValueError('historical source directory identity changed')
     identities = {}
     for path in {home, *paths.values()}:
         if path.exists():
@@ -223,10 +399,8 @@ def _location_claims(plan, home, approved, original=None, authorization=None):
     stores = {name: _lexical_path(d['store']) for name, d in plan['destinations'].items()}
     source_stores = {name: _lexical_path(root / '.session-learning') for name, root in origins.items()}
     canonical = [*stores.values(), *source_stores.values()]
-    for link in plan['historical_links']:
-        if 'canonical_domain' in link:
-            canonical.append(_lexical_path(link['canonical_domain']['store']))
-    canonical = sorted(set(canonical))
+    retained, source_pins = _historical_location_claims(plan, home)
+    canonical = sorted({*canonical, *retained})
     for protected in [source, *canonical, *roots.values(), *origins.values()]:
         if _overlap(base, protected):
             raise ValueError('private operational location overlaps source or publication root')
@@ -262,9 +436,11 @@ def _location_claims(plan, home, approved, original=None, authorization=None):
         paths['canonical-lock:' + name] = store if name == 'user' else roots[name]
     for index, store in enumerate(canonical):
         paths['retained-canonical:' + str(index)] = store
+    for path in sorted(source_pins):
+        paths['legacy-source:' + path.relative_to(source).as_posix()] = path
     if len(paths) > MAX_ITEMS:
         raise ValueError('directory binding cap exceeded')
-    return paths
+    return _LocationClaims(paths, source_pins)
 
 
 def _plan_input(raw, approved, home):
@@ -325,8 +501,14 @@ def _binding_claims(bindings, paths):
 def _closed_binding_claims(bindings, paths):
     """Shared closed binding codec; no filesystem acquisition or permissions."""
     m._shape(bindings, set(paths), 'directory bindings')
-    for role, value in bindings.items():
+    for value in bindings.values():
         m._shape(value, BINDING_FIELDS, 'directory binding')
+    for role, path in paths.items():
+        if path in getattr(paths, 'source_pins', {}):
+            row = bindings[role]
+            if (row['existed'] is not True or (row['device'], row['inode']) != paths.source_pins[path]):
+                raise ValueError('historical source binding identity mismatch')
+    for role, value in bindings.items():
         if value['path'] != str(paths[role]) or type(value['existed']) is not bool:
             raise ValueError('directory binding path mismatch')
         for field in ('device', 'inode', 'parent_device', 'parent_inode'):
@@ -401,7 +583,7 @@ def _check_owned_bindings(bindings, paths, plan, baselines, destination, owned_d
     prepared = backend._prepare_domain(plan, m._hash(plan), destination,
                                        baseline=baselines[destination])
     _owned_lock_binding(plan, dict(initial_directory_bindings=bindings), baselines,
-                        destination, prepared, owned_directories)
+                        destination, prepared, owned_directories, _paths=paths)
     _check_directory_appearances(bindings, paths, owned_directories)
 
 
@@ -495,7 +677,13 @@ def _exclusive(path, raw):
         stream.write(raw)
         stream.flush()
         os.fsync(stream.fileno())
+        identity = os.fstat(stream.fileno())
     _fsync_directory(path.parent)
+    current = _path(path).lstat()
+    if ((current.st_dev, current.st_ino, current.st_mode, current.st_nlink) !=
+            (identity.st_dev, identity.st_ino, identity.st_mode, identity.st_nlink)):
+        raise ValueError('exclusive private write identity changed')
+    return identity
 
 
 def _layout(base, job=None, ready=None):
@@ -512,7 +700,8 @@ def _layout(base, job=None, ready=None):
         return children
     if not base.exists():
         return
-    directory(base, ['jobs'] if (base / 'jobs').exists() else [])
+    _private_namespace(base)
+    directory(base, [name for name in ('jobs', 'history') if (base / name).exists()])
     jobs = base / 'jobs'
     if jobs.exists():
         for child in directory(jobs):
@@ -534,20 +723,42 @@ def _layout(base, job=None, ready=None):
             raise ValueError('private file must be regular exclusive 0600')
 
 
+class _PrivateOwner:
+    """Invocation-only terminal guard, bound to the actually locked descriptor."""
+    def __init__(self):
+        self.active = True
+        self.terminal: Callable | None = None
+
+    def require_alive(self):
+        if not self.active:
+            raise ValueError('private owner guard expired')
+
+
 @contextmanager
 def _ownership(base):
     """Lock the stable actual private base inode, never a global user store."""
     import fcntl
     descriptor = os.open(_path(base), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    owner = _PrivateOwner()
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise TimeoutError('coordinator private ownership is busy') from exc
-        if (os.fstat(descriptor).st_dev, os.fstat(descriptor).st_ino) != _identity(base):
-            raise ValueError('private lock directory identity changed')
-        yield
+        def pin():
+            info = os.fstat(descriptor)
+            if ((info.st_dev, info.st_ino) != _identity(base)
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise ValueError('private lock directory identity changed')
+        pin()
+        yield owner
+        pin()
+        if owner.terminal is not None:
+            owner.terminal()
+        pin()
     finally:
+        owner.active = False
+        owner.terminal = None
         os.close(descriptor)
 
 
@@ -771,6 +982,222 @@ def _blob_reference(value):
     return digest
 
 
+# Pure finalization representation only. None of these codecs is an authority
+# reader, phase admission, ownership proof, or permission to perform IO. Expected
+# values are constructible data: the live owner must independently derive the
+# complete original/after physical states, nested semantics and ownership.
+_TRANSITION_FIELDS = {'schema_version', 'source_inventory', 'historical_bindings',
+    'domains', 'directory_bindings', 'history_pointer', 'readiness',
+    'forward_prefix', 'inverse_prefix', 'controls'}
+_CONTROL_INTENT_FIELDS = {'schema_version', 'kind', 'job_id',
+    'approved_plan_file_sha256', 'authorization_sha256', 'direction', 'action',
+    'operation_id', 'rollback_intent_sha256', 'forward_control_result_sha256',
+    'target', 'ownership', 'expected_before_sha256', 'before_blob',
+    'expected_after_sha256', 'after_blob', 'expected_transition_sha256',
+    'directory_bindings'}
+_CONTROL_RESULT_FIELDS = {'schema_version', 'kind', 'job_id', 'operation_id',
+    'intent_sha256', 'observed_after_sha256', 'observed_transition_sha256'}
+
+
+def _representation_bytes(value):
+    """Existing serializer, with strict JSON input types (no coercing keys)."""
+    def check(item, depth=0):
+        if depth > MAX_DEPTH:
+            raise ValueError('representation depth exceeded')
+        if type(item) is dict:
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError('representation requires string keys')
+                check(child, depth + 1)
+        elif type(item) is list:
+            for child in item:
+                check(child, depth + 1)
+        elif item is not None and type(item) not in (str, bool, int, float):
+            raise ValueError('representation requires JSON types')
+    check(value)
+    try:
+        raw = m.engine._json_bytes(value)
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise ValueError('invalid representation') from exc
+    _closed_json(raw, _EVIDENCE_BYTES)
+    return raw
+
+
+def _representation_blob(reference, blobs):
+    """Read ONLY an explicitly supplied in-memory reference-keyed byte map."""
+    digest = _blob_reference(reference)
+    if type(blobs) is not dict:
+        raise ValueError('explicit raw blob map required')
+    raw = blobs.get(reference)
+    if type(raw) is not bytes or len(raw) > _EVIDENCE_BYTES or _sha(raw) != digest:
+        raise ValueError('representation blob SHA256/content mismatch')
+    return raw
+
+
+def _snapshot_shape(value):
+    m._shape(value, _TRANSITION_FIELDS, 'transition snapshot')
+    if type(value['schema_version']) is not int or value['schema_version'] != 1:
+        raise ValueError('invalid transition snapshot version')
+    # No new nested wire format: retain the independently supplied complete
+    # inventory/context/binding/control representations, compared without loss.
+    for key in _TRANSITION_FIELDS - {'schema_version'}:
+        if type(value[key]) not in (dict, list):
+            raise ValueError('complete nested transition representation required')
+    for key in ('domains', 'directory_bindings', 'history_pointer', 'readiness'):
+        if type(value[key]) is not dict:
+            raise ValueError('named transition mapping required')
+
+
+def _encode_transition_snapshot(value):
+    """Encode complete prospective data; does NOT validate a live world."""
+    _snapshot_shape(value)
+    return _representation_bytes(value)
+
+
+def _decode_transition_snapshot(raw, *, expected, reference, blobs):
+    """Pin exact saved RAW and every nested blobs/ reference, then typed data.
+
+    expected is mandatory, independently constructed complete data, never an IO
+    authority. Reordered JSON can compare logically equal but has a DIFFERENT raw
+    reference. No sampling/normalizing the retained bytes or filesystem fallback.
+    """
+    _encode_transition_snapshot(expected)
+    value = _closed_json(raw, _EVIDENCE_BYTES)
+    _snapshot_shape(value)
+    if _representation_blob(reference, blobs) != raw:
+        raise ValueError('transition raw reference mismatch')
+    _evidence_equal(value, expected, 'complete expected transition')
+    def references(item):
+        if type(item) is dict:
+            for child in item.values():
+                references(child)
+        elif type(item) is list:
+            for child in item:
+                references(child)
+        elif type(item) is str and item.startswith('blobs/'):
+            _representation_blob(item, blobs)
+    references(value)
+    return value
+
+
+def _control_intent_shape(value):
+    m._shape(value, _CONTROL_INTENT_FIELDS, 'forward control intent')
+    if type(value['schema_version']) is not int or value['schema_version'] != 1:
+        raise ValueError('invalid control version')
+    for field in ('kind', 'direction', 'action', 'target', 'ownership'):
+        if type(value[field]) is not str:
+            raise ValueError('invalid control enum type')
+    if value['kind'] != 'coordinator-control-intent-v1' or value['direction'] != 'forward':
+        raise ValueError('unsupported control kind/direction')
+    targets = {'activate-history': 'private-history-active', 'publish-ready': 'user-ready'}
+    if value['action'] not in targets or value['target'] != targets[value['action']]:
+        raise ValueError('unsupported fixed control action/target')
+    if value['rollback_intent_sha256'] is not None or value['forward_control_result_sha256'] is not None:
+        raise ValueError('forward controls require explicit null inverse bindings')
+    for field in ('job_id', 'approved_plan_file_sha256', 'authorization_sha256',
+                  'operation_id', 'expected_transition_sha256'):
+        backend._digest(value[field])
+    if type(value['directory_bindings']) is not dict:
+        raise ValueError('explicit control directory bindings required')
+    absent = value['expected_before_sha256'] is None
+    ownership = 'created-by-job' if absent else 'replaced-by-job'
+    if value['ownership'] != ownership or (value['action'] == 'publish-ready' and not absent):
+        raise ValueError('invalid forward control ownership/prestate')
+    operation = m._hash(['coordinator-control-v1', value['job_id'], 'forward',
+                         value['action'], value['expected_transition_sha256']])
+    if value['operation_id'] != operation:
+        raise ValueError('invalid forward control operation identity')
+
+
+def _control_raw_pair(digest, reference, raw, blobs, *, absence_allowed):
+    if digest is None or reference is None:
+        if not (absence_allowed and digest is None and reference is None and raw is None):
+            raise ValueError('invalid control absence/hash/blob pair')
+    else:
+        backend._digest(digest)
+        if _blob_reference(reference) != digest or type(raw) is not bytes:
+            raise ValueError('invalid control raw binding')
+        if _representation_blob(reference, blobs) != raw:
+            raise ValueError('control raw bytes mismatch')
+
+
+def _decode_forward_control_intent(raw, *, expected, before_raw, after_raw,
+                                   transition_raw, expected_transition, blobs):
+    """Decode a forward proposal, NOT a write capability or ownership proof.
+
+    before_raw is bytes or None (approved absence); after_raw is bytes. blobs
+    maps exact 'blobs/<sha256>' strings to bytes, including saved transition_raw.
+    expected is a complete independently constructed intent, never {} as skip.
+    """
+    _representation_bytes(expected)
+    _control_intent_shape(expected)
+    value = _closed_json(raw, _EVIDENCE_BYTES)
+    _control_intent_shape(value)
+    _evidence_equal(value, expected, 'expected forward control intent')
+    _control_raw_pair(value['expected_before_sha256'], value['before_blob'],
+                      before_raw, blobs, absence_allowed=True)
+    _control_raw_pair(value['expected_after_sha256'], value['after_blob'],
+                      after_raw, blobs, absence_allowed=False)
+    _decode_transition_snapshot(transition_raw, expected=expected_transition,
+        reference='blobs/' + value['expected_transition_sha256'], blobs=blobs)
+    return value
+
+
+def _encode_forward_control_intent(*, expected, before_raw, after_raw,
+                                   transition_raw, expected_transition, blobs):
+    """Same keyword inputs as decoder except raw; return deterministic bytes."""
+    raw = _representation_bytes(expected)
+    _decode_forward_control_intent(raw, expected=expected, before_raw=before_raw,
+        after_raw=after_raw, transition_raw=transition_raw,
+        expected_transition=expected_transition, blobs=blobs)
+    return raw
+
+
+def _decode_forward_control_result(raw, *, expected, intent_raw, expected_intent,
+        before_raw, after_raw, transition_raw, expected_transition,
+        after_transition_raw, expected_after_transition, blobs):
+    """Bind exact intent RAW, target afterbytes and independently expected RAW.
+
+    The owning controller must derive expected_after_transition AND its exact
+    after_transition_raw recipe independently, changing only the fixed target
+    and specified progress; this codec neither samples nor proves that world.
+    Returned dictionaries are detached observations, not persisted permissions.
+    """
+    _representation_bytes(expected)
+    m._shape(expected, _CONTROL_RESULT_FIELDS, 'expected control result')
+    value = _closed_json(raw, _EVIDENCE_BYTES)
+    m._shape(value, _CONTROL_RESULT_FIELDS, 'control result')
+    if (type(value['schema_version']) is not int or value['schema_version'] != 1
+            or type(value['kind']) is not str or value['kind'] != 'coordinator-control-result-v1'):
+        raise ValueError('invalid control result version/kind')
+    for field in _CONTROL_RESULT_FIELDS - {'schema_version', 'kind'}:
+        backend._digest(value[field])
+    _evidence_equal(value, expected, 'expected control result')
+    intent = _decode_forward_control_intent(intent_raw, expected=expected_intent,
+        before_raw=before_raw, after_raw=after_raw, transition_raw=transition_raw,
+        expected_transition=expected_transition, blobs=blobs)
+    if (value['job_id'] != intent['job_id'] or value['operation_id'] != intent['operation_id']
+            or value['intent_sha256'] != _sha(intent_raw)
+            or value['observed_after_sha256'] != intent['expected_after_sha256']):
+        raise ValueError('control result intent/afterstate mismatch')
+    _decode_transition_snapshot(after_transition_raw, expected=expected_after_transition,
+        reference='blobs/' + value['observed_transition_sha256'], blobs=blobs)
+    return value
+
+
+def _encode_forward_control_result(*, expected, intent_raw, expected_intent,
+        before_raw, after_raw, transition_raw, expected_transition,
+        after_transition_raw, expected_after_transition, blobs):
+    """Same keyword inputs as decoder except raw; return deterministic bytes."""
+    raw = _representation_bytes(expected)
+    _decode_forward_control_result(raw, expected=expected, intent_raw=intent_raw,
+        expected_intent=expected_intent, before_raw=before_raw, after_raw=after_raw,
+        transition_raw=transition_raw, expected_transition=expected_transition,
+        after_transition_raw=after_transition_raw,
+        expected_after_transition=expected_after_transition, blobs=blobs)
+    return raw
+
+
 def _lexical_path(value):
     """Strict absolute spelling only; never resolve/stat or repair input tokens."""
     if not isinstance(value, (str, Path)):
@@ -784,7 +1211,7 @@ def _lexical_path(value):
     return path
 
 
-def _original_directory_facts(plan, job, baselines):
+def _original_directory_facts(plan, job, baselines, *, _paths=None):
     """Closed logical nodes and ONLY original C1 physical anchors, without IO."""
     m._shape(baselines, set(plan['destinations']), 'original baselines')
     nodes, anchors, identities = {}, {}, {}
@@ -801,7 +1228,15 @@ def _original_directory_facts(plan, job, baselines):
         anchors[path], identities[pair] = pair, path
         node(path, 'directory')
     bindings = job['initial_directory_bindings']
-    _closed_binding_claims(bindings, {role: _lexical_path(row['path']) for role, row in bindings.items()})
+    # Binding-only live appearance callers already carry the exact derived
+    # role map. Full retained jobs derive it afresh, never from their own keys.
+    paths = _paths
+    if paths is None:
+        paths = _location_claims(plan, _lexical_path(job['home']), job['approved_plan_file_sha256'],
+                                 _lexical_path(job['original_plan_path']))
+    elif not isinstance(paths, _LocationClaims):
+        raise ValueError('derived original location claims required')
+    _closed_binding_claims(bindings, paths)
     for binding in bindings.values():
         path = _lexical_path(binding['path'])
         if binding['existed']:
@@ -831,13 +1266,13 @@ def _original_directory_facts(plan, job, baselines):
     return nodes, anchors
 
 
-def _scaffold_paths(plan, job, baselines, destination, prepared):
+def _scaffold_paths(plan, job, baselines, destination, prepared, *, _paths=None):
     """Minimal missing output-parent + actual lock-root closure from originals.
 
     This is a derivation of required paths, NEVER an observation of creation.
     All candidate constraints apply even to absent deletes/unchanged guards.
     """
-    nodes, anchors = _original_directory_facts(plan, job, baselines)
+    nodes, anchors = _original_directory_facts(plan, job, baselines, _paths=_paths)
     domain = plan['destinations'][destination]
     store, root = _lexical_path(domain['store']), _lexical_path(domain['root'])
     confinement = store if destination == 'user' else root
@@ -866,7 +1301,10 @@ def _scaffold_paths(plan, job, baselines, destination, prepared):
         missing = False
         while kind(path) == 'absent':
             missing = True
-            if any(_overlap(path, item) for item in protected):
+            if any(_overlap(path, item) and not (prepared is None
+                    and path in store.parents and path in item.parents) for item in protected):
+                # Readiness may need a shared absent learning ancestor, never
+                # the protected source/private/other-store endpoint or subtree.
                 raise ValueError('scaffold overlaps protected original location')
             required.add(path)
             path = path.parent
@@ -874,6 +1312,13 @@ def _scaffold_paths(plan, job, baselines, destination, prepared):
             raise ValueError('non-directory original candidate parent')
         if missing and path not in anchors:
             raise ValueError('missing original C1 parent identity anchor')
+    # None is the fixed readiness-only lock-root requirement, not a synthetic
+    # payload preparation. Writing callers retain the exact existing algorithm.
+    if prepared is None:
+        if destination != 'user':
+            raise ValueError('readiness scaffolding is USER-only')
+        need(confinement)
+        return tuple(sorted(required, key=lambda path: (len(path.parts), str(path))))
     for token, after in prepared['changes'].items():
         path = _lexical_path(token)
         if (path == confinement or not path.is_relative_to(confinement)
@@ -893,7 +1338,7 @@ def _scaffold_paths(plan, job, baselines, destination, prepared):
     return tuple(sorted(required, key=lambda path: (len(path.parts), str(path))))
 
 
-def _owned_lock_binding(plan, job, baselines, destination, prepared, owned_directories):
+def _owned_lock_binding(plan, job, baselines, destination, prepared, owned_directories, *, _paths=None):
     """Validate exact closed owned CLAIMS and derive a lock identity from facts.
 
     Claimed inode chains are representational inputs, not live provenance.
@@ -902,10 +1347,10 @@ def _owned_lock_binding(plan, job, baselines, destination, prepared, owned_direc
     import copy
     if type(owned_directories) not in (list, tuple):
         raise ValueError('owned directory rows required')
-    required = _scaffold_paths(plan, job, baselines, destination, prepared)
+    required = _scaffold_paths(plan, job, baselines, destination, prepared, _paths=_paths)
     if len(owned_directories) != len(required):
         raise ValueError('owned directory closure mismatch')
-    _, anchors = _original_directory_facts(plan, job, baselines)
+    _, anchors = _original_directory_facts(plan, job, baselines, _paths=_paths)
     identities = {pair: path for path, pair in anchors.items()}
     rows = []
     for path, row in zip(required, owned_directories):
@@ -1651,6 +2096,549 @@ def _acquire_writing_store_prefix(*, home_dir, job_id, prepared, progress=False,
     return state._replace(physical=tuple(sorted(physical.items())))
 
 
+def _private_namespace(base):
+    """Shared roots only, never a relaxation of an existing job's phase."""
+    _identity(base)
+    names = {p.name for p in base.iterdir()}
+    if names - {'jobs', 'history'}:
+        raise ValueError('unexpected private namespace')
+    _private_directory(base, names)
+    if 'history' in names:
+        _identity(base / 'history')
+        if stat.S_IMODE((base / 'history').lstat().st_mode) != 0o700:
+            raise ValueError('private history directory permissions must be 0700')
+
+
+class _ReadyFinalization(NamedTuple):
+    store: _CompletedStorePrefix
+    summary: dict
+    level: int
+    generation: Any
+    files: tuple
+    physical: tuple
+    staged: tuple
+    copied: tuple
+    arm: tuple
+    intent_raw: bytes
+    result_raw: bytes
+    pointer_raw: bytes
+
+
+def _private_finalization_tree(home, job_id):
+    """Bounded nofollow private acquisition, including empty/unknown nodes."""
+    base = _base(home)
+    _private_namespace(base)
+    files, physical = {}, {}
+    def directory(path):
+        _identity(path)
+        info = path.lstat()
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('private finalization directory permissions must be 0700')
+        physical[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+        children = list(path.iterdir())
+        if len(children) > MAX_ITEMS:
+            raise ValueError('private finalization fanout cap')
+        return children
+    def walk(path, depth=0):
+        if depth > 32 or len(physical) > 100000:
+            raise ValueError('private finalization tree cap')
+        for child in directory(path):
+            info = _path(child).lstat()
+            if stat.S_ISDIR(info.st_mode):
+                walk(child, depth + 1)
+            else:
+                relative = child.relative_to(base).as_posix()
+                cap = PLAN_BYTES if relative.endswith('/approved-plan.json') else _EVIDENCE_BYTES
+                raw, info = _read_checked(child, cap, private=True)
+                files[relative] = raw
+                physical[str(child)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+    directory(base)
+    for child in directory(base / 'jobs'):
+        backend._digest(child.name)
+        _identity(child)
+        if stat.S_IMODE(child.lstat().st_mode) != 0o700:
+            raise ValueError('private job directory permissions must be 0700')
+    walk(base / 'jobs' / job_id)
+    if (base / 'history').exists():
+        walk(base / 'history')
+    return files, physical
+
+
+def _ready_finalization_tree(home, job_id):
+    files, physical = _private_finalization_tree(home, job_id)
+    ready = home / '.agents/learning/user/ready.json'
+    _, info = _read_checked(ready, READY_BYTES)
+    physical[str(ready)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+    return files, physical
+
+
+def _unready_finalization_tree(home, job_id):
+    files, physical = _private_finalization_tree(home, job_id)
+    ready = _path(home / '.agents/learning/user/ready.json')
+    if ready.exists():
+        _, info = _read_checked(ready, READY_BYTES)
+        physical[str(ready)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
+    return files, physical
+
+
+def _ready_control_model(state, pointer):
+    """Independent expected snapshots from original review/completed proofs."""
+    import copy
+    job, plan = state.original_job, state.plan
+    domains = {}
+    for name in job['domain_order']:
+        domain = plan['destinations'][name]
+        after = state.evidence.get(name, {}).get('expected_after', domain)
+        revision_domain = dict(domain, revision=m._hash(after['inventory']),
+            context_sha256=m._hash(after['context_surfaces']))
+        domains[name] = dict(inventory=after['inventory'],
+            context_surfaces=after['context_surfaces'],
+            import_revision=backend._revision(revision_domain),
+            owned_directories=state.evidence.get(name, {}).get('owned_directories', []))
+    pre: dict = dict(schema_version=1, source_inventory=plan['source_inventory'],
+        historical_bindings=plan['historical_links'], domains=domains,
+        directory_bindings=job['initial_directory_bindings'],
+        history_pointer=dict(raw_sha256=None, raw_blob=None, ownership=None),
+        readiness=dict(job['initial_ready'], ownership=None),
+        forward_prefix=list(state.completed), inverse_prefix=[], controls={})
+    pre_raw = _encode_transition_snapshot(pre)
+    post = copy.deepcopy(pre)
+    post['history_pointer'] = dict(raw_sha256=_sha(pointer),
+        raw_blob='blobs/' + _sha(pointer), ownership='created-by-job')
+    post['forward_prefix'].append('activate-history')
+    post_raw = _encode_transition_snapshot(post)
+    blobs = {'blobs/' + key: raw for key, raw in state.blobs.items()}
+    for raw in (pointer, pre_raw, post_raw):
+        blobs['blobs/' + _sha(raw)] = raw
+    intent = dict(schema_version=1, kind='coordinator-control-intent-v1',
+        job_id=job['job_id'], approved_plan_file_sha256=job['approved_plan_file_sha256'],
+        authorization_sha256=job['authorization_sha256'], direction='forward',
+        action='activate-history', operation_id=m._hash(['coordinator-control-v1',
+            job['job_id'], 'forward', 'activate-history', _sha(pre_raw)]),
+        rollback_intent_sha256=None, forward_control_result_sha256=None,
+        target='private-history-active', ownership='created-by-job',
+        expected_before_sha256=None, before_blob=None, expected_after_sha256=_sha(pointer),
+        after_blob='blobs/' + _sha(pointer), expected_transition_sha256=_sha(pre_raw),
+        directory_bindings=job['initial_directory_bindings'])
+    args = dict(expected=intent, before_raw=None, after_raw=pointer,
+        transition_raw=pre_raw, expected_transition=pre, blobs=blobs)
+    intent_raw = _encode_forward_control_intent(**args)
+    result = dict(schema_version=1, kind='coordinator-control-result-v1',
+        job_id=job['job_id'], operation_id=intent['operation_id'], intent_sha256=_sha(intent_raw),
+        observed_after_sha256=_sha(pointer), observed_transition_sha256=_sha(post_raw))
+    result_raw = _encode_forward_control_result(expected=result, intent_raw=intent_raw,
+        expected_intent=intent, before_raw=None, after_raw=pointer,
+        transition_raw=pre_raw, expected_transition=pre, after_transition_raw=post_raw,
+        expected_after_transition=post, blobs=blobs)
+    arm = {'blobs/' + _sha(raw): raw for raw in (pointer, pre_raw, post_raw)}
+    arm['controls/history/activate.intent.json'] = intent_raw
+    return arm, intent_raw, result_raw
+
+
+def _acquire_ready_finalization(*, home_dir, job_id):
+    """Dedicated fixed initially-ready phase reader. No caller state permissions."""
+    import copy
+    import session_learning_effective_history as h
+    backend._digest(job_id)
+    home = _path(home_dir)
+    files, physical = _ready_finalization_tree(home, job_id)
+    prefix = 'jobs/' + job_id + '/'
+    def read(name):
+        try:
+            return files[prefix + name]
+        except KeyError as exc:
+            raise ValueError('missing finalization file: ' + name) from exc
+    summary = _bounded_json(read('job.json'), JOB_BYTES)
+    m._shape(summary, JOB_FIELDS, 'finalization job')
+    authraw, original_raw = read('authorization.json'), read('approved-plan.json')
+    approved = backend._digest(summary['approved_plan_file_sha256'])
+    auth = _authorization(authraw, approved, home, job_id, 'apply')
+    # Replay the complete store prefix independently; later fields are checked
+    # below, not fed into an old inspector with relaxed assertions.
+    completed = copy.deepcopy(summary)
+    completed['phase'] = 'applying'
+    completed['sequence'] = sum(2 if row['state'] == 'committed' else 1
+                                for row in summary['domains'].values())
+    completed['history'] = dict(generation=None, contexts_sha256=None, state='absent')
+    state = _derive_writing_store_prefix(summary_raw=m.engine._json_bytes(completed),
+        original_plan_raw=original_raw, authorization_raw=authraw,
+        original_plan_path=auth['original_plan_path'], home=home, job_id=job_id,
+        load_file=read, prepared=False, progress=True)
+    job = state.original_job
+    if not job['initial_ready']['existed']:
+        raise ValueError('initially-ready migration required; unready finalization unavailable')
+    if tuple(job['domain_order']) != state.completed:
+        raise ValueError('all stores must be complete before history finalization')
+    ready, readyraw = _ready(home)
+    _evidence_equal(ready, job['initial_ready'], 'initial ready unchanged')
+    if readyraw != state.blobs[ready['raw_sha256']]:
+        raise ValueError('initial ready bytes changed')
+    built = h.derive_generation(state.plan, home=home, job_id=job_id,
+        approved_plan_file_sha256=approved, predecessor_pointer_sha256=None)
+    candidate = dict(built.files)
+    pointer = candidate.pop('history/active.json')
+    generation_prefix = 'history/generations/' + built.generation + '/'
+    copied = {key: raw for key, raw in candidate.items() if key.startswith(generation_prefix)}
+    staged = {prefix + 'history-staged/' + key[len(generation_prefix):]: raw
+              for key, raw in copied.items()}
+    source_blobs = {key: raw for key, raw in candidate.items() if key.startswith(prefix + 'blobs/')}
+    arm, intentraw, resultraw = _ready_control_model(state, pointer)
+    arm = {prefix + key: raw for key, raw in arm.items()}
+    expected = {prefix + key: raw for key, raw in state.closure[3]}
+    expected[prefix + 'job.json'] = read('job.json')
+    h.preflight_file_union(expected, source_blobs, staged, copied, arm,
+        {prefix + 'controls/history/activate.result.json': resultraw})
+    stage_present = any(key.startswith(prefix + 'history-staged/') for key in files)
+    copy_present = any(key.startswith('history/generations/') for key in files)
+    armed = prefix + 'controls/history/activate.intent.json' in files
+    resultname = prefix + 'controls/history/activate.result.json'
+    result_present = resultname in files
+    active = 'history/active.json' in files
+    if stage_present:
+        expected.update(source_blobs)
+        expected.update(staged)
+        if copy_present:
+            expected.update(copied)
+    elif copy_present:
+        raise ValueError('generation copy without complete staging')
+    if armed:
+        if not stage_present or not copy_present:
+            raise ValueError('history intent requires complete stage and generation copy')
+        expected.update(arm)
+    if active:
+        if not armed or files['history/active.json'] != pointer:
+            raise ValueError('unrelated or unowned active history; successor maintenance required')
+        expected['history/active.json'] = pointer
+    if result_present:
+        if not armed or not active:
+            raise ValueError('history result without owned activation')
+        expected[resultname] = resultraw
+    choices = []
+    for level in range(4):
+        value = copy.deepcopy(completed)
+        if level:
+            value['history'] = dict(generation=built.generation,
+                contexts_sha256=built.contexts_sha256, state='staged' if level == 1 else 'active')
+            value['sequence'] += level
+            value['phase'] = 'applying' if level == 1 else 'history-durable' if level == 2 else 'finalized'
+        if m._hash(value) == m._hash(summary):
+            choices.append(level)
+    if len(choices) != 1:
+        raise ValueError('illegal ready finalization summary/evidence phase')
+    level = choices[0]
+    if ((level and not (stage_present and copy_present)) or (armed and not level)
+            or (level >= 2 and not (result_present and active))):
+        raise ValueError('finalization summary lacks phase evidence')
+    if files != expected:
+        raise ValueError('unknown partial or substituted finalization evidence')
+    # Exact implicit directory closure. Empty or temporary trees are not gaps.
+    directories = {str(_base(home)), str(_base(home) / 'jobs')}
+    for name in expected:
+        parent = (_base(home) / name).parent
+        while parent != _base(home):
+            directories.add(str(parent))
+            parent = parent.parent
+    actual_dirs = {name for name, info in physical.items() if stat.S_ISDIR(info[2])}
+    if actual_dirs != directories:
+        raise ValueError('unknown or incomplete finalization directory closure')
+    return _ReadyFinalization(state, summary, level, built, tuple(sorted(files.items())),
+        tuple(sorted(physical.items())), tuple(sorted(dict(source_blobs, **staged).items())),
+        tuple(sorted(copied.items())), tuple(sorted(arm.items())), intentraw, resultraw, pointer)
+
+
+def _read_ready_finalization_inputs(*, home_dir, job_id):
+    value = _acquire_ready_finalization(home_dir=home_dir, job_id=job_id)
+    files = dict(value.files)
+    prefix = 'jobs/' + job_id + '/'
+    return tuple(files[prefix + name] for name in ('job.json', 'approved-plan.json', 'authorization.json'))
+
+
+def _revalidate_ready_finalization_authority(**locators):
+    if type(locators.get('action')) is not str or locators['action'] not in {'apply', 'resume'}:
+        raise ValueError('explicit forward migration action required')
+    return _authority_inputs(**locators, reader=_read_ready_finalization_inputs)
+
+
+def _unready_publish_model(state, pointer, *, readiness_rows=()):
+    """Exact absent-ready control from retained originals and owned store pins."""
+    import copy
+    job = state.original_job
+    if job['initial_ready'] != dict(existed=False, raw_sha256=None, raw_blob=None):
+        raise ValueError('publish-ready requires independently derived initial absence')
+    if 'user' in state.evidence:
+        if readiness_rows:
+            raise ValueError('writing USER cannot add readiness-only ownership')
+    else:
+        _owned_lock_binding(state.plan, job, state.baselines, 'user', None, readiness_rows)
+    history_arm, history_intent, history_result = _ready_control_model(state, pointer)
+    history = _closed_json(history_result, _EVIDENCE_BYTES)
+    pre = _closed_json(history_arm['blobs/' + history['observed_transition_sha256']], _EVIDENCE_BYTES)
+    bindings = dict(initial=job['initial_directory_bindings'],
+        stores={name: state.evidence[name]['owned_directories'] for name in state.completed
+                if name in state.evidence})
+    if 'user' not in state.evidence:
+        bindings['stores']['user'] = list(readiness_rows)
+        user = pre['domains']['user']
+        user['owned_directories'] = list(readiness_rows)
+        if state.plan['destinations']['user']['inventory'] == [dict(path='.', kind='absent')]:
+            user['inventory'] = [dict(path='.', kind='directory')]
+            domain = dict(state.plan['destinations']['user'], revision=m._hash(user['inventory']))
+            user['import_revision'] = backend._revision(domain)
+    pre['directory_bindings'] = bindings
+    pre['controls'] = {'activate-history': dict(intent_sha256=_sha(history_intent),
+                                              result_sha256=_sha(history_result))}
+    ready = m.engine._json_bytes(m.engine.USER_STORE_READY)
+    pre_raw = _encode_transition_snapshot(pre)
+    post = copy.deepcopy(pre)
+    post['readiness'] = dict(existed=True, raw_sha256=_sha(ready),
+        raw_blob='blobs/' + _sha(ready), ownership='created-by-job')
+    user = post['domains']['user']
+    user['inventory'] = sorted(user['inventory'] + [dict(path='ready.json', kind='file',
+        sha256=_sha(ready))], key=lambda row: row['path'])
+    domain = dict(state.plan['destinations']['user'], revision=m._hash(user['inventory']),
+                  context_sha256=m._hash(user['context_surfaces']))
+    user['import_revision'] = backend._revision(domain)
+    post['forward_prefix'].append('publish-ready')
+    intent = dict(schema_version=1, kind='coordinator-control-intent-v1',
+        job_id=job['job_id'], approved_plan_file_sha256=job['approved_plan_file_sha256'],
+        authorization_sha256=job['authorization_sha256'], direction='forward', action='publish-ready',
+        operation_id=m._hash(['coordinator-control-v1', job['job_id'], 'forward',
+                             'publish-ready', _sha(pre_raw)]),
+        rollback_intent_sha256=None, forward_control_result_sha256=None,
+        target='user-ready', ownership='created-by-job', expected_before_sha256=None,
+        before_blob=None, expected_after_sha256=_sha(ready), after_blob='blobs/' + _sha(ready),
+        expected_transition_sha256=_sha(pre_raw), directory_bindings=bindings)
+    blobs = {'blobs/' + key: raw for key, raw in state.blobs.items()}
+    blobs.update({key: raw for key, raw in history_arm.items() if key.startswith('blobs/')})
+    blobs.update({'blobs/' + _sha(raw): raw for raw in (ready, pre_raw)})
+    intent_raw = _encode_forward_control_intent(expected=intent, before_raw=None,
+        after_raw=ready, transition_raw=pre_raw, expected_transition=pre, blobs=blobs)
+    post['controls']['publish-ready'] = dict(intent_sha256=_sha(intent_raw))
+    post_raw = _encode_transition_snapshot(post)
+    blobs['blobs/' + _sha(post_raw)] = post_raw
+    result = dict(schema_version=1, kind='coordinator-control-result-v1', job_id=job['job_id'],
+        operation_id=intent['operation_id'], intent_sha256=_sha(intent_raw),
+        observed_after_sha256=_sha(ready), observed_transition_sha256=_sha(post_raw))
+    result_raw = _encode_forward_control_result(expected=result, intent_raw=intent_raw,
+        expected_intent=intent, before_raw=None, after_raw=ready, transition_raw=pre_raw,
+        expected_transition=pre, after_transition_raw=post_raw,
+        expected_after_transition=post, blobs=blobs)
+    arm = {'blobs/' + _sha(raw): raw for raw in (ready, pre_raw, post_raw)}
+    arm['controls/readiness/publish.intent.json'] = intent_raw
+    return arm, intent_raw, result_raw, ready
+
+
+def _unready_summary(state, generation, level):
+    import copy
+    value = copy.deepcopy(_bounded_json(state.closure[0], JOB_BYTES))
+    if level:
+        value['sequence'] += level
+        value['history'] = dict(generation=generation.generation,
+            contexts_sha256=generation.contexts_sha256, state='staged' if level == 1 else 'active')
+        value['phase'] = 'applying' if level == 1 else 'finalized' if level == 5 else 'history-durable'
+    if level >= 3:
+        value['readiness'] = dict(created_by_job=level >= 4, expected_before_sha256=None,
+            expected_after_sha256=_sha(m.engine._json_bytes(m.engine.USER_STORE_READY)),
+            state='published' if level >= 4 else 'prepared')
+    return value
+
+
+def _original_unwritten_baselines(plan):
+    """Read ONLY enumerated unchanged original bytes, never capture an aftertree.
+
+    The caller must separately prove the complete real control/world and pins.
+    This has no persistence or source-overlay authority.
+    """
+    baselines = {}
+    for name, domain in plan['destinations'].items():
+        files = []
+        for row in domain['inventory']:
+            if row['kind'] == 'file':
+                raw = _read(_path(Path(domain['store']) / row['path']), PLAN_BYTES)
+                if _sha(raw) != row['sha256']:
+                    raise ValueError('unchanged original canonical bytes changed')
+                files.append(dict(path=row['path'], raw=raw))
+        context = []
+        for token, digest in domain['context_surfaces']:
+            path = _path(Path(domain['root']) / token)
+            raw = _read(path, PLAN_BYTES) if digest is not None else None
+            if (digest is None and path.exists()) or (raw is not None and _sha(raw) != digest):
+                raise ValueError('unchanged original context changed')
+            context.append(dict(path=token, raw=raw))
+        baseline = dict(schema_version=1, destination=name, store=domain['store'],
+                        files=files, context=context)
+        backend._baseline_bytes(plan, name, baseline)
+        baselines[name] = baseline
+    return baselines
+
+
+def _unready_readiness_rows(state):
+    """Claims only from an already closed exact readiness arm."""
+    if 'user' in state.store.evidence:
+        return None
+    prefix = 'jobs/' + state.store.original_job['job_id'] + '/'
+    raw = dict(state.files).get(prefix + 'controls/readiness/publish.intent.json')
+    return None if raw is None else _closed_json(raw, _EVIDENCE_BYTES)['directory_bindings']['stores']['user']
+
+
+def _acquire_unready_finalization(*, home_dir, job_id):
+    """Closed initially-unready reader; no caller world permissions."""
+    import copy
+    import session_learning_effective_history as h
+    backend._digest(job_id)
+    home = _path(home_dir)
+    files, physical = _unready_finalization_tree(home, job_id)
+    prefix = 'jobs/' + job_id + '/'
+    def read(name):
+        try:
+            return files[prefix + name]
+        except KeyError as exc:
+            raise ValueError('missing finalization file: ' + name) from exc
+    summary = _bounded_json(read('job.json'), JOB_BYTES)
+    m._shape(summary, JOB_FIELDS, 'finalization job')
+    authraw, original_raw = read('authorization.json'), read('approved-plan.json')
+    approved = backend._digest(summary['approved_plan_file_sha256'])
+    auth = _authorization(authraw, approved, home, job_id, 'apply')
+    # Replay the complete store prefix independently; later fields are checked
+    # below, not fed into an old inspector with relaxed assertions.
+    completed = copy.deepcopy(summary)
+    completed['phase'] = 'applying'
+    completed['sequence'] = sum(2 if row['state'] == 'committed' else 1
+                                for row in summary['domains'].values())
+    completed['history'] = dict(generation=None, contexts_sha256=None, state='absent')
+    completed['readiness'] = dict(created_by_job=False, expected_before_sha256=None,
+                                  expected_after_sha256=None, state='unchanged')
+    state = _derive_writing_store_prefix(summary_raw=m.engine._json_bytes(completed),
+        original_plan_raw=original_raw, authorization_raw=authraw,
+        original_plan_path=auth['original_plan_path'], home=home, job_id=job_id,
+        load_file=read, prepared=False, progress=True)
+    job = state.original_job
+    if job['initial_ready'] != dict(existed=False, raw_sha256=None, raw_blob=None):
+        raise ValueError('initially-unready migration required')
+    if any(row['path'] == 'ready.json' for row in state.plan['destinations']['user']['inventory']):
+        raise ValueError('original inventory contradicts initial ready absence')
+    if tuple(job['domain_order']) != state.completed:
+        raise ValueError('all stores must be complete before finalization')
+    if not state.evidence:
+        state = state._replace(baselines=_original_unwritten_baselines(state.plan))
+    built = h.derive_generation(state.plan, home=home, job_id=job_id,
+        approved_plan_file_sha256=approved, predecessor_pointer_sha256=None)
+    candidate = dict(built.files)
+    pointer = candidate.pop('history/active.json')
+    generation_prefix = 'history/generations/' + built.generation + '/'
+    copied = {key: raw for key, raw in candidate.items() if key.startswith(generation_prefix)}
+    staged = {prefix + 'history-staged/' + key[len(generation_prefix):]: raw
+              for key, raw in copied.items()}
+    source_blobs = {key: raw for key, raw in candidate.items() if key.startswith(prefix + 'blobs/')}
+    arm, intentraw, resultraw = _ready_control_model(state, pointer)
+    ready_intent_name = prefix + 'controls/readiness/publish.intent.json'
+    readiness_rows = []
+    if ready_intent_name in files and 'user' not in state.evidence:
+        claim = _closed_json(files[ready_intent_name], _EVIDENCE_BYTES)
+        try:
+            readiness_rows = claim['directory_bindings']['stores']['user']
+        except (KeyError, TypeError) as exc:
+            raise ValueError('complete readiness directory claims required') from exc
+    if ready_intent_name in files or 'user' in state.evidence:
+        readyarm, _, readyresult, readyraw = _unready_publish_model(state, pointer,
+            readiness_rows=readiness_rows)
+        readyarm = {prefix + key: raw for key, raw in readyarm.items()}
+    else:
+        # An UNARMED N+3 still demands original roots. Never invent future
+        # inode-bearing claims merely to compute a possible arm.
+        readyarm, readyresult = {}, b''
+        readyraw = m.engine._json_bytes(m.engine.USER_STORE_READY)
+    arm = {prefix + key: raw for key, raw in arm.items()}
+    expected = {prefix + key: raw for key, raw in state.closure[3]}
+    expected[prefix + 'job.json'] = read('job.json')
+    h.preflight_file_union(expected, source_blobs, staged, copied, arm,
+        {prefix + 'controls/history/activate.result.json': resultraw}, readyarm,
+        {prefix + 'controls/readiness/publish.result.json': readyresult})
+    stage_present = any(key.startswith(prefix + 'history-staged/') for key in files)
+    copy_present = any(key.startswith('history/generations/') for key in files)
+    armed = prefix + 'controls/history/activate.intent.json' in files
+    resultname = prefix + 'controls/history/activate.result.json'
+    result_present = resultname in files
+    active = 'history/active.json' in files
+    if stage_present:
+        expected.update(source_blobs)
+        expected.update(staged)
+        if copy_present:
+            expected.update(copied)
+    elif copy_present:
+        raise ValueError('generation copy without complete staging')
+    if armed:
+        if not stage_present or not copy_present:
+            raise ValueError('history intent requires complete stage and generation copy')
+        expected.update(arm)
+    if active:
+        if not armed or files['history/active.json'] != pointer:
+            raise ValueError('unrelated or unowned active history; successor maintenance required')
+        expected['history/active.json'] = pointer
+    if result_present:
+        if not armed or not active:
+            raise ValueError('history result without owned activation')
+        expected[resultname] = resultraw
+    ready_intent = prefix + 'controls/readiness/publish.intent.json'
+    ready_result = prefix + 'controls/readiness/publish.result.json'
+    ready_armed, ready_recorded = ready_intent in files, ready_result in files
+    observed_ready, observed_raw = _ready(home)
+    if ready_armed:
+        if not (result_present and active):
+            raise ValueError('readiness requires durable history result')
+        expected.update(readyarm)
+    if observed_ready['existed']:
+        if not ready_armed or observed_raw != readyraw:
+            raise ValueError('unowned or substituted user readiness')
+    if ready_recorded:
+        if not ready_armed or not observed_ready['existed']:
+            raise ValueError('readiness result without owned publication')
+        expected[ready_result] = readyresult
+    choices = [level for level in range(6)
+               if m._hash(_unready_summary(state, built, level)) == m._hash(summary)]
+    if len(choices) != 1:
+        raise ValueError('illegal ready finalization summary/evidence phase')
+    level = choices[0]
+    if ((level and not (stage_present and copy_present)) or (armed and not level)
+            or (level >= 2 and not (result_present and active))):
+        raise ValueError('finalization summary lacks phase evidence')
+    if ((ready_armed and level < 3) or (level >= 4 and not ready_recorded)
+            or (observed_ready['existed'] and level < 3)):
+        raise ValueError('readiness summary lacks exact phase evidence')
+    if files != expected:
+        raise ValueError('unknown partial or substituted finalization evidence')
+    # Exact implicit directory closure. Empty or temporary trees are not gaps.
+    directories = {str(_base(home)), str(_base(home) / 'jobs')}
+    for name in expected:
+        parent = (_base(home) / name).parent
+        while parent != _base(home):
+            directories.add(str(parent))
+            parent = parent.parent
+    actual_dirs = {name for name, info in physical.items() if stat.S_ISDIR(info[2])}
+    if actual_dirs != directories:
+        raise ValueError('unknown or incomplete finalization directory closure')
+    paths = _locations(state.plan, home, approved, _path(auth['original_plan_path']))
+    _check_completed_store_bindings(state.plan, job, state.baselines, paths,
+        state.completed, state.evidence,
+        _readiness_rows=readiness_rows if ready_armed and 'user' not in state.evidence else None)
+    return _ReadyFinalization(state, summary, level, built, tuple(sorted(files.items())),
+        tuple(sorted(physical.items())), tuple(sorted(dict(source_blobs, **staged).items())),
+        tuple(sorted(copied.items())), tuple(sorted(arm.items())), intentraw, resultraw, pointer)
+
+
+def _read_unready_finalization_inputs(*, home_dir, job_id):
+    value = _acquire_unready_finalization(home_dir=home_dir, job_id=job_id)
+    files = dict(value.files)
+    prefix = 'jobs/' + job_id + '/'
+    return tuple(files[prefix + name] for name in ('job.json', 'approved-plan.json', 'authorization.json'))
+
+
+def _revalidate_unready_finalization_authority(**locators):
+    if type(locators.get('action')) is not str or locators['action'] not in {'apply', 'resume'}:
+        raise ValueError('explicit forward migration action required')
+    return _authority_inputs(**locators, reader=_read_unready_finalization_inputs)
+
+
 def _read_completed_store_inputs(*, home_dir, job_id):
     return _acquire_completed_store_prefix(home_dir=home_dir, job_id=job_id).closure
 
@@ -1677,7 +2665,8 @@ def _revalidate_completed_store_authority(*, home_dir, job_id, approved_plan_fil
         authorization_file=authorization_file, action=action, reader=_read_completed_store_inputs)
 
 
-def _check_completed_store_bindings(plan, job, baselines, paths, completed, evidence):
+def _check_completed_store_bindings(plan, job, baselines, paths, completed, evidence,
+                                    *, _readiness_rows=None):
     """Independently validate each original/owned closure, THEN all-role union."""
     _, anchors = _original_directory_facts(plan, job, baselines)
     identities = {pair: path for path, pair in anchors.items()}
@@ -1695,6 +2684,16 @@ def _check_completed_store_bindings(plan, job, baselines, paths, completed, evid
             path, pair = Path(row['path']), (row['device'], row['inode'])
             if path in anchors or pair in identities:
                 raise ValueError('cross-store owned directory alias or overlap')
+            anchors[path], identities[pair] = pair, path
+            union.append(row)
+    if _readiness_rows is not None:
+        if 'user' in evidence:
+            raise ValueError('readiness rows cannot replace writing evidence')
+        _, rows = _owned_lock_binding(plan, job, baselines, 'user', None, _readiness_rows)
+        for row in rows:
+            path, pair = Path(row['path']), (row['device'], row['inode'])
+            if path in anchors or pair in identities:
+                raise ValueError('readiness directory alias or overlap')
             anchors[path], identities[pair] = pair, path
             union.append(row)
     _check_directory_appearances(job['initial_directory_bindings'], paths, union)
@@ -1849,8 +2848,8 @@ def _close_private_domain_tree(home, job_id, referenced, names):
     """Shared physical directories; fixed readers select exact closed names."""
     base = _base(home)
     jobpath = base / 'jobs' / job_id
-    # Do not widen the public C1 layout, even indirectly through a phase flag.
-    _private_directory(base, ['jobs'])
+    # Shared namespace only; each old per-job reader remains phase-exact.
+    _private_namespace(base)
     jobs = base / 'jobs'
     _identity(jobs)
     if stat.S_IMODE(jobs.lstat().st_mode) != 0o700:
@@ -2416,6 +3415,30 @@ def _write_prearm_files(*, home, jobpath, plan, job, value, blobs):
     if observed[3] != raw:
         raise ValueError('persisted prearm readback differs')
     return raw
+
+
+def _directory_successor_bindings(bindings, owned):
+    """Pure expected role successor from actual validated created rows only."""
+    import copy
+    result = copy.deepcopy(bindings)
+    rows = {row['path']: row for row in owned}
+    for value in result.values():
+        if value['existed']:
+            continue
+        chain = value['scaffolding']
+        created = [name for name in chain if name in rows]
+        if not created:
+            continue
+        if created != chain[:len(created)]:
+            raise ValueError('non-prefix owned binding successor')
+        row = rows[created[-1]]
+        if len(created) == len(chain):
+            value.update(existed=True, device=row['device'], inode=row['inode'],
+                parent_path=None, parent_device=None, parent_inode=None, scaffolding=[])
+        else:
+            value.update(parent_path=row['path'], parent_device=row['device'],
+                         parent_inode=row['inode'], scaffolding=chain[len(created):])
+    return result
 
 
 class _DirectoryCreation:

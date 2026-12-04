@@ -570,10 +570,66 @@ def validate_draft_record(e, value, identity):
         raise ValueError("invalid draft field type or structure") from exc
 
 
-def drafts(e, root, home=None, *, draft_id=None):
+_HISTORY = None
+
+
+def _history_module():
+    # Engine loads X by filename without sys.path/sys.modules registration.
+    # H has only stdlib dependencies and decorator-independent immutable data.
+    global _HISTORY
+    if _HISTORY is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('session_learning_effective_history',
+            Path(__file__).with_name('session_learning_effective_history.py'))
+        if spec is None or spec.loader is None:
+            raise ValueError('qualified history reader unavailable')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _HISTORY = module
+    return _HISTORY
+
+
+def effective_history(e, root, *, home=None, draft_id=None, operation_id=None):
+    result = _history_module().lookup_effective_history(home_path(home),
+        {'partition': e.project_key(root), 'origin_root': str(Path(root).resolve())},
+        draft_id=draft_id, operation_id=operation_id)
+    if result['outcome'] != 'present':
+        return result
+    entry = result['entry']
+    return {'outcome': 'present', 'historical_status': entry['historical_status'],
+            'effective_terminal': True, 'family': entry['family'],
+            'association': entry['association'], 'verification': entry['verification'],
+            'reviewed_disposition': entry['reviewed_outcomes']['disposition'],
+            'bookkeeping': result['bookkeeping']}
+
+
+def _history_gate(e, root, *, home=None, draft_id=None, operation_id=None, automatic=False):
+    history = effective_history(e, root, home=home, draft_id=draft_id, operation_id=operation_id)
+    if history['outcome'] == 'invalid-present-history':
+        raise ValueError('qualified historical association requires reviewed maintenance')
+    if automatic and history['outcome'] == 'present':
+        raise ValueError('historical terminal work requires explicit reviewed maintenance')
+    return history
+
+
+def _effective_totals(views):
+    histories = [view['effective_history'] for view in views if view['effective_history']['outcome'] == 'present']
+    return {'historical_statuses': dict(Counter(value['historical_status'] for value in histories)),
+            'historical_outcomes': dict(Counter(value['reviewed_disposition'] for value in histories))}
+
+
+def is_effectively_reviewable(view):
+    return (view['record']['disposition'] in REVIEWABLE
+            and view['effective_history']['outcome'] not in {'present', 'invalid-present-history'})
+
+
+def drafts(e, root, home=None, *, draft_id=None, views=False):
     directory = staging(e, root, home) / "drafts"
     result, issues = [], []
     paths = [directory / (draft_id + ".json")] if draft_id is not None else sorted(directory.glob("draft.*.json"))
+    if not paths:
+        issues.extend(_history_module().context_map_issues(home_path(home),
+            {'partition': e.project_key(root), 'origin_root': str(Path(root).resolve())}))
     for path in paths:
         try:
             value = read_json(path, limit=MAX_DRAFT_BYTES)
@@ -582,10 +638,15 @@ def drafts(e, root, home=None, *, draft_id=None):
             original = {key: value[key] for key in fields}
             if normalize_draft(e, root, original, home) != original:
                 raise ValueError("draft content must be normalized with a matching fingerprint")
-            if value["disposition"] == "accepted":
+            history = effective_history(e, root, home=home, draft_id=value['id'])
+            if (value["disposition"] == "accepted"
+                    and history['outcome'] not in {'present', 'invalid-present-history'}):
                 accepted = value["accepted"]
                 receipt_path(e, root, accepted["authority"], accepted["operation_id"], home)
-            result.append(value)
+            if history['outcome'] == 'invalid-present-history':
+                issues.append({'file': path.name, 'kind': 'effective-history',
+                               'error': 'qualified history requires reviewed maintenance'})
+            result.append({'record': value, 'effective_history': history} if views else value)
         except (OSError, ValueError, KeyError) as exc:
             issues.append({"file": path.name, "error": str(exc)})
     return result, issues
@@ -594,18 +655,33 @@ def drafts(e, root, home=None, *, draft_id=None):
 def draft_overview(e, root, *, home=None):
     """Read-only backlog/recovery counts; staging errors cannot look like an empty queue."""
     with e.writer_lock(root, authority="local"):
-        records, issues = drafts(e, root, home)
-        by_id = {v["id"]: v for v in records}
+        views, issues = drafts(e, root, home, views=True)
+        by_id = {v['record']['id']: v for v in views}
         interrupted = 0
         for path in sorted((staging(e, root, home) / "acceptance").glob("accept.*.json")):
             try:
                 prepared = read_json(path)
-                draft = by_id[prepared["draft_id"]]
+                view = by_id[prepared["draft_id"]]
+                draft = view['record']
+                history = view['effective_history']
+                # Optional annotation loss preserves the existing loose raw
+                # handoff diagnostics; it is not a new normal-protocol fence.
+                if history['outcome'] != 'annotations-unavailable':
+                    history = effective_history(e, root, home=home, draft_id=draft['id'],
+                                                operation_id=prepared['manifest']['operation_id'])
+                if history['outcome'] == 'invalid-present-history':
+                    issues.append({'file': path.name, 'kind': 'effective-history',
+                                   'error': 'qualified history requires reviewed maintenance'})
+                if history['outcome'] in {'present', 'invalid-present-history'}:
+                    continue
                 if (draft.get("accepted") or {}).get("operation_id") != prepared["manifest"]["operation_id"]:
                     interrupted += 1
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 issues.append({"file": path.name, "error": str(exc)})
-        return {"reviewable": sum(v["disposition"] in REVIEWABLE for v in records),
+        return {**_effective_totals(views),
+                "draft_dispositions": dict(Counter(v['record']['disposition'] for v in views)),
+                "reviewable": sum(is_effectively_reviewable(v) for v in views),
+                "historical_terminal": sum(v['effective_history']['outcome'] == 'present' for v in views),
                 "interrupted_acceptance": interrupted, "issue_total": len(issues),
                 "issues": issues[:6], "issues_truncated": len(issues) > 6}
 
@@ -617,20 +693,22 @@ def read_draft(e, root, draft_id, *, home=None):
     with e.writer_lock(root, authority="local"):
         e._within_root(staging(e, root, home), staging(e, root, home) / "drafts" / (draft_id + ".json"))
         # Reuse the same validation as discovery, restricted to the selected file.
-        records, issues = drafts(e, root, home, draft_id=draft_id)
+        records, issues = drafts(e, root, home, draft_id=draft_id, views=True)
         if issues:
             raise ValueError(issues[0]["error"])
         if not records:
             raise ValueError(f"draft not found: {draft_id}")
-        value = records[0]
-        return {"authority": "local", "id": draft_id, "expected_sha256": e.canonical_record_sha256(value), "record": value}
+        view = records[0]
+        value = view['record']
+        return {"authority": "local", "id": draft_id, "expected_sha256": e.canonical_record_sha256(value),
+                "record": value, "effective_history": view['effective_history']}
 
 
 def pending(e, root, *, home=None, page=1, summary=False):
     if page < 1:
         raise ValueError("page must be positive")
-    records, issues = drafts(e, root, home)
-    reviewable = sorted((v for v in records if v["disposition"] in REVIEWABLE), key=lambda v: (v["created_at"], v["id"]))
+    views, issues = drafts(e, root, home, views=True)
+    reviewable = sorted((v['record'] for v in views if is_effectively_reviewable(v)), key=lambda v: (v["created_at"], v["id"]))
     selected = reviewable[(page - 1) * 20:page * 20]
     items = [{**v, "expected_sha256": e.canonical_record_sha256(v),
               "age_days": max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(v["created_at"])).days)} for v in selected]
@@ -640,7 +718,9 @@ def pending(e, root, *, home=None, page=1, summary=False):
                   "statement": v["proposed_guidance"]["statement"][:240],
                   "statement_truncated": len(v["proposed_guidance"]["statement"]) > 240,
                   "verification_gap_count": len(v["verification_gaps"])} for v in items]
-    return {"total": len(reviewable), "page": page, "page_size": 20,
+    return {**_effective_totals(views), "total": len(reviewable), "page": page, "page_size": 20,
+            "historical_terminal": sum(v['effective_history']['outcome'] == 'present' for v in views),
+            "draft_dispositions": dict(Counter(v['record']['disposition'] for v in views)),
             "next_page": page + 1 if page * 20 < len(reviewable) else None,
             "issues": issues, "items": items}
 
@@ -672,16 +752,24 @@ def save_draft(e, root, value, *, home=None, data_dir=None, draft_id=None, expec
         # save waited for another writer. Never commit using an earlier grant.
         if not e._load_config(Path(root), home_path(home))["drafting_enabled"]:
             return {"saved": False, "reason": "disabled"}
-        existing, issues = drafts(e, root, home)
-        if issues:
+        existing_views, issues = drafts(e, root, home, views=True)
+        existing = [v['record'] for v in existing_views]
+        histories = {v['record']['id']: v['effective_history'] for v in existing_views}
+        if any(issue.get('kind') != 'effective-history' for issue in issues):
             raise ValueError("repair invalid staging records before capture")
+        if identity in histories:
+            _history_gate(e, root, home=home, draft_id=identity)
         old = read_json(path, limit=MAX_DRAFT_BYTES) if path.exists() else None
         duplicate = next((v for v in existing if v["content_fingerprint"] == content_fingerprint), None)
         if duplicate:
             add_activity(e, root, {"draft_deduplicated": 1}, home=home, data_dir=data_dir)
-            return {"saved": False, "reason": "duplicate", "id": duplicate["id"], "disposition": duplicate["disposition"]}
+            history = _history_gate(e, root, home=home, draft_id=duplicate['id'])
+            return {"saved": False, "reason": "historical-duplicate" if history['outcome'] == 'present' else "duplicate",
+                    "id": duplicate["id"], "disposition": duplicate["disposition"], "effective_history": history}
         if old and e.canonical_record_sha256(old) != expected_sha256:
             raise ValueError("stale draft revision")
+        if old:
+            _history_gate(e, root, home=home, draft_id=identity, automatic=True)
         if old and old["disposition"] in REVIEWABLE:
             for operation_path in (directory / "acceptance").glob("accept.*.json"):
                 prepared = read_json(operation_path)
@@ -693,7 +781,7 @@ def save_draft(e, root, value, *, home=None, data_dir=None, draft_id=None, expec
                   "content_fingerprint": content_fingerprint, "created_at": old["created_at"] if old else now(),
                   "updated_at": now(), "disposition": "pending", "review_reason": None, "accepted": None}
         e._atomic_write_bytes(path, e._json_bytes(result))
-        count = sum(v["disposition"] in REVIEWABLE for v in existing) + (0 if old and old["disposition"] in REVIEWABLE else 1)
+        count = sum(is_effectively_reviewable(v) for v in existing_views) + (0 if old and old["disposition"] in REVIEWABLE else 1)
         warning_path = directory / "backlog-warning.json"
         warned = warning_path.exists() and read_json(warning_path).get("warned") is True
         warning = count >= 50 and not warned
@@ -716,6 +804,9 @@ def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None,
         raise ValueError("invalid draft ID")
     path = e._within_root(directory, directory / "drafts" / (draft_id + ".json"))
     with e.writer_lock(root, authority="local"):
+        history = _history_gate(e, root, home=home, draft_id=draft_id, automatic=disposition != 'accepted')
+        if disposition == 'accepted' and history['outcome'] == 'present' and history['family'] != 'current-retained-v1':
+            raise ValueError('historical legacy acceptance requires reviewed maintenance')
         value = read_json(path, limit=MAX_DRAFT_BYTES)
         if e.canonical_record_sha256(value) != expected:
             raise ValueError("stale draft review")
@@ -739,8 +830,8 @@ def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None,
         if len(e._json_bytes(value)) > MAX_DRAFT_BYTES:
             raise ValueError("reviewed draft exceeds record size limit")
         e._atomic_write_bytes(path, e._json_bytes(value))
-        records, _ = drafts(e, root, home)
-        if sum(v["disposition"] in REVIEWABLE for v in records) < 50:
+        views, _ = drafts(e, root, home, views=True)
+        if sum(is_effectively_reviewable(v) for v in views) < 50:
             warning = directory / "backlog-warning.json"
             if warning.exists() and read_json(warning).get("warned"):
                 e._atomic_write_bytes(warning, e._json_bytes({"warned": False}))
@@ -756,6 +847,7 @@ def accept_draft(e, root, draft_id, expected, manifest, *, home=None, data_dir=N
         raise ValueError("invalid draft ID")
     path = e._within_root(directory, directory / "drafts" / (draft_id + ".json"))
     with e.writer_lock(root, authority="local"):
+        _history_gate(e, root, home=home, draft_id=draft_id, automatic=True)
         value = read_json(path, limit=MAX_DRAFT_BYTES)
         if e.canonical_record_sha256(value) != expected or value["disposition"] not in REVIEWABLE:
             raise ValueError("stale or terminal draft acceptance")
@@ -904,6 +996,7 @@ def complete_acceptance(e, root, prepared, *, home=None, data_dir=None):
         raise ValueError("invalid prepared handoff; re-review and reprepare")
     e._validate_manifest_guard_protocol(prepared.get("manifest"))
     validate_prepared_binding(e, root, prepared, home)
+    _history_gate(e, root, home=home, draft_id=prepared['draft_id'], operation_id=prepared['manifest']['operation_id'])
     validate_handoff(e, root, prepared["manifest"], home)
     operation = prepared["manifest"].get("operation_id")
     receipt_path(e, root, prepared["authority"], operation, home)
@@ -919,6 +1012,7 @@ def complete_acceptance(e, root, prepared, *, home=None, data_dir=None):
 
 def cancel_acceptance(e, root, operation, *, home=None, data_dir=None):
     directory = staging(e, root, home) / "acceptance"
+    _history_gate(e, root, home=home, operation_id=operation, automatic=True)
     receipt_path(e, root, "project", operation, home)
     with e.writer_lock(directory, authority="local"):
         path = directory / (operation + ".json")
@@ -969,10 +1063,14 @@ def recover_acceptance(e, root, *, home=None, data_dir=None):
             validate_prepared_binding(e, root, prepared, home)
             if path.stem != prepared["manifest"]["operation_id"]:
                 raise ValueError("prepared handoff filename does not match operation identity")
+            history = _history_gate(e, root, home=home, draft_id=prepared['draft_id'],
+                                    operation_id=prepared['manifest']['operation_id'])
             draft = read_json(staging(e, root, home) / "drafts" / (prepared["draft_id"] + ".json"))
             if draft.get("accepted", {}) and draft["accepted"].get("operation_id") == prepared["manifest"]["operation_id"]:
                 continue
-            outcomes.append(complete_acceptance(e, root, prepared, home=home, data_dir=data_dir))
+            outcome = complete_acceptance(e, root, prepared, home=home, data_dir=data_dir)
+            outcome['effective_history'] = history
+            outcomes.append(outcome)
         except (OSError, ValueError, KeyError) as exc:
             outcomes.append({"operation": path.stem, "deferred": True, "error": str(exc)})
     return {"operations": outcomes}
@@ -1157,17 +1255,19 @@ def activity(e, root, *, home=None, data_dir=None, lesson_page=1):
                 live += 1
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 issues.append({"file": path.name, "error": str(exc)})
-    records, draft_issues = drafts(e, root, home)
+    views, draft_issues = drafts(e, root, home, views=True)
+    records = [v['record'] for v in views]
     detail = sorted(lessons.items(), key=lambda item: (-item[1], item[0]))
-    reviewable = sorted((v for v in records if v["disposition"] in REVIEWABLE), key=lambda v: v["created_at"])
-    return {"counts": dict(sorted(counts.items())), "lesson_emissions": dict(detail[(lesson_page - 1) * 20:lesson_page * 20]),
+    reviewable = sorted((v['record'] for v in views if is_effectively_reviewable(v)), key=lambda v: v["created_at"])
+    return {**_effective_totals(views), "counts": dict(sorted(counts.items())), "lesson_emissions": dict(detail[(lesson_page - 1) * 20:lesson_page * 20]),
             "lesson_page": lesson_page, "total_lesson_identities": len(detail),
             "next_lesson_page": lesson_page + 1 if lesson_page * 20 < len(detail) else None,
             "oldest_reviewable": [{"id": v["id"], "created_at": v["created_at"],
                 "age_days": max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(v["created_at"])).days)} for v in reviewable[:5]],
             "draft_dispositions": dict(Counter(v["disposition"] for v in records)),
             "draft_review_reasons": dict(Counter(v["review_reason"] for v in records if v["review_reason"])),
-            "reviewable_drafts": sum(v["disposition"] in REVIEWABLE for v in records),
+            "reviewable_drafts": len(reviewable),
+            "historical_terminal_drafts": sum(v['effective_history']['outcome'] == 'present' for v in views),
             "retention_days": 90, "live_sessions": live, "issues": issues + draft_issues,
             "retrieval_diagnostics": retrieval_diagnostics(e, root, home=home, data_dir=data_dir, limit=0),
             "coverage": "observed engine emissions only; concurrent live counters are provisional; unobserved hosts, missing sessions, application, and helpfulness are unknown"}
