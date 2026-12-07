@@ -1,6 +1,7 @@
 ---
 name: plan-review
-description: Review and revise a significant implementation plan against project requirements, architecture, and existing workflows. Use when asked to assess a plan or determine whether it is ready to implement.
+description: Review and revise a significant implementation plan against project requirements, architecture, and existing workflows.
+disable-model-invocation: true
 ---
 
 # Plan Review

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Plan Review"
+  short_description: "Review and revise an implementation plan"
+  default_prompt: "Use $plan-review to assess and revise this implementation plan."
+policy:
+  allow_implicit_invocation: false

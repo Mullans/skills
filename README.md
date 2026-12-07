@@ -10,7 +10,7 @@ These are the agent skills I use across different projects, packaged for ChatGPT
 | Productivity | `mullans-productivity` | `mark2word` | Convert styled Markdown and YAML-frontmatter documents into Microsoft Word `.docx` files. |
 | Productivity | `mullans-productivity` | `session-learning` | Preserve evidence-backed project lessons and retrieve only relevant active guidance during later work. |
 | Engineering | `mullans-engineering` | `agent-efficiency-setup` | Audit or improve repository agent efficiency while preserving existing engineering standards and workflows. |
-| Engineering | `mullans-engineering` | `plan-review` | Review and revise a significant implementation plan, then give a readiness verdict. |
+| Engineering | `mullans-engineering` | `plan-review` | Review and revise a significant implementation plan, then give a readiness verdict. Invoke with `$plan-review` in Codex or `/mullans-engineering:plan-review` in Claude Code. |
 | Engineering | `mullans-engineering` | `make-it-so` | Execute an approved implementation plan through validated completion. |
 | Engineering | `mullans-engineering` | `research-setup` | Establish or organize a research workspace while preserving existing conventions. |
 | Engineering | `mullans-engineering` | `research-handoff` | Preserve work for a later session or route non-blocking requests through handoff notes. |

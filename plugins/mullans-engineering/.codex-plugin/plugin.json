@@ -31,7 +31,7 @@
     "websiteURL": "https://github.com/Mullans/skills",
     "defaultPrompt": [
       "Use Agent Efficiency Setup to improve this repository's agent workflow.",
-      "Use Plan Review to assess and revise this implementation plan.",
+      "Use $plan-review to assess and revise this implementation plan.",
       "Use Make It So to implement the approved plan in this conversation.",
       "Use Research Setup to establish this research workspace.",
       "Use Research Handoff to prepare this work for the next session.",
