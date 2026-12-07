@@ -1,0 +1,35 @@
+# Session-learning recovery verification
+
+The product test candidate is `9c00cb91b5df1b8cd373b56b9f00d8ce9147d476`. The comparison baseline is `84ecd483fac30e8204264d4e73fb2f6f404a29f5`.
+
+## Correctness
+
+The native host gate passed 1,084 tests across all 51 tracked session-learning test modules. The gate recorded 67 successful groups because the 17 finalization verification methods ran individually. It ran on Python 3.11 from a disposable local Git checkout, with separate synthetic home and temp directories per group. The shell exited zero.
+
+The fresh-process transfer test covers regular initialization, canonical authoring and audit, matching cross-project recall, project isolation, an unrelated prompt, an uninitialized separate home, and byte-for-byte preservation of canonical lesson and evidence files. The earlier baseline project controls passed four tests. Shared user-scope transfer is the capability demonstrated by the candidate.
+
+To reproduce a module from the candidate checkout, create a short disposable temp path, use an empty synthetic home, unset plugin routing variables, and run:
+
+```sh
+rtk uv run --no-project --python 3.11 python -m unittest discover -v -s tests/session-learning -p test_user_store_layout.py
+```
+
+For the full gate, enumerate the tracked `tests/session-learning/test_*.py` files and use each basename as the discovery pattern. Run the finalization verification methods separately through `PYTHONPATH=tests/session-learning` using their fully qualified unittest names. Retain each command's output and exit status. The recovery run used per-group time limits of 3,600 seconds and eight concurrent groups.
+
+## Recovery fixes
+
+- Isolated the absent-store catalog test from enclosing Git directories and other diagnostic cases.
+- Validated cancellation operation identity before invoking historical maintenance checks.
+- Converted overnested migration JSON into a normal validation refusal.
+- Kept review of retained migration snapshots independent of current filesystem paths.
+- Preserved initial readiness-marker identity across completion phases and isolated the blob-union limit test from directory-count limits.
+
+## Hook timing
+
+The existing user-store benchmark passed eight preflight controls. It collected 112 baseline-noise rows and 112 candidate-comparison rows. All eight warm workloads passed, with zero p95 tolerance exceedances across 40 paired warm batches. The runner classified the overall result as inconclusive because 12 of 16 descriptive cold workload and boundary pairs exceeded tolerance. Candidate-minus-baseline cold p95 deltas ranged from approximately 5 to 21 ms. The extension rule applies to an inconclusive warm result, so this result did not qualify for extension.
+
+For reproduction, run `tools/session-learning/benchmark_user_store.py` at the pinned candidate in `preflight`, `noise`, then `run` mode, with distinct work directories and outputs. Pass `--allow-collection` to the timing stages and the fresh noise JSON to `run --noise`. The comparison used Python 3.11 on the native host with the product tests stopped.
+
+Local raw evidence is in `temp_linux_live_fixture/recovery-9c00cb9/`. The noise and candidate report SHA-256 hashes are `a23f3d350b85b02f58e7196415c3407433fd46dd6333f420fce44780054d0cf6` and `70ab9a4744d6649b8fc312e98a277d6e93333bb299f8d536ef4dc9c961738eba`, respectively.
+
+The checkpoint grader and retention work remain paused. Live agent capture, delivery, and application still require a separately approved model route and allocation.
