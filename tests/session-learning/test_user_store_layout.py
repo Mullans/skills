@@ -481,6 +481,66 @@ class SharedUserStoreRouting(unittest.TestCase):
                 self.assertFalse(e.store_path(root).exists())
                 self.assertFalse(e._load_config(root, self.home)['drafting_enabled'])
 
+    def test_fresh_hook_process_transfers_only_matching_shared_guidance(self):
+        from test_session_learning_v2 import evidence, v1_lesson
+
+        def cli(*args, event=None):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), *args],
+                input=json.dumps(event) if event is not None else None,
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(0, result.returncode, result.stderr or result.stdout)
+            if event is not None and not result.stdout.strip():
+                return {}
+            return json.loads(result.stdout)
+
+        cli('init-user-store', '--root', str(self.a), '--home-dir', str(self.home))
+        for authority in ('local', 'project'):
+            proof = {**evidence(), 'authority': authority}
+            lesson = {**v1_lesson(scope_type='repository'), 'authority': authority}
+            lesson['delivery'] = dict.fromkeys(lesson['delivery'])
+            lesson['delivery']['mode'] = 'dynamic'
+            if authority == 'project':
+                lesson['delivery']['instruction_path'] = 'AGENTS.md'
+                lesson['statement'] = 'Use the project A generator config for these clients.'
+            e.apply_manifest(self.a, {
+                'manifest_schema_version': 3, 'origin': 'current_session', 'changes': [
+                    {'path': f".session-learning/{part}/{record['id']}.json", 'json': record}
+                    for part, record in (('evidence', proof), ('lessons', lesson))
+                ],
+            }, authority=authority, home_dir=self.home)
+        cli('audit', '--authority', 'both', '--json', '--root', str(self.a),
+            '--home-dir', str(self.home))
+
+        def canonical():
+            return {path: path.read_bytes() for store in
+                    (e.store_path(self.a), e.user_store_path(home_dir=self.home))
+                    for part in ('lessons', 'evidence') for path in (store / part).glob('*.json')}
+
+        before = canonical()
+        other_home = self.base / 'uninitialized-home'
+        other_home.mkdir()
+        for session, root, home, prompt in (
+            ('project-control', self.a, self.home, 'generated clients API schema code generation'),
+            ('transfer', self.b, self.home, 'generated clients API schema code generation'),
+            ('irrelevant', self.b, self.home, 'describe the weather'),
+            ('isolated', self.b, other_home, 'generated clients API schema code generation'),
+        ):
+            with self.subTest(session=session):
+                output = cli('hook', '--host', 'codex', '--home-dir', str(home),
+                             '--data-dir', str(self.base / 'data'), event={
+                                 'cwd': str(root), 'hook_event_name': 'UserPromptSubmit',
+                                 'session_id': session, 'prompt': prompt,
+                             })
+                context = output.get('hookSpecificOutput', {}).get('additionalContext', '')
+                self.assertEqual(session == 'project-control', 'project A generator config' in context)
+                if session != 'project-control':
+                    self.assertEqual(session == 'transfer', 'Update the schema' in context)
+        self.assertEqual(before, canonical())
+        self.assertFalse(e.store_path(self.b).exists())
+        self.assertFalse(e.user_store_path(home_dir=other_home).exists())
+
     def test_unready_hook_never_reads_local_canonical_or_initializes_and_keeps_project_guidance(self):
         from test_session_learning_v2 import evidence, v1_lesson
         proof = evidence()
