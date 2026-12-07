@@ -123,7 +123,10 @@ def _json(raw):
         return result
     def constant(_):
         raise ValueError('nonfinite JSON')
-    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+    try:
+        return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+    except RecursionError as exc:
+        raise ValueError('JSON nesting exceeds decoder limit') from exc
 
 
 def _source(partition, kind, identifier):
