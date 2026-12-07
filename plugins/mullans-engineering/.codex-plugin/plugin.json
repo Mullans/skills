@@ -1,7 +1,7 @@
 {
   "name": "mullans-engineering",
-  "version": "0.6.0",
-  "description": "Engineering skills for repository work, plan execution, and the research documentation lifecycle.",
+  "version": "0.7.0",
+  "description": "Engineering skills for repository work, plan review and execution, and the research documentation lifecycle.",
   "author": {
     "name": "Sean Mullan",
     "url": "https://github.com/Mullans"
@@ -21,7 +21,7 @@
   "interface": {
     "displayName": "Mullans Engineering",
     "shortDescription": "Support repository work and research continuity.",
-    "longDescription": "Reusable workflows for repository agent efficiency, approved plan execution, research setup, handoffs, knowledge and method promotion, reference maintenance, and research audits.",
+    "longDescription": "Reusable workflows for repository agent efficiency, implementation plan review, approved plan execution, research setup, handoffs, knowledge and method promotion, reference maintenance, and research audits.",
     "developerName": "Sean Mullan",
     "category": "Productivity",
     "capabilities": [
@@ -31,6 +31,7 @@
     "websiteURL": "https://github.com/Mullans/skills",
     "defaultPrompt": [
       "Use Agent Efficiency Setup to improve this repository's agent workflow.",
+      "Use Plan Review to assess and revise this implementation plan.",
       "Use Make It So to implement the approved plan in this conversation.",
       "Use Research Setup to establish this research workspace.",
       "Use Research Handoff to prepare this work for the next session.",

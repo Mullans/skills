@@ -15,7 +15,7 @@
     {
       "name": "mullans-engineering",
       "source": "./plugins/mullans-engineering",
-      "description": "Engineering skills for repository work, plan execution, and the research documentation lifecycle."
+      "description": "Engineering skills for repository work, plan review and execution, and the research documentation lifecycle."
     }
   ]
 }
