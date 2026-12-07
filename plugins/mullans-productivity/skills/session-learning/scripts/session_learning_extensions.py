@@ -1012,6 +1012,8 @@ def complete_acceptance(e, root, prepared, *, home=None, data_dir=None):
 
 def cancel_acceptance(e, root, operation, *, home=None, data_dir=None):
     directory = staging(e, root, home) / "acceptance"
+    if not isinstance(operation, str) or not _history_module().OPERATION.fullmatch(operation):
+        raise ValueError("invalid acceptance operation identity")
     _history_gate(e, root, home=home, operation_id=operation, automatic=True)
     receipt_path(e, root, "project", operation, home)
     with e.writer_lock(directory, authority="local"):
