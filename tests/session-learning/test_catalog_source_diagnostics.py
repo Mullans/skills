@@ -46,6 +46,8 @@ class CatalogSourceDiagnosticsTests(unittest.TestCase):
         return {'source': source, 'catalog_status': catalog, 'fallback_status': fallback}
 
     def test_actual_source_matrix_and_diagnostics_toggle_preserve_selection(self):
+        # Keep the fixture rooted here even when the project store is absent.
+        (self.root / '.git').mkdir()
         cases = ['valid', 'empty', 'missing', 'invalid', 'unsupported', 'stale',
                  'empty_transactions', 'blocked', 'missing_empty_transactions',
                  'missing_blocked', 'failed', 'absent']
@@ -53,6 +55,7 @@ class CatalogSourceDiagnosticsTests(unittest.TestCase):
             for case in cases:
                 with self.subTest(authority=authority, case=case):
                     # Isolate every observation without touching a real store.
+                    self.data = self.root.parent / f"host-data-{authority}-{case}"
                     for name in ('project', 'local'):
                         shutil.rmtree(self.store(name), ignore_errors=True)
                     self.seed(authority='project', count=0)
