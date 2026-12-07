@@ -32,4 +32,12 @@ For reproduction, run `tools/session-learning/benchmark_user_store.py` at the pi
 
 Local raw evidence is in `temp_linux_live_fixture/recovery-9c00cb9/`. The noise and candidate report SHA-256 hashes are `a23f3d350b85b02f58e7196415c3407433fd46dd6333f420fce44780054d0cf6` and `70ab9a4744d6649b8fc312e98a277d6e93333bb299f8d536ef4dc9c961738eba`, respectively.
 
-The checkpoint grader and retention work remain paused. Live agent capture, delivery, and application still require a separately approved model route and allocation.
+## Live pair attempt
+
+The user approved the dedicated API-file route for one capture episode and one fresh application episode, with combined limits of 250,000 input tokens, 10,000 output tokens, and 600 seconds. Model-free preflight passed for two distinct synthetic projects using the archived candidate.
+
+The first episode authenticated and ran for 45.94 seconds. The native runner interrupted it at the observed input cutoff, reaped the client, and recorded complete usage with zero unknown usage. The final totals were 252,242 input tokens, including 221,642 cached input tokens, and 2,783 output tokens. The usage update crossed the input limit by 2,242 tokens.
+
+An independent post-run audit exited successfully. The actor saved the expected project-only lesson and no shared user lesson. The capture acceptance check therefore failed. Project B never launched, and live shared recall and application remain unverified. No retry occurred. The offline transfer and correctness results above stand.
+
+The local evidence directory is `temp_linux_live_fixture/recovery-live-9c00cb9/`. It contains the fixture specification, safe native accounting, and capture checks. The checkpoint grader and retention work remain paused.
