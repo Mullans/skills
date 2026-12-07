@@ -157,7 +157,7 @@ def _references(record, partition):
     return refs
 
 
-def _record_errors(record, path, root, home):
+def _record_errors(record, path, root, home, *, closed_files=None):
     kind = record.get('record_type')
     common = {'schema_version', 'record_type', 'id'}
     fields = {
@@ -188,7 +188,8 @@ def _record_errors(record, path, root, home):
         # Reuse installed-major compatibility, but never replace approved bytes
         # with the upgrader's returned (possibly transformed) payload.
         engine.upgrade_lesson_record(record, authority=record.get('authority'))
-        return engine._validate_current_lesson_record(record, path, root, check_projections=False)
+        return engine._validate_current_lesson_record(
+            record, path, root, check_projections=False, _closed_files=closed_files)
     if kind == 'evidence':
         if record.get('signal') != 'recovery_pair' and set(record) & {'source', 'behavior_delta'}:
             return ['unexpected historical fields']
@@ -1140,6 +1141,7 @@ def validate_plan(plan, *, home_dir):
 
 
 def _validate_original_review(plan, fresh, *, baseline_files=None, baseline_context=None):
+    closed_files = engine._ClosedSnapshotFiles({}) if baseline_files is not None else None
     """Keep original source/retained duplicate decisions, before substitution."""
     if not isinstance(plan['records'], list) or len(plan['records']) != len(fresh['records']):
         raise ValueError('incomplete source record inventory')
@@ -1183,7 +1185,8 @@ def _validate_original_review(plan, fresh, *, baseline_files=None, baseline_cont
             try:
                 invalid = (payload.get('id') != identifier or payload.get('record_type') != record['source']['type']
                            or (payload.get('authority', authority) != authority)
-                           or _record_errors(payload, path, Path(plan['destinations'][destination]['root']), Path(plan['home'])))
+                           or _record_errors(payload, path, Path(plan['destinations'][destination]['root']),
+                                             Path(plan['home']), closed_files=closed_files))
             except (ValueError, KeyError, TypeError, AttributeError):
                 invalid = True
             if invalid:
@@ -1236,7 +1239,8 @@ def _validate_original_review(plan, fresh, *, baseline_files=None, baseline_cont
                 record = _normalize(_json(raw), CANONICAL[parts[0]], authority)
                 if record.get('authority', authority) != authority:
                     raise ValueError('destination authority mismatch')
-                if _record_errors(record, Path(parts[-1]), Path(destination['root']), Path(plan['home'])):
+                if _record_errors(record, Path(parts[-1]), Path(destination['root']),
+                                  Path(plan['home']), closed_files=closed_files):
                     raise ValueError('invalid destination')
                 prospective[name][(record['record_type'], record['id'])] = record
                 retained_sources[(name, record['record_type'], record['id'])] = record
