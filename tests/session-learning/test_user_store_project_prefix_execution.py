@@ -862,9 +862,9 @@ class ProjectPrefixExecutionTests(unittest.TestCase):
             if boundary['derived']:
                 boundary['reads'] += 1
                 if boundary['reads'] == 2:
-                    c.MAX_ITEMS = len(result.blobs)
+                    c.MAX_PROJECT_PREARM_BLOBS = len(result.blobs)
             return result
-        with self.lifetimes(), mock.patch.object(c, 'MAX_ITEMS', c.MAX_ITEMS), \
+        with self.lifetimes(), mock.patch.object(c, 'MAX_PROJECT_PREARM_BLOBS', c.MAX_PROJECT_PREARM_BLOBS), \
                 mock.patch.object(c, '_acquire_project_prefix', side_effect=acquired), \
                 mock.patch.object(c, '_project_evidence', side_effect=evidence), \
                 mock.patch.object(c, '_exclusive', side_effect=AssertionError('count preflight wrote')):

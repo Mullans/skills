@@ -33,6 +33,7 @@ MAX_DEPTH = 64
 MAX_NODES = 100000
 MAX_STRING = 4096
 MAX_ITEMS = 4096
+MAX_PROJECT_PREARM_BLOBS = MAX_ITEMS
 MAX_DOMAINS = m.COORDINATOR_MAX_DOMAINS
 AUTH_FIELDS = {'schema_version', 'kind', 'approved_plan_file_sha256', 'job_id',
                'home', 'original_plan_path', 'actions', 'review_reference', 'quiescence_acknowledged',
@@ -2087,7 +2088,7 @@ def _acquire_writing_store_prefix(*, home_dir, job_id, prepared, progress=False,
     _evidence_equal(ready, state.original_job['initial_ready'], 'unchanged initial readiness')
     if readyraw is not None and state.blobs[ready['raw_sha256']] != readyraw:
         raise ValueError('initial readiness raw bytes differ')
-    if progress and readyraw is not None:
+    if readyraw is not None:
         path = home / '.agents/learning/user/ready.json'
         raw, info = _read_checked(path, READY_BYTES)
         if raw != readyraw:
@@ -3842,7 +3843,7 @@ def _owned_first_project_body(*, original_raw, approved_plan_file_sha256,
                 if digest in union and union[digest] != content:
                     raise ValueError('immutable shared prefix blob differs')
                 union[digest] = content
-            if len(union) > MAX_ITEMS:
+            if len(union) > MAX_PROJECT_PREARM_BLOBS:
                 raise ValueError('PROJECT prearm blob union entry cap exceeded')
             prospective = {'job.json': summary_raw, 'approved-plan.json': memory[1],
                 'authorization.json': memory[2], 'domains/user/prepared.json': memory[3],
