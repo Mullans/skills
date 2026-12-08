@@ -135,3 +135,23 @@ The follow-up at `c3d3b61` adds one self-contained two-payload path for a new sh
 Both actors saved one active shared lesson and linked evidence. Both preserved the three requested behaviors for NDJSON event imports: allow blank lines at the file boundaries, reject interior blank lines, and report original file line numbers. Both audits passed and project files stayed unchanged. Each actor referenced one authoring guide and made one successful writer call. Only the previous workflow queried `create-lesson --help`. The new path used 84,953 fewer input tokens (38.7%) in this pair. A single pair provides a fixture-specific observation and does not establish average savings.
 
 The pair used 354,051 input tokens, 3,019 output tokens, and 62.64 native seconds within the approved caps, with zero unknown usage or cutoff. The frozen prompt, native preflights, saved-record checks, accounting, and trace summaries are in `temp_linux_live_fixture/authoring-comparison.EaqVwM9J/`.
+
+## Four captured-lesson application cases
+
+The comparison used the shorter routing guide at `34d3a38` and the single shared-lesson authoring path at `c3d3b61`. Both captured valid shared lessons with evidence on all four tasks. Independent content review found the required behavior in each lesson's statement and safe steps. All eight capture audits passed.
+
+| Case | Previous capture input | New capture input | Previous / new natural recall | Previous / new live application after receipt |
+| --- | ---: | ---: | --- | --- |
+| CLI response | 216,834 | 117,927 | No / No | 2/2 / 2/2 |
+| Profile patch | 149,680 | 175,568 | Yes / No | 4/4 / 4/4 |
+| Invoice rounding | 231,414 | 160,040 | No / Yes | 5/5 / 5/5 |
+| Revisioned reducer | 290,555 | 160,369 | Yes / No | 6/6 / 6/6 |
+| Total | 888,483 | 613,904 | 2/4 / 1/4 | 17/17 / 17/17 |
+
+Natural recall was the offline packaged hook replay of the original follow-up prompt. All five misses loaded the user catalog and received a score of zero. The implementation scores a matching literal trigger, path match, or overlapping tool-operation terms before adding statement overlap. For each case, at least one arm missed the original prompt. Identical neutral topic labels made both versions select their actual saved lessons while keeping the convention out of the prompt.
+
+All eight live follow-ups received the saved statement and every safe step before their first tool call, passed the executable checks, and preserved canonical records. Three no-lesson controls received the same topic-matched prompts and left the starter unchanged. The CLI control had already run with the original prompt when the initial offline mismatch stopped the two follow-ups. It left the starter unchanged, and its prompt differs from the later receipt-conditioned pair. An initial repeat of offline recall reused a session ID and encountered cooldown. The retained final preflight used fresh IDs and kept the original natural results.
+
+The new guide used 30.9% fewer capture input tokens in aggregate and 43 capture tool calls versus 58. It used more input on the profile case. These four pairs establish equivalent scored application after verified delivery on these fixtures. The small natural recall counts leave comparative recall reliability open and expose a trigger-matching gap in both versions.
+
+All 20 approved episodes completed in 524.48 native seconds with 2,281,180 input tokens, 20,925 output tokens, and zero unknown usage or cutoff. The safe accounting, per-case checks, task wording, natural diagnostics, and summary are in `temp_linux_live_fixture/capture-application-live.7PgcJB1t/`.
