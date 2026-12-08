@@ -59,3 +59,11 @@ The approved rerun passed a model-free write probe in the exact capture fixture.
 The native turn was interrupted at the observed input cap after 32.98 seconds. Final usage was 256,776 input tokens, including 226,307 cached input tokens, and 1,971 output tokens. The input update crossed the cap by 6,776 tokens. Accounting was complete with zero unknown usage. Project B did not launch. The evidence verifies live persistence and offline scoped recall, with live receipt and application still outstanding.
 
 The safe native results, offline recall check, and allowlisted synthetic store files are in `temp_linux_live_fixture/recovery-live-grant-9c00cb9/`. A separately approved application episode can use this verified store without repeating capture.
+
+## Live application from the preserved store
+
+The fresh project B actor completed using 67,168 input tokens and 382 output tokens in 9.41 seconds, with complete accounting. Its edit passed the executable deadline boundary check. Canonical lesson and evidence hashes stayed unchanged, and the project contained only the original Git data and edited worker file.
+
+The native rollout contained no shared lesson receipt, so the edit does not establish application of recalled guidance. The exact live prompt recalled the same preserved lesson when replayed through the hook engine offline. A subsequent credential-free native `hooks/list` query showed all four installed plugin handlers enabled with trust status `modified` in both the enclosing and actual project directories. The live preflight had compared hook command bytes with a previously trusted template and omitted native trust readback for this exact fixture. That was insufficient to establish readiness.
+
+The next valid delivery check requires native trust review for the exact archived plugin and a model-free readback showing the intended handlers enabled and trusted before launch. The verified shared store can be reused, and the 100,000-input-token application cap covered this attempt. No retry was made. Safe records are in `temp_linux_live_fixture/recovery-application-9c00cb9/`.
