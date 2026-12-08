@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1985,6 +1986,43 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
 
 
 
+    def test_shared_creation_guide_example_runs_through_the_cli(self) -> None:
+        guide = SKILL_ROOT / "references" / "create-shared-lesson.md"
+        content = guide.read_text(encoding="utf-8")
+        lesson, evidence_record = (
+            json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", content, re.S)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            root = scratch / "project"
+            home = scratch / "home"
+            root.mkdir()
+            home.mkdir()
+            session_learning.init_user_store(root, home_dir=home)
+            for name, payload in (("lesson.json", lesson), ("evidence.json", evidence_record)):
+                (scratch / name).write_text(json.dumps(payload), encoding="utf-8")
+            commands = re.search(r"```text\n(.*?)\n```", content, re.S)
+            self.assertIsNotNone(commands)
+            receipts = []
+            for line in commands.group(1).splitlines():
+                executable, helper, *arguments = shlex.split(line)
+                self.assertEqual(("python", "<helper>"), (executable, helper))
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT),
+                     *(str(root) if arg == "<root>" else arg for arg in arguments),
+                     "--home-dir", str(home)],
+                    cwd=scratch, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                receipts.append(json.loads(result.stdout))
+            self.assertEqual(2, len(receipts))
+            self.assertEqual("both", receipts[-1]["authority"])
+            self.assertEqual(1, receipts[-1]["authorities"]["local"]["total_lessons"])
+            self.assertEqual(0, receipts[-1]["authorities"]["project"]["total_lessons"])
+            user_store = session_learning.user_store_path(home_dir=home)
+            stored = json.loads((user_store / "lessons" / (lesson["id"] + ".json")).read_text())
+            self.assertEqual(evidence_record["id"], stored["provenance"][0]["evidence_id"])
+
     def test_runtime_skill_inventory_excludes_maintainer_files(self) -> None:
         skill = (
             REPO_ROOT
@@ -2003,6 +2041,7 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
             "references/decision-policy.md",
             "references/history-mining.md",
             "references/authority-routing.md",
+            "references/create-shared-lesson.md",
             "references/patch-authoring.md",
             "references/schema-compatibility.md",
         ):
@@ -2017,6 +2056,7 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
                 "references/decision-policy.md",
                 "references/history-mining.md",
                 "references/authority-routing.md",
+                "references/create-shared-lesson.md",
                 "references/patch-authoring.md",
                 "references/schema-compatibility.md",
                 "references/reflection.md",
