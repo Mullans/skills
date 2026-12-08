@@ -119,3 +119,19 @@ The local follow-up at `019d3e4` moved legacy migration details into a linked ru
 Both actors saved one active shared lesson with linked evidence for the inclusive deadline rule. Both audits passed and project files stayed unchanged. The shorter guide used 23,093 fewer reported input tokens (8.8%) in this pair. Each actor referenced the routing guide once and neither opened the legacy guide. The result is one observation per version. It does not establish average savings or separate the effect of guide length from differences in agent behavior and run order.
 
 Combined accounting closed within the approved caps, with 503,717 input tokens, 3,860 output tokens, 86.06 native seconds, and zero unknown usage. The frozen task, fixture checks, native summaries, canonical hashes, and tool trace counts are in `temp_linux_live_fixture/capture-comparison.rM3xmwZM/`.
+
+## Single shared-lesson authoring comparison
+
+The follow-up at `c3d3b61` adds one self-contained two-payload path for a new shared lesson with fresh evidence. The control at `34d3a38` already has the shortened authority routing guide. Fresh installed fixtures differed only in the authoring instructions, and both passed offline permissions, audit, packaged recall, and native hook trust checks before the live comparison. Both actors used `gpt-6.2-sol` at medium effort on the same synthetic event-import task. The new guide ran first. The task differed from the expiry example in the guide.
+
+| Measure | Previous authoring guide | New shared-lesson guide |
+| --- | ---: | ---: |
+| Reported input tokens | 219,502 | 134,549 |
+| Cached input tokens | 193,980 | 114,024 |
+| Output tokens | 1,668 | 1,351 |
+| Tool calls | 14 | 11 |
+| Native execution seconds | 34.47 | 28.17 |
+
+Both actors saved one active shared lesson and linked evidence. Both preserved the three requested behaviors for NDJSON event imports: allow blank lines at the file boundaries, reject interior blank lines, and report original file line numbers. Both audits passed and project files stayed unchanged. Each actor referenced one authoring guide and made one successful writer call. Only the previous workflow queried `create-lesson --help`. The new path used 84,953 fewer input tokens (38.7%) in this pair. A single pair provides a fixture-specific observation and does not establish average savings.
+
+The pair used 354,051 input tokens, 3,019 output tokens, and 62.64 native seconds within the approved caps, with zero unknown usage or cutoff. The frozen prompt, native preflights, saved-record checks, accounting, and trace summaries are in `temp_linux_live_fixture/authoring-comparison.EaqVwM9J/`.
