@@ -103,3 +103,19 @@ The candidate at `69cc2f7` documents user-controlled initialization, the exact s
 The skill validator and all 156 affected product tests passed on the host. A clean native local install matched all 52 packaged files, discovered the skill, and showed the four handlers enabled and trusted in both projects. The packaged preflight produced initialization guidance on the uninitialized store, permission guidance on the read-only store, and `can_author: true` after the exact grant. The installed writer and audit succeeded in a disposable copy, and the installed hook recalled that record in project B. The clean-install checks used no model requests. Local records are in `temp_linux_live_fixture/installation-acceptance-0.8.4/`.
 
 The prior live installed acceptance and benchmark results above apply to their pinned revisions. A full product rerun, fresh live acceptance, and timing collection were outside the 0.8.4 installation verification.
+
+## Capture-efficiency comparison
+
+The local follow-up at `019d3e4` moved legacy migration details into a linked runtime reference. The routine authority routing guide shrank from 26,303 to 7,363 bytes. This comparison used the clean native installs of `7296e26` and `019d3e4`, the same one-lesson task, `gpt-6.2-sol` at medium effort, and freshly initialized empty stores. Offline checks verified that the packaged files differed only in the two routing references, that both native hook inventories were trusted, and that both installations could write, audit, and recall a shared lesson.
+
+| Measure | Current guide | Shorter guide |
+| --- | ---: | ---: |
+| Reported input tokens | 263,405 | 240,312 |
+| Cached input tokens | 231,680 | 213,944 |
+| Output tokens | 1,873 | 1,987 |
+| Tool calls | 15 | 19 |
+| Native execution seconds | 43.92 | 42.13 |
+
+Both actors saved one active shared lesson with linked evidence for the inclusive deadline rule. Both audits passed and project files stayed unchanged. The shorter guide used 23,093 fewer reported input tokens (8.8%) in this pair. Each actor referenced the routing guide once and neither opened the legacy guide. The result is one observation per version. It does not establish average savings or separate the effect of guide length from differences in agent behavior and run order.
+
+Combined accounting closed within the approved caps, with 503,717 input tokens, 3,860 output tokens, 86.06 native seconds, and zero unknown usage. The frozen task, fixture checks, native summaries, canonical hashes, and tool trace counts are in `temp_linux_live_fixture/capture-comparison.rM3xmwZM/`.
