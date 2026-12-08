@@ -101,7 +101,7 @@ def worker(arm):
         return engine.main()
 
 
-def copy_launcher(base):
+def copy_launcher(base, module="retrieval_applicability"):
     launcher = TESTS.parents[1] / "plugins/mullans-productivity/bin/session-learning-hook.js"
     plugin = base / "plugin"
     (plugin / "bin").mkdir(parents=True)
@@ -110,13 +110,14 @@ def copy_launcher(base):
     shim.parent.mkdir(parents=True)
     shim.write_text(
         f"import os, sys\nsys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
-        "from retrieval_applicability import worker\n"
+        f"from {module} import worker\n"
         "raise SystemExit(worker(os.environ['EVAL_ARM']))\n"
     )
     return plugin / "bin" / launcher.name
 
 
-def timed_launcher(launcher, node, arm, project, roots, home, data, event, session):
+def timed_launcher(launcher, node, arm, project, roots, home, data, event, session, *,
+                   extra_env=None, lesson_line=LINE):
     _, _, _, kind, text, _ = event
     payload = {"cwd": str(roots[project]), "session_id": session}
     if kind == "prompt":
@@ -125,6 +126,7 @@ def timed_launcher(launcher, node, arm, project, roots, home, data, event, sessi
         payload.update(hook_event_name="PreToolUse", tool_name="Edit", tool_input={"description": text})
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "PLUGIN_DATA": str(data),
            "EVAL_ARM": arm, "EVAL_PROJECT": project, "PYTHONDONTWRITEBYTECODE": "1"}
+    env.update(extra_env or {})
     start = perf_counter()
     process = subprocess.run(
         [node, str(launcher), "--host", "codex"], input=json.dumps(payload), text=True,
@@ -134,7 +136,7 @@ def timed_launcher(launcher, node, arm, project, roots, home, data, event, sessi
     # A silent launcher failure must not masquerade as a successful abstention.
     output = json.loads(process.stdout)
     context = output.get("hookSpecificOutput", {}).get("additionalContext", "")
-    emitted = [match[2] for line in context.splitlines() if (match := LINE.match(line))]
+    emitted = [match[2] for line in context.splitlines() if (match := lesson_line.match(line))]
     return elapsed, emitted
 
 
