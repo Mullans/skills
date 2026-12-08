@@ -67,3 +67,15 @@ The fresh project B actor completed using 67,168 input tokens and 382 output tok
 The native rollout contained no shared lesson receipt, so the edit does not establish application of recalled guidance. The exact live prompt recalled the same preserved lesson when replayed through the hook engine offline. A subsequent credential-free native `hooks/list` query showed all four installed plugin handlers enabled with trust status `modified` in both the enclosing and actual project directories. The live preflight had compared hook command bytes with a previously trusted template and omitted native trust readback for this exact fixture. That was insufficient to establish readiness.
 
 The next valid delivery check requires native trust review for the exact archived plugin and a model-free readback showing the intended handlers enabled and trusted before launch. The verified shared store can be reused, and the 100,000-input-token application cap covered this attempt. No retry was made. Safe records are in `temp_linux_live_fixture/recovery-application-9c00cb9/`.
+
+## Paired live marker verification
+
+The regression in `33fb55f` uses two initialized homes and the same prompt in a second project. The marker is emitted only from the home with the shared lesson. All 33 layout tests passed on Python 3.11.
+
+Two fresh live fixtures used the same task and initial worker file. Only the recall fixture had a shared lesson containing the randomly generated completion marker. Both exact-prompt packaged hook preflights passed. Native metadata identified a changed plugin content hash even though the hook command hashes were unchanged. The disposable configs pinned the reviewed command and content hashes, and native readback confirmed all four handlers trusted and enabled in both actual project directories before model launch.
+
+Both live arms passed. In recall, the native developer message contained the lesson and marker at rollout record 12, before the first tool call at record 15. The edited worker returned the exact marker in the executable check. The control received no marker and left the worker unchanged. Both runs preserved canonical lesson stores and confined project writes. Combined usage was 108,166 input tokens and 614 output tokens over 18.11 seconds, with complete accounting and zero unknown usage.
+
+This pair establishes live receipt and use of a preseeded shared lesson on the tested fixture. The earlier capture independently establishes live authoring and persistence. The paired marker test supplies no estimate of average benefit, and the larger comparative study remains paused.
+
+The local evidence in `temp_linux_live_fixture/recovery-marker-pair-9c00cb9/` includes the frozen prompt, marker specification, native trust readbacks, safe execution records, and executable verdicts.
