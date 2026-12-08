@@ -78,6 +78,8 @@ for handoff or a recurring experiment-backlog audit.
 
 ### Session Learning
 
+For cross-project learning, follow the [installed learning checks](plugins/mullans-productivity/skills/session-learning/references/authority-routing.md#verify-installed-learning) to initialize the shared store, grant the agent write access to that directory, and verify hook trust. Run the checks from the same host and permission profile the agent will use.
+
 After cloning/setting up a project with existing canonical lessons, explicitly
 initialize its generated retrieval catalog using the [catalog lifecycle guide](plugins/mullans-productivity/skills/session-learning/references/catalog-lifecycle.md).
 Installation and session-start hooks do not rebuild it; inspect project and personal
@@ -97,6 +99,8 @@ Patch release 0.8.1 adds evidence-scoped diagnosis and prioritized recommendatio
 Patch release 0.8.2 scopes maintenance safeguards to the proposed transaction and keeps superseded or retired lessons out of routine indexes and search. Historical records and their evidence remain available through explicit historical review or search --include-history; replacement guidance may cite newer evidence that corrects earlier findings. No schema migration is required.
 
 Patch release 0.8.3 adds bounded summary search with scope, pagination, and exact record lookup, and makes summary screening explicit before duplicate/conflict review.
+
+Patch release 0.8.4 documents the verified installation workflow and reports a read-only shared store before retrospective authoring. The installation evaluation verified cross-project capture and recall. It also measured substantial context use during capture and found cold-start timing inconclusive. See the [verification report](docs/session-learning/evaluation-results/recovery-capability.md).
 
 Drafting defaults off. Run `python <skill-root>/scripts/session_learning.py configure --root <project> --drafting on` to enroll just this user/machine/project. This creates `.session-learning/config.local.json`, excludes it using Git's local `info/exclude`, and reports exact editable paths and effective settings. Subsequent manual edits are read at later hook events. The command works with global or project skill installation; mutable settings never live in installation files. User defaults and committed project settings cannot enable capture. Use `configure` without setting arguments for read-only inspection, or `--audit on|off` to control activity measurement independently.
 

@@ -179,6 +179,35 @@ class SessionLearningV2StorageTests(unittest.TestCase):
         self.assertGreater(context["issues"]["total"], 0)
         self.assertFalse(context["related_lessons"]["evaluated"])
 
+    def test_retrospective_context_distinguishes_read_only_user_store(self) -> None:
+        with self.assertRaisesRegex(ValueError, "init-user-store"):
+            session_learning.retrospective_context(self.root, "API schema", home_dir=self.root)
+        session_learning.init_user_store(self.root, home_dir=self.root)
+        store = session_learning.user_store_path(home_dir=self.root)
+        transactions = store / ".transactions"
+        transactions.mkdir()
+        before = sorted(store.rglob("*"))
+        access = os.access
+        for blocked in (store, transactions):
+            with self.subTest(blocked=blocked.name):
+                def read_only(path, mode):
+                    return False if path == blocked and mode & os.W_OK else access(path, mode)
+
+                with mock.patch.object(os, "access", side_effect=read_only):
+                    self.assertTrue(session_learning.user_store_ready(home_dir=self.root))
+                    context = session_learning.retrospective_context(
+                        self.root, "API schema", home_dir=self.root
+                    )
+                    self.assertFalse(context["can_author"])
+                    self.assertFalse(context["related_lessons"]["evaluated"])
+                    self.assertRegex(context["issues"]["items"][0], "initialized.*write access")
+                    self.assertNotIn("init-user-store", context["issues"]["items"][0])
+                    self.assertEqual([], session_learning.audit_store(
+                        self.root, authority="local", home_dir=self.root)["validation_errors"])
+        self.assertEqual(before, sorted(store.rglob("*")))
+        self.assertTrue(session_learning.retrospective_context(
+            self.root, "API schema", home_dir=self.root)["can_author"])
+
     def test_unmigrated_legacy_lessons_remain_searchable_and_hook_eligible(self) -> None:
         session_learning.init_user_store(self.root, home_dir=self.root)
         for schema in (1, 2):
@@ -2053,7 +2082,7 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
         for manifest in manifests:
             version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
             self.assertEqual(session_learning.SKILL_VERSION, version)
-        self.assertEqual("0.8.3", session_learning.SKILL_VERSION)
+        self.assertEqual("0.8.4", session_learning.SKILL_VERSION)
 
     def test_current_local_store_guidance_documents_explicit_shared_readiness(self) -> None:
         for relative in ('references/authority-routing.md', 'references/catalog-lifecycle.md',

@@ -35,7 +35,7 @@ sys.dont_write_bytecode = True
 SCHEMA_VERSION = 1
 EVIDENCE_SCHEMA_VERSION = 2
 LESSON_SCHEMA_VERSION = 4
-SKILL_VERSION = "0.8.3"
+SKILL_VERSION = "0.8.4"
 VERSIONED_LESSON_SCHEMA_VERSION = 4
 MANIFEST_SCHEMA_VERSION = 3
 STORE_RELATIVE = Path(".session-learning")
@@ -370,6 +370,7 @@ USER_STORE_READY = {"schema_version": 1, "layout": "shared-user-v1", "state": "r
 USER_STORE_READY_MAX_BYTES = 1024
 USER_STORE_MARKER = "ready.json"
 USER_STORE_PENDING = ".ready.pending.json"
+USER_STORE_DIRECTORIES = ("lessons", "evidence", "cases", "receipts", ".transactions")
 
 
 def user_store_path(*, home_dir: str | os.PathLike[str] | None = None) -> Path:
@@ -403,7 +404,7 @@ def user_store_ready(*, home_dir: str | os.PathLike[str] | None = None) -> bool:
             return False
         # Fixed-size layout checks only: never inventory canonical records here.
         # A marker cannot make a file/symlink at a directory position healthy.
-        for folder in ("lessons", "evidence", "cases", "receipts", ".transactions"):
+        for folder in USER_STORE_DIRECTORIES:
             path = target / folder
             if path.is_symlink() or (path.exists() and (
                     not path.is_dir() or not os.access(path, os.R_OK | os.X_OK))):
@@ -4764,10 +4765,20 @@ def retrospective_context(
     if not 1 <= limit <= 20:
         raise ValueError("limit must be between 1 and 20")
     audit = audit_store(root, authority="both", home_dir=home_dir)
-    issues = sorted(set(
+    issue_set = set(
         audit["load_errors"] + audit["validation_errors"]
         + audit["hook_error_load_errors"]
-    ))
+    )
+    store = user_store_path(home_dir=home_dir)
+    writable_directories = [store, *(store / name for name in USER_STORE_DIRECTORIES
+                                    if (store / name).is_dir())]
+    if any(not os.access(path, os.W_OK | os.X_OK) for path in writable_directories):
+        issue_set.add(
+            "The shared user store is initialized and this session lacks write access. "
+            "Ask the user to grant write access to ~/.agents/learning/user in the host's "
+            "active permissions, then rerun retrospective-context."
+        )
+    issues = sorted(issue_set)
     matches = (
         [] if issues else search_lessons(root, query, authority="both", home_dir=home_dir)
     )

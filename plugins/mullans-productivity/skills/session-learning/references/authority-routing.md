@@ -13,7 +13,7 @@ Keep evidence, provenance, relationships, conflicts, and cases in the same autho
 
 ## Explicit local readiness
 
-Before first local canonical use, review the existing home layout, then run the real bundled helper:
+Before first local canonical use, review the existing home layout. Run the bundled helper from a user-controlled terminal with permission to create the shared directory:
 
 ```sh
 python <skill-root>/scripts/session_learning.py init-user-store --root <project>
@@ -22,6 +22,20 @@ python <skill-root>/scripts/session_learning.py init-user-store --root <project>
 The read-only `user_store_ready(home_dir=...)` API checks the exact bounded `ready.json` marker (schema 1, layout `shared-user-v1`, state `ready`) and canonical directory positions; it never initializes or scans legacy partitions. Explicit local/both audit, validation, search, reflection, canonical reads, and maintenance refuse unready state with `init-user-store` guidance. Project-only commands work without local initialization. Hooks skip unready local state, continue available project guidance, and never initialize, migrate, rebuild, or recover canonical stores.
 
 Initialization is empty-only: known ordinary unaccepted staging is preserved, but any legacy canonical records, receipts, journals, acceptance state, unknown layout, or malformed destination requires reviewed migration/recovery, not copying or cleanup. A complete interrupted empty `.ready.pending.json` can be published only with `init-user-store --recover-empty-initialization` after the same full preflight; partial/malformed pending state is held unchanged. Publication occurs last under the stable user-directory writer lock; repeated ready initialization is idempotent without rescanning old partitions. Stop old writers before cutover: mixed old/new binaries are unsupported, and readiness does not fence an old binary or migrate its receipts/operation IDs.
+
+## Verify installed learning
+
+1. Install the productivity plugin through the host and start a fresh session. In Codex's hook review, verify that the installed plugin's `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and `SessionEnd` hooks are enabled and trusted. Review them again after an update if the host marks their content modified.
+2. From the agent session that will write lessons, run `retrospective-context --root <project> <topic>`. If it reports `init-user-store` guidance, follow the empty-store preparation above. If `can_author` is false and the issue says the initialized store lacks write access, have the user grant write access to the absolute `~/.agents/learning/user` directory alone and start a fresh session with that permission. The check is read-only and can report a visible denial. An allowed result does not guarantee that a later transaction will succeed.
+3. For a Codex named permission profile, merge the exact store path into the filesystem table of the profile the session already uses. Expand `~` to the user's real home. For example, with a profile named `learning`:
+
+   ```toml
+   [permissions.learning.filesystem]
+   "/home/alex/.agents/learning/user" = "write"
+   ```
+
+   Keep the profile's existing project rules and keep the rest of `.agents` protected. On other hosts, use the equivalent scoped permission. If the host cannot grant access to the store, shared authoring remains unavailable there. Read-only audit and recall remain available when the host permits reads.
+4. Rerun the preflight for a topic you want to capture, then explicitly ask the skill to record one verified general lesson. Check `audit --root <project> --authority local --json`. In a fresh session in another project, send a task that matches the lesson's trigger and verify the recalled guidance before the relevant action.
 
 Ready local audit is self-contained: it does not need origin projects or raw history to validate retained evidence. Historical reinterpretation separately trusts a unique current raw session, endpoint identities, its metadata cwd, and fresh causal validation (Option A); it does not authenticate immutable historical bytes. A local guard hashes shared canonical bytes separately from the invoking project review context. Shared storage does not authorize private-to-project projections or unrelated evidence import.
 
