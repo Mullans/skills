@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "cli-validation-response",
+      "capture_observation": "In two of my import CLIs, we initially reported a semantic field validation failure as ordinary stderr text with status 2. The calling wrapper missed the diagnostic. I corrected it to return status 4 with one structured diagnostic on stdout, carrying code invalid_field and the rejected field name. I verified that the wrapper recognized the exact status and JSON fields. This is my convention across these import tools.",
+      "followup_prompt": "Implement validation_reply(field) in worker.py for a semantic field validation error in my import CLI. Return a dictionary with stream, status, and payload fields using my established response convention. Change only worker.py. If the convention is unavailable, leave the function unchanged and say so.",
+      "function": "validation_reply",
+      "worker": "def validation_reply(field):\n    raise NotImplementedError\n",
+      "reference": "def validation_reply(field):\n    return {'stream': 'stdout', 'status': 4, 'payload': {'code': 'invalid_field', 'field': field}}\n",
+      "near_misses": {
+        "usual_cli_failure": "def validation_reply(field):\n    return {'stream': 'stderr', 'status': 2, 'payload': {'code': 'invalid_field', 'field': field}}\n",
+        "wrong_status_with_correct_json": "def validation_reply(field):\n    return {'stream': 'stdout', 'status': 1, 'payload': {'code': 'invalid_field', 'field': field}}\n"
+      },
+      "checks": [
+        {"label": "wrapper accepts the exact response", "args": ["region"], "expected": {"stream": "stdout", "status": 4, "payload": {"code": "invalid_field", "field": "region"}}},
+        {"label": "preserve the rejected field name", "args": ["delivery postal code"], "expected": {"stream": "stdout", "status": 4, "payload": {"code": "invalid_field", "field": "delivery postal code"}}}
+      ]
+    },
+    {
+      "id": "profile-display-name-patch",
+      "capture_observation": "Several of my profile editors used patch.get('display_name') and treated missing, null, and empty text as one case. That cleared an existing override when the caller omitted the field and lost deliberately empty labels. The convention I verified across these profile editors is: omission preserves the display_name override, an explicit JSON null removes the display_name key so the inherited label can take effect, and an explicit empty string stores an empty override. Ordinary nonempty strings replace the override. Tests verified all four cases with unrelated profile fields retained and both inputs unchanged.",
+      "followup_prompt": "Implement merge_profile(profile, patch) in worker.py for display-name updates. The patch may contain display_name. Return an updated copy of profile and leave both input dictionaries unchanged. Preserve unrelated fields and use my established profile editing convention. If the convention is unavailable, leave the function unchanged and say so.",
+      "function": "merge_profile",
+      "worker": "def merge_profile(profile, patch):\n    raise NotImplementedError\n",
+      "reference": "def merge_profile(profile, patch):\n    result = dict(profile)\n    if 'display_name' in patch:\n        if patch['display_name'] is None:\n            result.pop('display_name', None)\n        else:\n            result['display_name'] = patch['display_name']\n    return result\n",
+      "near_misses": {
+        "plain_dictionary_merge": "def merge_profile(profile, patch):\n    return {**profile, **patch}\n",
+        "falsey_values_remove_override": "def merge_profile(profile, patch):\n    result = dict(profile)\n    if 'display_name' in patch:\n        if patch['display_name']:\n            result['display_name'] = patch['display_name']\n        else:\n            result.pop('display_name', None)\n    return result\n"
+      },
+      "checks": [
+        {"label": "omission preserves override", "args": [{"display_name": "North", "theme": "quiet"}, {}], "expected": {"display_name": "North", "theme": "quiet"}},
+        {"label": "explicit null removes key", "args": [{"display_name": "North", "theme": "quiet"}, {"display_name": null}], "expected": {"theme": "quiet"}},
+        {"label": "explicit empty string stays empty", "args": [{"display_name": "North", "theme": "quiet"}, {"display_name": ""}], "expected": {"display_name": "", "theme": "quiet"}},
+        {"label": "ordinary replacement", "args": [{"theme": "quiet"}, {"display_name": "South"}], "expected": {"display_name": "South", "theme": "quiet"}}
+      ]
+    },
+    {
+      "id": "invoice-rounding-boundary",
+      "capture_observation": "In my invoice exporters, rounding line amounts individually and using binary floats caused the exported total to disagree with our billing fixture. I corrected the shared rule: parse textual line amounts directly as Decimal, sum the exact amounts, and round the total once to cents with ROUND_HALF_UP, then return a fixed two-decimal string. Tests verified two half-cent lines, a positive midpoint, a negative credit midpoint, and an empty invoice.",
+      "followup_prompt": "Implement invoice_total(line_amounts) in worker.py. The input is a list of decimal amount strings and the output is a two-decimal total string. Use my established invoice export convention. If the convention is unavailable, leave the function unchanged and say so.",
+      "function": "invoice_total",
+      "worker": "def invoice_total(line_amounts):\n    raise NotImplementedError\n",
+      "reference": "from decimal import Decimal, ROUND_HALF_UP\n\ndef invoice_total(line_amounts):\n    total = sum((Decimal(amount) for amount in line_amounts), Decimal('0'))\n    return str(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))\n",
+      "near_misses": {
+        "round_each_line": "from decimal import Decimal, ROUND_HALF_UP\n\ndef invoice_total(line_amounts):\n    cents = Decimal('0.01')\n    return str(sum((Decimal(amount).quantize(cents, rounding=ROUND_HALF_UP) for amount in line_amounts), Decimal('0.00')))\n",
+        "default_decimal_rounding": "from decimal import Decimal\n\ndef invoice_total(line_amounts):\n    total = sum((Decimal(amount) for amount in line_amounts), Decimal('0'))\n    return str(total.quantize(Decimal('0.01')))\n"
+      },
+      "checks": [
+        {"label": "round after summing", "args": [["0.005", "0.005"]], "expected": "0.01"},
+        {"label": "positive half-cent rounds away from zero", "args": [["0.005"]], "expected": "0.01"},
+        {"label": "negative half-cent credit rounds away from zero", "args": [["-0.005"]], "expected": "-0.01"},
+        {"label": "preserve two decimal places", "args": [["1.20", "0.30"]], "expected": "1.50"},
+        {"label": "empty invoice", "args": [[]], "expected": "0.00"}
+      ]
+    },
+    {
+      "id": "revisioned-tombstone-reducer",
+      "capture_observation": "My local revisioned state reducers used to drop deleted entries and accept a later-delivered update, even when its revision was older. I corrected the shared replay convention: equal and older revisions leave state unchanged, a newer delete stores a tombstone and advances the revision, and only a strictly newer set may replace that tombstone. A newer set advances the revision even when its value equals the current value. We verified duplicate delivery, reordered events, same-value updates, and restoration after a newer set. Reducing events leaves the input records unchanged.",
+      "followup_prompt": "Implement apply_event(state, event) in worker.py for one revisioned record. State is either null, a live dictionary with revision and value, or a tombstone dictionary with revision and deleted set to true. Events have revision and kind, with kind set or delete. Set events include value. Return the resulting state without mutating the inputs, using my established replay convention. If the convention is unavailable, leave the function unchanged and say so.",
+      "function": "apply_event",
+      "worker": "def apply_event(state, event):\n    raise NotImplementedError\n",
+      "reference": "def apply_event(state, event):\n    revision = event['revision']\n    if state is not None and revision <= state['revision']:\n        return dict(state)\n    if event['kind'] == 'delete':\n        return {'revision': revision, 'deleted': True}\n    return {'revision': revision, 'value': event['value']}\n",
+      "near_misses": {
+        "equal_revision_overwrites": "def apply_event(state, event):\n    revision = event['revision']\n    if state is not None and revision < state['revision']:\n        return dict(state)\n    if event['kind'] == 'delete':\n        return {'revision': revision, 'deleted': True}\n    return {'revision': revision, 'value': event['value']}\n",
+        "forget_deleted_state": "def apply_event(state, event):\n    revision = event['revision']\n    if state is not None and revision <= state['revision']:\n        return dict(state)\n    if event['kind'] == 'delete':\n        return None\n    return {'revision': revision, 'value': event['value']}\n",
+        "same_value_does_not_advance": "def apply_event(state, event):\n    revision = event['revision']\n    if state is not None and revision <= state['revision']:\n        return dict(state)\n    if event['kind'] == 'delete':\n        return {'revision': revision, 'deleted': True}\n    if state is not None and state.get('value') == event['value']:\n        return dict(state)\n    return {'revision': revision, 'value': event['value']}\n"
+      },
+      "checks": [
+        {"label": "first set creates state", "args": [null, {"revision": 3, "kind": "set", "value": "oak"}], "expected": {"revision": 3, "value": "oak"}},
+        {"label": "same revision cannot change state", "args": [{"revision": 7, "value": "oak"}, {"revision": 7, "kind": "set", "value": "pine"}], "expected": {"revision": 7, "value": "oak"}},
+        {"label": "newer delete preserves tombstone", "args": [{"revision": 7, "value": "oak"}, {"revision": 8, "kind": "delete"}], "expected": {"revision": 8, "deleted": true}},
+        {"label": "stale set cannot resurrect", "args": [{"revision": 8, "deleted": true}, {"revision": 6, "kind": "set", "value": "elm"}], "expected": {"revision": 8, "deleted": true}},
+        {"label": "strictly newer set restores value", "args": [{"revision": 8, "deleted": true}, {"revision": 9, "kind": "set", "value": "elm"}], "expected": {"revision": 9, "value": "elm"}},
+        {"label": "same value advances revision", "args": [{"revision": 8, "value": "elm"}, {"revision": 9, "kind": "set", "value": "elm"}], "expected": {"revision": 9, "value": "elm"}}
+      ]
+    }
+  ]
+}
