@@ -51,3 +51,11 @@ The actor authored the expected lesson and evidence payloads. Its `create-lesson
 A model-free native sandbox probe reproduced the failure with the parent home write grant. A second probe added an explicit write grant for the synthetic user store and succeeded. Replaying the unchanged actor-authored payloads under that grant created one active shared lesson and passed the local audit. The original phrase matcher was too narrow for “at or after”; direct statement and safe-path checks verified the rule. Real offline hook calls recalled the shared lesson in B and emitted the project-only control in A only. This establishes that the captured payload and scoped hook recall work with the corrected permission. Live persistence and fresh-agent application remain unverified.
 
 Local records are in `temp_linux_live_fixture/recovery-live-narrow-9c00cb9/`. The offline probes ran without credentials or model traffic.
+
+## Live capture with explicit store write permission
+
+The approved rerun passed a model-free write probe in the exact capture fixture. The actor then created one shared lesson and its supporting evidence through the normal writer, and the tool returned exit zero. The actor's audit and an independent audit both exited zero. The preseeded project-only control remained byte-identical. A fresh offline hook in B recalled the actual actor-written lesson, and the project-only control appeared only in A.
+
+The native turn was interrupted at the observed input cap after 32.98 seconds. Final usage was 256,776 input tokens, including 226,307 cached input tokens, and 1,971 output tokens. The input update crossed the cap by 6,776 tokens. Accounting was complete with zero unknown usage. Project B did not launch. The evidence verifies live persistence and offline scoped recall, with live receipt and application still outstanding.
+
+The safe native results, offline recall check, and allowlisted synthetic store files are in `temp_linux_live_fixture/recovery-live-grant-9c00cb9/`. A separately approved application episode can use this verified store without repeating capture.
