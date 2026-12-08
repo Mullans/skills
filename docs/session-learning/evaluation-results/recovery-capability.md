@@ -155,3 +155,19 @@ All eight live follow-ups received the saved statement and every safe step befor
 The new guide used 30.9% fewer capture input tokens in aggregate and 43 capture tool calls versus 58. It used more input on the profile case. These four pairs establish equivalent scored application after verified delivery on these fixtures. The small natural recall counts leave comparative recall reliability open and expose a trigger-matching gap in both versions.
 
 All 20 approved episodes completed in 524.48 native seconds with 2,281,180 input tokens, 20,925 output tokens, and zero unknown usage or cutoff. The safe accounting, per-case checks, task wording, natural diagnostics, and summary are in `temp_linux_live_fixture/capture-application-live.7PgcJB1t/`.
+
+## Offline hook recall and over-recall calibration
+
+The calibration fixture replays the four saved lessons per guide together in a disposable shared store. Each variant runs the same 26 events through the real prompt hook: four original tasks, eight paraphrases, eight nearby but unrelated tasks, four unrelated prompts, and two multi-topic prompts. The last two require two lessons each, for 16 relevant opportunities per guide. Every event starts a fresh hook session. The profiler records missed IDs, irrelevant emitted IDs, irrelevant lesson characters, and total context characters separately.
+
+| Matching variant | Relevant recalls out of 32 | Missed lessons | Irrelevant emissions | Context characters on negative prompts |
+| --- | ---: | ---: | ---: | ---: |
+| Saved triggers | 7 | 25 | 4 | 1,997 |
+| Shorter triggers | 16 | 16 | 10 | 4,923 |
+| Saved triggers with unordered fallback | 11 | 21 | 4 | 1,997 |
+
+The totals combine two replays of the same prompt set over independently captured catalogs. Shorter triggers recovered all eight original-task opportunities and none of the 16 paraphrase opportunities. They emitted irrelevant guidance on nearby documentation, label, and logging tasks. The highest individual context was 1,020 characters, within the existing 4,000-character cap. The cap limits size while still allowing irrelevant guidance.
+
+The offline unordered fallback preserves the existing score first. For an otherwise unmatched shared lesson in a prompt event, it looks for all distinct words of an existing three- to six-word trigger in any order. It recovered four more relevant opportunities with no additional irrelevant emission on this corpus. It remains a test-only candidate. The fixture is small and was used to develop the fallback. Broader held-out coverage, including keyword-rich negative prompts and existing delivery budgets, is needed before a runtime change.
+
+Run the profiler with `rtk uv run --no-project python tests/session-learning/test_retrieval_hook_calibration.py --profile`. Per-event results from this run are in `temp_linux_live_fixture/retrieval-calibration-offline.json`. No model traffic was used.
