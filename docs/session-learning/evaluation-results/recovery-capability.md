@@ -79,3 +79,11 @@ Both live arms passed. In recall, the native developer message contained the les
 This pair establishes live receipt and use of a preseeded shared lesson on the tested fixture. The earlier capture independently establishes live authoring and persistence. The paired marker test supplies no estimate of average benefit, and the larger comparative study remains paused.
 
 The local evidence in `temp_linux_live_fixture/recovery-marker-pair-9c00cb9/` includes the frozen prompt, marker specification, native trust readbacks, safe execution records, and executable verdicts.
+
+## Installed-plugin acceptance preflight
+
+A clean isolated Codex home installed `mullans-productivity@mullans` using the native local marketplace and plugin commands against the repository archive at `33fb55f`. All 52 installed plugin files matched the archive. Native metadata found the installed skill and all four enabled, trusted hooks in both project roots after pinning the reviewed plugin content.
+
+Explicit initialization created the shared-store readiness marker. The regular project write probe succeeded, while a native sandbox write to the shared user store failed with a read-only filesystem error. Adding an explicit write grant for the exact synthetic user-store directory made the same probe succeed. The native trust readback remained valid after this permission change.
+
+On a disposable copy of the installed fixture, the installed helper wrote a shared lesson and evidence through the native sandbox, and audit exited zero. The installed packaged hook recalled that lesson in project B. The original installed fixture still has an empty initialized store for a fresh live capture. These checks ran with networking disabled, without credentials or model calls. Local setup, configuration, and acceptance records are in `temp_linux_live_fixture/installation-acceptance-33fb55f/`. The live same-lesson capture and application pair is pending.
