@@ -41,3 +41,13 @@ The first episode authenticated and ran for 45.94 seconds. The native runner int
 An independent post-run audit exited successfully. The actor saved the expected project-only lesson and no shared user lesson. The capture acceptance check therefore failed. Project B never launched, and live shared recall and application remain unverified. No retry occurred. The offline transfer and correctness results above stand.
 
 The local evidence directory is `temp_linux_live_fixture/recovery-live-9c00cb9/`. It contains the fixture specification, safe native accounting, and capture checks. The checkpoint grader and retention work remain paused.
+
+## Narrow live capture attempt
+
+With the same combined limits, a fresh actor handled only the shared lesson. Project A's project-only control was seeded offline and remained byte-identical. The actor completed in 28.62 seconds, using 159,154 input tokens and 1,652 output tokens. Native accounting closed with zero unknown usage.
+
+The actor authored the expected lesson and evidence payloads. Its `create-lesson --authority local` call failed with a read-only-filesystem error at the shared store's transaction directory. The live store remained empty and project B was withheld.
+
+A model-free native sandbox probe reproduced the failure with the parent home write grant. A second probe added an explicit write grant for the synthetic user store and succeeded. Replaying the unchanged actor-authored payloads under that grant created one active shared lesson and passed the local audit. The original phrase matcher was too narrow for “at or after”; direct statement and safe-path checks verified the rule. Real offline hook calls recalled the shared lesson in B and emitted the project-only control in A only. This establishes that the captured payload and scoped hook recall work with the corrected permission. Live persistence and fresh-agent application remain unverified.
+
+Local records are in `temp_linux_live_fixture/recovery-live-narrow-9c00cb9/`. The offline probes ran without credentials or model traffic.
