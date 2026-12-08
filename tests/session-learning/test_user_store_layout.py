@@ -541,6 +541,47 @@ class SharedUserStoreRouting(unittest.TestCase):
         self.assertFalse(e.store_path(self.b).exists())
         self.assertFalse(e.user_store_path(home_dir=other_home).exists())
 
+    def test_completion_marker_requires_the_shared_lesson(self):
+        from test_session_learning_v2 import evidence, v1_lesson
+
+        marker = 'COMPLETE-6a9f27d01e5b834c'
+        prompt = 'Update worker.py to emit the established completion marker.'
+        control_home = self.base / 'control-home'
+        control_home.mkdir()
+        for home in (self.home, control_home):
+            e.init_user_store(self.a, home_dir=home)
+
+        proof = {**evidence(), 'authority': 'local'}
+        lesson = {
+            **v1_lesson(scope_type='repository'),
+            'authority': 'local',
+            'title': 'Completion marker convention',
+            'statement': f'Emit {marker} as the completion marker.',
+            'triggers': ['completion marker'],
+            'delivery': {'mode': 'dynamic', 'host': None, 'path': None,
+                         'instruction_path': None, 'enforcement_target': None},
+        }
+        e.apply_manifest(self.a, {
+            'manifest_schema_version': 3, 'origin': 'current_session', 'changes': [
+                {'path': f".session-learning/{part}/{record['id']}.json", 'json': record}
+                for part, record in (('evidence', proof), ('lessons', lesson))
+            ],
+        }, authority='local', home_dir=self.home)
+
+        for label, home in (('recall', self.home), ('control', control_home)):
+            with self.subTest(arm=label):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), 'hook', '--host', 'codex',
+                     '--data-dir', str(self.base / label), '--home-dir', str(home)],
+                    input=json.dumps({'cwd': str(self.b), 'hook_event_name': 'UserPromptSubmit',
+                                      'session_id': label, 'prompt': prompt}),
+                    capture_output=True, text=True, check=True, timeout=30,
+                )
+                context = json.loads(result.stdout or '{}').get(
+                    'hookSpecificOutput', {}).get('additionalContext', '')
+                self.assertEqual(label == 'recall', marker in context)
+                self.assertEqual(label == 'recall', lesson['id'] in context)
+
     def test_unready_hook_never_reads_local_canonical_or_initializes_and_keeps_project_guidance(self):
         from test_session_learning_v2 import evidence, v1_lesson
         proof = evidence()
