@@ -1,0 +1,1014 @@
+{
+  "baseline_commit": "9925dbbef2ad8e699630564486692d5609d6299f",
+  "baseline_runtime_sha256": "472dcab259ff8dee0815e1bcd556ff313e706c44ef5b9f3ddbf1f2254b9bd3db",
+  "candidate_parent_commit": "9925dbbef2ad8e699630564486692d5609d6299f",
+  "candidate_runtime_sha256": "c3c1c125e13cefd26194fc5afc3a30093cd7b0cafb8033ab8d1f5ab38a92165e",
+  "runtime_patch": "diff --git a/plugins/mullans-productivity/skills/session-learning/scripts/session_learning.py b/plugins/mullans-productivity/skills/session-learning/scripts/session_learning.py\nindex eccfc72..faf0b06 100644\n--- a/plugins/mullans-productivity/skills/session-learning/scripts/session_learning.py\n+++ b/plugins/mullans-productivity/skills/session-learning/scripts/session_learning.py\n@@ -3501,10 +3501,12 @@ def _validate_delivery(\n     path_value = value.get(\"path\")\n     instruction_path = value.get(\"instruction_path\")\n     enforcement_target = value.get(\"enforcement_target\")\n-    if mode not in DELIVERY_MODES:\n+    if not isinstance(mode, str) or mode not in DELIVERY_MODES:\n         errors.append(f\"{label}: unsupported delivery mode {mode!r}\")\n-    if host not in HOSTS:\n+    if host is not None and (not isinstance(host, str) or host not in HOSTS):\n         errors.append(f\"{label}: delivery.host must be 'codex', 'claude', or null\")\n+    if errors:\n+        return errors\n     if authority == \"local\" and mode not in {\"dynamic\", \"none\"}:\n         errors.append(f\"{label}: local lessons support only dynamic or none delivery\")\n \n@@ -3519,7 +3521,7 @@ def _validate_delivery(\n             \"invariant\": {\"automation\", \"dynamic\"},\n         }\n         if (\n-            kind in expected_modes\n+            isinstance(kind, str) and kind in expected_modes\n             and mode not in expected_modes[kind]\n             and not (authority == \"local\" and mode == \"none\")\n         ):\n@@ -3640,12 +3642,12 @@ def _validate_current_lesson_record(\n         errors.append(f\"{label}: current lesson schema requires delivery\")\n     if record.get(\"record_type\") != \"lesson\":\n         errors.append(f\"{label}: record_type must be 'lesson'\")\n-    if record.get(\"kind\") not in LESSON_KINDS:\n+    if not isinstance(record.get(\"kind\"), str) or record.get(\"kind\") not in LESSON_KINDS:\n         errors.append(f\"{label}: unsupported kind {record.get('kind')!r}\")\n-    if record.get(\"status\") not in LESSON_STATUSES:\n+    if not isinstance(record.get(\"status\"), str) or record.get(\"status\") not in LESSON_STATUSES:\n         errors.append(f\"{label}: unsupported status {record.get('status')!r}\")\n     authority = record.get(\"authority\")\n-    if authority not in AUTHORITIES:\n+    if not isinstance(authority, str) or authority not in AUTHORITIES:\n         errors.append(f\"{label}: authority must be project or local\")\n     equivalence_key = record.get(\"equivalence_key\")\n     if equivalence_key is not None and (\n@@ -3668,7 +3670,8 @@ def _validate_current_lesson_record(\n             errors.append(f\"{label}: conflicted lessons require conflict_targets\")\n         if record.get(\"status\") != \"conflicted\" and conflict_targets:\n             errors.append(f\"{label}: only conflicted lessons may have conflict_targets\")\n-    if isinstance(conflict_targets, list) and isinstance(conflict_history, list):\n+    if (isinstance(conflict_targets, list) and isinstance(conflict_history, list)\n+            and all(isinstance(item, str) for item in conflict_targets + conflict_history)):\n         if not set(conflict_targets).issubset(set(conflict_history)):\n             errors.append(f\"{label}: conflict_history must contain every conflict target\")\n     for field in (\"title\", \"statement\"):\n@@ -3679,7 +3682,7 @@ def _validate_current_lesson_record(\n         errors.extend(_validate_string_list(record, field, label))\n \n     scope = record.get(\"scope\")\n-    if not isinstance(scope, dict) or scope.get(\"type\") not in {\"repository\", \"paths\", \"subsystem\"}:\n+    if not isinstance(scope, dict) or scope.get(\"type\") not in (\"repository\", \"paths\", \"subsystem\"):\n         errors.append(f\"{label}: scope.type must be repository, paths, or subsystem\")\n     elif not isinstance(scope.get(\"paths\"), list) or any(\n         not isinstance(item, str) or not item.strip() for item in scope.get(\"paths\", [])\n@@ -3695,7 +3698,8 @@ def _validate_current_lesson_record(\n         for item in provenance:\n             if not isinstance(item, dict) or not isinstance(item.get(\"evidence_id\"), str):\n                 errors.append(f\"{label}: each provenance item needs an evidence_id\")\n-            if not isinstance(item, dict) or item.get(\"signal\") not in SIGNALS:\n+            if (not isinstance(item, dict) or not isinstance(item.get(\"signal\"), str)\n+                    or item.get(\"signal\") not in SIGNALS):\n                 errors.append(f\"{label}: each provenance item needs a supported signal\")\n \n     relationships = record.get(\"relationships\")\n@@ -3898,9 +3902,26 @@ def rebuild_index(\n             raise ValueError(\"; \".join(load_errors))\n         if not lessons:\n             raise ValueError(\"cannot rebuild index: no lesson records exist\")\n-        changes = _derived_changes(\n-            store, [_public_record(item) for item in lessons], authority=authority\n-        )\n+        compatible = []\n+        errors = []\n+        for item in lessons:\n+            path = Path(item[\"_path\"])\n+            try:\n+                record = upgrade_lesson_record(_public_record(item), authority=authority)\n+            except ValueError as exc:\n+                errors.append(f\"{path}: {exc}\")\n+                continue\n+            errors.extend(_validate_current_lesson_record(\n+                record, path, root_path, check_projections=False,\n+            ))\n+            compatible.append(record)\n+        if errors:\n+            raise ValueError(\"; \".join(errors))\n+        # All canonical inputs pass before either derived output is rendered.\n+        changes: dict[Path, bytes | None] = {\n+            store / \"index.md\": render_index(compatible).encode(\"utf-8\"),\n+            store / \"retrieval.json\": render_retrieval_catalog(compatible),\n+        }\n         apply_file_transaction(\n             confinement,\n             changes,\n",
+  "tool_sha256": "8138f390f4cd6520b251abf539626f45424563c633c723dabee3d87fb2b0a604",
+  "environment": {
+    "python": "3.14.9 (main, Oct 21 2026, 17:48:02) [Clang 23.1.3 ]",
+    "platform": "Linux-7.3.6-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "timer": "perf_counter_ns",
+    "time_utc": "2026-12-02T02:55:10Z"
+  },
+  "method": "30 alternating paired samples per pool by default; warm in-process rebuild; output files absent before each call; setup, imports, source copy, removal and verification untimed; structural-only microcost uses preloaded normalized records; no hooks measured",
+  "source_before": {
+    "head": "7fd5af2cf6604d735beee9ff44103a81e0ad06fa",
+    "status": "",
+    "files": {
+      ".session-learning/evidence/freeze-manual-isolation-20261109.json": "1a9537b3b16b8d7314e2332bb2ccd038cd7aed7d3a411f9a183ccd01bba240d1",
+      ".session-learning/evidence/za4-actor-command-menu-phase-correction-20261020.json": "552e5bfc7f0c35bab21c30d89e797493e386cdd969ed5a204f57eb3918c198eb",
+      ".session-learning/evidence/za4-ambiguous-ammo-report-20261112.json": "903b3a48d7f975d9b37d7c320ce16f53754ff5f3a5b8322e1bcd0dd7ca215ea0",
+      ".session-learning/evidence/za4-blue-visual-hud-procedure-correction-20261103.json": "897c4cb3a4f90c681a42485c681e5cd9b456efb47fc05cda2bc0c006787c1e09",
+      ".session-learning/evidence/za4-borrowed-input-independence-20261030.json": "107ae227b03e719b7acbb758b090a79429ca2681088746b9810c76f4fabd2e61",
+      ".session-learning/evidence/za4-bot-visibility-marker-correction-20261027.json": "24f3f095243db16f75b1ec5e948c74ca2abda567ff241e2c5caadecec2a15773",
+      ".session-learning/evidence/za4-capture-path-and-csv-correction-20260914.json": "c407e73ffeed0193b7dd30a9d61ffa11ec0312f3f93ed1962c8dd38244e375fa",
+      ".session-learning/evidence/za4-chapter-entry-deadline-20261119.json": "fb076e2fc804331d7791846ee483e7a63fa5b74ded14add7b80ca90518bbdb73",
+      ".session-learning/evidence/za4-checkpoint-control-acceptance-20261001.json": "1667bf08e8846f3a74c6ba1faf833dccd373d52d3c441405e56368d7c4137efd",
+      ".session-learning/evidence/za4-claim-installation-inventory-20261109.json": "864322e4e31938e0db8e6e9dd6129bb274244bfbfebaa660adf8e5e42d07f23b",
+      ".session-learning/evidence/za4-claims-between-live-phases-20261104.json": "5ed8e4d065b9b7fbc60553c73d807fe23c02a64fa2a048b98cfc1bad1a93aab9",
+      ".session-learning/evidence/za4-command-registry-preflight-correction-20261113.json": "489745e6b40ac5ffae50b89e51e6a5f668ff48d8715da56d644cdc08ebcadf9b",
+      ".session-learning/evidence/za4-common-path-failsafe-20261015.json": "8cdac4c4663dfe7b83c38d2196569b855b08365e3a4d48a7b29dbaef21dba44d",
+      ".session-learning/evidence/za4-common-path-reference-review-20261029.json": "e75bb0e37265d8c6b428cdb514ee709fef66b4be8498777658c47fef5bad35be",
+      ".session-learning/evidence/za4-compression-summary-correction-20261004.json": "23db0cb0d8a4148000b7a3118e7db57369514d6fb5d1145bd894c9f0daa47cd4",
+      ".session-learning/evidence/za4-concurrent-staging-boundary-20261110.json": "85c90d6d5baf7118a0978e978bde005c8eba3a6163586565cac1eb8a602f6cd6",
+      ".session-learning/evidence/za4-console-full-sequence-correction-20261019.json": "69aa1b7ec506e824c0e9c94f0fb21c21ce4e038e2b14d686360cd70864b80f75",
+      ".session-learning/evidence/za4-console-handover-correction-20261021.json": "be5225c3ea6b84b22f18b505bb8be5f81a34bd7637393cf882f7f1273af8a061",
+      ".session-learning/evidence/za4-console-install-is-base-mod-20261020.json": "a73f68803da78d1265a8e40bbea81e6ea484edc8f997889f6e99d2c3a54c6a4d",
+      ".session-learning/evidence/za4-console-live-test-stop-20261015.json": "f591f83a598c553a897738a503b8bbc1ace3baf6854752def82a4708dd5f1424",
+      ".session-learning/evidence/za4-console-procedure-correction-20261010.json": "6c4901237ca40f464be88254cb182e46530181b3f88e794caefed4726daf4502",
+      ".session-learning/evidence/za4-controller-context-correction-20260919.json": "f298420312a9ce00f082f970410e54e165fe6e033a9cebf9b07857e86007f208",
+      ".session-learning/evidence/za4-create-path-live-procedural-failure-20261102.json": "b15241c40f5fa7cc38ddc87b119f10f533e5d9a7dbc136ffe9e8599cab119af8",
+      ".session-learning/evidence/za4-damage-baseline-precision-20261001.json": "8d1d289fbebe19b86299e4e3b8ae7ec35405681030b00f59e425fa9ffad54558",
+      ".session-learning/evidence/za4-dashboard-scope-correction-20261021.json": "56dc76546f5b9ce4c67e455dd97e291f55e2bd99f466280bf5f847a2d6b2db37",
+      ".session-learning/evidence/za4-dependency-reduction-correction-20261016.json": "04e295d4e037ab9a1c8e4f7b3f1c329c18fbfa031bb3a5c3763e6e98abb8aec4",
+      ".session-learning/evidence/za4-direct-launch-substitution-20261107.json": "2548de3a6cccb0dddf579d24756ef70d436462b5d7482c54cb61a7f322f5a783",
+      ".session-learning/evidence/za4-door-capture-scope-review-20261021.json": "b31c5b674f98f4e945849c14a1e4c4718b0e3e3e6f65af87250f405aaaa90dbf",
+      ".session-learning/evidence/za4-door-history-latch-correction-20261017.json": "9a4e4c7640cc48188ef3dbdded20da867428d2f9c086c63d649e78191b1ffee2",
+      ".session-learning/evidence/za4-experiment-briefing-correction-20261003.json": "27672c998bfef54a5a90501c75d67e492a11659bae5f04070c3cd244b26441e6",
+      ".session-learning/evidence/za4-experiment-cue-correction-20261101.json": "e0fb286f393a51f65730bf9473dbd770bfed199facc934354ddeca91380f4db1",
+      ".session-learning/evidence/za4-experiment-readiness-correction-20261003.json": "359ccffb3859cf1ad8a472ab4b9333d9e391ed870d837858f47f9cd631bb28d6",
+      ".session-learning/evidence/za4-explicit-startup-readiness-correction-20261009.json": "a646eb10a201ba43a815a9999f87c221046370cd14da9678b3ebfbf08ebaf513",
+      ".session-learning/evidence/za4-fixed-experiment-correction-20261004.json": "c5c9df40d86e911a6f09178310ef11811c8e2c669266ea0c8f7c5f8f5db5b64e",
+      ".session-learning/evidence/za4-grenade-base-console-collision-20261020.json": "af6f16451317d1d99d19f6f0e769f9cee481507804da956b5fce2cfaeb297fe6",
+      ".session-learning/evidence/za4-grenade-mover-task-fit-correction-20261012.json": "a68211211bee0d8eadab1b397698036ba208da5f2fafbdfc6cb4f444d9cdf4ff",
+      ".session-learning/evidence/za4-halftrack-missing-base-command-20261113.json": "1de4a8a4f08f0adca2320fec726c9610ff0d19294eaf4dd134b42f3ff76fcff2",
+      ".session-learning/evidence/za4-hash-restore-ui-mismatch-20260914.json": "6e10e3e1345beb0cc0d3512b32ca8e400ef5e4596fb123a74b01523dec62eefc",
+      ".session-learning/evidence/za4-hud-abi-diagnostic-recovery-20261005.json": "0533eee8255ffb2bb80d49c800d4b23b732d14eac534f34ba6607d47c48dd2ea",
+      ".session-learning/evidence/za4-hud-awareness-correction-20261001.json": "ab560f681d46b5b973d64fc662b887629fad5e656f6671ab73fccc821feacfbc",
+      ".session-learning/evidence/za4-hud-native-exit-fixture-confirmation-20261013.json": "42f9c19cb62d8643ea325654de0098270e2b2a80a250deb2aa539d60edbbde80",
+      ".session-learning/evidence/za4-hud-navigation-correction-20261007.json": "99afe74c9614aa2df9954691fe6a6cf203fdf1e8bb2d636ede8e49f913762b83",
+      ".session-learning/evidence/za4-hud-reload-briefing-20261013.json": "7c4f43839d6bf4f6c38825f80b925160086f97753a1d3d8bacb553802703d666",
+      ".session-learning/evidence/za4-hud-rotated-receipt-order-20261013.json": "8c6c7269d565558b2239c4e189a72ca16a04a16c265f8b3f8465cb68a9bdc9d7",
+      ".session-learning/evidence/za4-hud-wait-countdown-correction-20261102.json": "23099dcef232f54ab61f0a142295cb424bf60693930a1358ee4b1347d164b894",
+      ".session-learning/evidence/za4-idle-resource-correction-20261016.json": "2d0f293daa9d83dad167509c18f892d48c02f28f3fb33347b1e1f26fa73bf88b",
+      ".session-learning/evidence/za4-imperative-operating-docs-20261017.json": "7d2d57ba16b8ac9f7d3f4e20bea77384d45ee456ff9f76da562d441df3e3f2fd",
+      ".session-learning/evidence/za4-informative-baseline-correction-20260928.json": "46c0bd6a0ac8cdf374b2e85049e749e57a77f595e77a4f385f4a0d0c9246394b",
+      ".session-learning/evidence/za4-intro-provider-checkpoint-preflight-20261103.json": "1186476dd39a21c042a4ac5d8330d5a2b460aa6bcae84f654f8dac9aae11d783",
+      ".session-learning/evidence/za4-inverted-y-and-trainstation-layout-20261017.json": "ce1e14cf595d3da752952db83a5e2f6ec0a0e5052ea22b26d4ed56dc702f4c3c",
+      ".session-learning/evidence/za4-ledger-owner-before-question-20261017.json": "e380cb2247b018ba13625bae921bfc0a496defacb7fe9d807273ba699767a113",
+      ".session-learning/evidence/za4-line-ending-churn-staging-20261016.json": "f30793ada4f34b2d6b42d97fec8f559d5b198b26efbf2b04dccf004ae52238c7",
+      ".session-learning/evidence/za4-mandatory-experiment-gates-20261011.json": "add36f2fd54f7f6a418ada168c153801cf577b426a7f436c414a1e48d91936ee",
+      ".session-learning/evidence/za4-mannequin-bounded-block-verification-20261009.json": "c25a1a3a0584cdf6cea14432fb11b0245c8443746bd92a5f0e82c4b41ba74619",
+      ".session-learning/evidence/za4-marker-placement-correction-20261004.json": "ae07d2681a03133d3cf850ac556c08cc876b0d7a28c6d537b1ffb176d93e7c68",
+      ".session-learning/evidence/za4-marker-route-selection-20261028.json": "29c830309be5d8a4502904a6a0f4adc3504a376a6ad67b4910cf716e012a88ac",
+      ".session-learning/evidence/za4-marker-shared-file-patch-staging-20261021.json": "d556794a2636e65ddbb8441514fc23dfa236bac9091a18f0559a580d73ff855b",
+      ".session-learning/evidence/za4-medikit-ground-definition-profile-20261017.json": "4700a7a0e1805607756594d179da78ed02ee7bdcaea6fa8fa53986bcd3c28c02",
+      ".session-learning/evidence/za4-melee-actions-correction-20261019.json": "547b2273f0ca7b246dee5418cf354556badc678bf83f5d551f88df4333bfe4c0",
+      ".session-learning/evidence/za4-missing-native-pickup-triage-20261005.json": "8100a1dd6114f2fa6220be7eb93f651ac91c4e601ed45d082420f7b3a4460061",
+      ".session-learning/evidence/za4-mod-functionality-test-gate-20261014.json": "72fc727cf6a9a6f41e10d20219294204c25acdb971d2a07a9f2ec7903da94410",
+      ".session-learning/evidence/za4-movement-proxy-human-observation-20261026.json": "6e1dc3e9e348c1f80a40a86fdf784b0eff9c18a15662e3eb79ab3024afb1c3fc",
+      ".session-learning/evidence/za4-movement-route-readiness-20261118.json": "c8e44f62844a280e7f17bfeeaf15864ce46eea0e595dae2319cc119780097cf8",
+      ".session-learning/evidence/za4-multiplayer-test-scope-correction-20260928.json": "47e502e26e7070fd87ba232e27d4e2356e11e006bac70386afe0dc5cf1007653",
+      ".session-learning/evidence/za4-native-capture-acknowledgement-20261003.json": "54b40d14fb3d397111959a32534aeeac09de340de18ab2529a0d08d07edf8f8d",
+      ".session-learning/evidence/za4-native-events-full-validation-20261112.json": "0f12c490e871d60d2c77d921e3f3a0784644dda6b37f756c6ec83607d278a47f",
+      ".session-learning/evidence/za4-native-events-validation-scope-20261111.json": "a277b04f7ab59c7d8134af45debacd2e2ca1ad937ea4b14617b1507f85cf7ffb",
+      ".session-learning/evidence/za4-native-menu-character-acceptance-20261110.json": "f014d8f54bcd7871c6a45bdb3350c5070eb360cae12f61a0f0e5c49703f3472a",
+      ".session-learning/evidence/za4-native-operating-docs-20261017.json": "1c8148ac7da02320af1854deefbed8a94c238d918704790e6fd8e841603cd35d",
+      ".session-learning/evidence/za4-native-setup-live-main-resume-20261019.json": "150e3555d78e01afe188c86428775d254c7e38f9a8270a9868e62c76daf8408e",
+      ".session-learning/evidence/za4-native-target-selection-20261101.json": "6af94823c78e83a001b9ca4e41902c0aa54da1aa5a4555c0ad1ecc261ae9fccc",
+      ".session-learning/evidence/za4-offline-queue-composition-correction-20261020.json": "10c8a690c06ef69639812420b08305654458ac714689e906ba01df3f00709158",
+      ".session-learning/evidence/za4-operating-docs-correction-20261021.json": "36fc8644459d5968995ada8c638098efa795d542b5f66af4ab541cfac9b8b75a",
+      ".session-learning/evidence/za4-original-geometry-scope-correction-20261009.json": "1197c9c3ccb93668430f4ad936702f92d5164671fffadac8465a97d09fbbacad",
+      ".session-learning/evidence/za4-partial-stage-shared-files-20261016.json": "fb080c5780c113f17308b2b601fe9c997b3f1ffd0bad4ae7da6ccf7ad6733f8e",
+      ".session-learning/evidence/za4-pause-gated-hud-trials-20261103.json": "e557fa6f749c60e8493c22ab88c17b9f3c05efe4059f0bddd6487fb6a4bfe1fd",
+      ".session-learning/evidence/za4-pending-proposal-validation-correction-20261009.json": "1bea9a39369db4276bdb45bc70d198cd3f3b1b2fd80784eb222b4f4b9aad1da8",
+      ".session-learning/evidence/za4-perk-base-console-collision-20261020.json": "fee16b5ce621a62449d75c151f23ff733b8dd541b22fe02a6c2d3a2641a06f93",
+      ".session-learning/evidence/za4-perk-identity-review-20261016.json": "4383491142b2c4b25e93b2606fb40cf54b14ea563d4ad62837f3a90134a104a1",
+      ".session-learning/evidence/za4-perk-menu-unnecessary-gate-20261013.json": "e67e61539b8cddca5d6d0643310b3e7bd72a04a44d3bf48497707c0d64383c27",
+      ".session-learning/evidence/za4-perk-tier-observation-20261016.json": "1e9ec4514886fc1770c3ac8189a63cff61321e8eb8b78425b82255263905f78d",
+      ".session-learning/evidence/za4-perks-bounded-verification-20261016.json": "f1e188baa08c0897845531f070c3e870bf24f525990c33a8083aa055329332a6",
+      ".session-learning/evidence/za4-perks-cursory-readiness-20261015.json": "3cccf4edca16517888fc5987b769d0a1b5d370f7d9ec01ce22a053126c67d718",
+      ".session-learning/evidence/za4-pickup-registry-discovery-20261005.json": "e91d2e114142ca83026c7e525da60de74e733ec27a3c56d73ca63d021234dcea",
+      ".session-learning/evidence/za4-procedural-navigation-correction-20261029.json": "19cdadc179ba4bc705fbfb0692837948c66c4d87083ecdc45b795a60fd6aafb3",
+      ".session-learning/evidence/za4-proportionate-measurement-20261104.json": "4606a42310ebe514d4f5536d04ca0c6a8d988ca01845111651963dab1c547a63",
+      ".session-learning/evidence/za4-proportionate-research-checks-20261014.json": "9a89d4983d29130c83fe8c551a2104ce46aa98b95975d5dbf45a7a3957b5c807",
+      ".session-learning/evidence/za4-provider-bundle-iteration-correction-20261022.json": "a34fc8b359619b8829add87fdd6671f5bfe9694137227ce763313881bc8f9f3a",
+      ".session-learning/evidence/za4-queue-preparation-unnecessary-blocker-20261020.json": "ebf39f3f21bb8cec17b7a435056e06964e2e4b02dab433dee7ef88f1470682a4",
+      ".session-learning/evidence/za4-queued-spawn-prior-art-20261030.json": "53e9e22ba0c6d48077fe2a4613a3faffb9abbfdcfa244d98d46ecf934a20e21e",
+      ".session-learning/evidence/za4-ready-to-install-and-execute-20261118.json": "059cf5800179c8c3f5d66aec0eede36850811a4ef3bef1c133948c9919e9a7f5",
+      ".session-learning/evidence/za4-repeat-capture-correction-20260912.json": "9f91f021d6d9a10bab09ee9d109ad1eef766106354aae37117df026bedd09246",
+      ".session-learning/evidence/za4-research-support-boundary-20261014.json": "bde235c59936e947097674a8b12da323ff8cfb0c307b6d6055184fb3ed64b171",
+      ".session-learning/evidence/za4-restore-before-resource-release-20261016.json": "93d4fdc460da02771bd60c18930e2b45042d40736767f1170f2ff6083a180293",
+      ".session-learning/evidence/za4-retained-installation-closeout-20261110.json": "739268fb3327bbcc58d222bd573f9f1528f79d4c350f43c830a252a3676a7f2e",
+      ".session-learning/evidence/za4-safetyhook-task-fit-correction-20261012.json": "22f0af6df4aaa08d531a4eaa61504fed18d4dbc5aa6975c09c4dce37b24b7f4a",
+      ".session-learning/evidence/za4-scripted-capture-readiness-correction-20261006.json": "753f9ad9a293b21e81d90a2d674fab5732a66a1f453d3bb0ed7d51a9d87dc859",
+      ".session-learning/evidence/za4-spawn-agent-gate-correction-20261103.json": "934c6f38bd1a1f8f1688a215ef282d0aeeab823fae8cc544a16e9a517f1d5cae",
+      ".session-learning/evidence/za4-spawn-capture-exit-watch-20261102.json": "5264f332bb5061b31e0f9871438f2d3f666ec94ad231c68552c66434a548bd30",
+      ".session-learning/evidence/za4-spawn-wait-correction-20260922.json": "242eab1c55a6f823befcd17242c4bb5ce05b6af1c93cb147bc0641f635b6d20e",
+      ".session-learning/evidence/za4-sprint-cap-correction-20261010.json": "082e3a9676a8c8639be6160756a7113ed2bdb02851b578a6de0d50e8247d7bfb",
+      ".session-learning/evidence/za4-stamina-actor-set-revert-20261019.json": "270090ca2ef8d7f68982b955b656f0f119da874aa3ccf03b16afdaf1e92a6be6",
+      ".session-learning/evidence/za4-stamina-capture-agent-gating-20261112.json": "761a8b11b07938fd39fbc5de7a44efcd0e9bfac12670137df749b70590a5c4fd",
+      ".session-learning/evidence/za4-static-game-build-20261016.json": "f3f5026cd5883eae1d1ea8dc35aadd3e5ff739f923ee8d763d10638175559033",
+      ".session-learning/evidence/za4-steam-cloud-config-assumption-20261104.json": "defec929fe977b20e2873c200116b075291062844832aaef605d8d3a31d15691",
+      ".session-learning/evidence/za4-third-party-index-correction-20261002.json": "fd5ba0bf139689fd377ce5ef27d8c8b02d8e292ce2e97265091a47e24f0f7365",
+      ".session-learning/evidence/za4-third-party-registry-convention-20261011.json": "e263a30649b13e936bbd5a0b66a6d215ab7bc8b4971cb97a56be190cfad7489d",
+      ".session-learning/evidence/za4-toolkit-lock-boundary-20260924.json": "6194d173c1e9660520f882059cefea28dd016abc63a71bee3e648ba480467403",
+      ".session-learning/evidence/za4-unattended-boundary-20261017.json": "496699242bd80180370197d2bc79f354a98febb95a0123dddaa476b979d4b23b",
+      ".session-learning/evidence/za4-user-trigger-deadline-20261118.json": "d729dddafe0e2698bf5ef9c6627f7dc25319d935ba5dc110b3faa662dc30e852",
+      ".session-learning/evidence/za4-visual-capture-boundary-20261005.json": "7124b6359a8ce40ce9135cdf3a6d217bbd7fbf230e6ddf533cc8c309701d12fa",
+      ".session-learning/evidence/za4-visual-state-detection-clarification-20261011.json": "4c9ea7918ca202a396ef50317bad6e75a1501e198fe28e35bac4709afb5d51b2",
+      ".session-learning/evidence/za4-wand-historical-only-20261001.json": "cea1fac3a4630b0cff14f7224f8dfe7ce7522029c3b335c6e7b1da8f5fc98e6d",
+      ".session-learning/evidence/za4-workflow-selection-correction-20261107.json": "9393bf695fd6a29898f23be69b200684cf7666c57b056eded370ae150960b6fb",
+      ".session-learning/index.md": "a996782a5da270142e0095a425348e47693b28a3af847b9bcf497b575649c788",
+      ".session-learning/lessons/za4-actor-commands-after-live-gameplay.json": "7fe527b6002cfb30c4f00c5c3e5dc602afaaed54dcde1f6152ecaf071c071830",
+      ".session-learning/lessons/za4-agent-locks-not-tool-dependencies.json": "94d3b37c61883a196ff39bc0571e17a3dd7788c254b5e8535c1d02ac74277a03",
+      ".session-learning/lessons/za4-authorized-manual-sidecar-isolation.json": "5ffa21ca010beee1bc1aa015452de927d688664c0889195de92de1b3d2ac9a50",
+      ".session-learning/lessons/za4-automated-console-handover.json": "c8e1e9cd16f133c04aad15a8328a604b3eebeaac27d446ac4f320dbd0d0817c5",
+      ".session-learning/lessons/za4-bind-runtime-identity-before-live-test.json": "b6745dda06dbe0e0a87805269edd04d40e53856baf16806a05016e55591169e3",
+      ".session-learning/lessons/za4-bundle-performance-and-regression-validation.json": "3076128681ef95e43b0f3929c17dde257977cec605cd940689d3b1b6e57fe6d5",
+      ".session-learning/lessons/za4-check-registered-commands-before-live-tests.json": "1a67a3b41a4d6bbbd8a64935a6aa42aa826035c4a1f6f0c1143e1d49b3f54394",
+      ".session-learning/lessons/za4-checkpoint-control-acceptance.json": "4a3426bcdbce3753db11afdda7f95b4e39b42c81d8a202521d713d2017a2c1ff",
+      ".session-learning/lessons/za4-claim-installation-inventory.json": "dffc8ba1729e4263fc87730dc402651ed422875b0fb3c646e51bfa8fd59dcdbf",
+      ".session-learning/lessons/za4-clarify-ambiguous-user-observation.json": "a9670900ed5ab512634a3233fb8dd8326aabb10bf4f5fb5ea2701fca0fa6c0d7",
+      ".session-learning/lessons/za4-complete-experiment-briefing.json": "582fb2732f171ec21bb02a9e3ba04c219bf0d15f0db5fc5afa1775fb9a2b796d",
+      ".session-learning/lessons/za4-complete-preparation-before-user-start.json": "6d234d324bb3b97495acc04db041a577767d6ca499b6078f6bc7663594d12a00",
+      ".session-learning/lessons/za4-complete-provider-bundle-reuse.json": "07d1cbe2d8aa54e646ce68ab089339a2dd51cf16e90a15293ebf2b99c1c2db65",
+      ".session-learning/lessons/za4-console-installer-is-base-mod.json": "aa01514daeabad2909c0f1c71cf0cfbfdd26ae3ff6e449bce1fb0bc072467f3e",
+      ".session-learning/lessons/za4-dashboard-observational-scope.json": "014ccbdb4d6dcb02830bfac6e190794d7cba5044a10841db0ccb374c074a3493",
+      ".session-learning/lessons/za4-door-capture-label-is-not-target.json": "b34976ccd219d648c06f4cd1ee9c59e5352dd2725c8c7b5b39c450e7de60b065",
+      ".session-learning/lessons/za4-experiment-commands-stay-in-providers.json": "700fd7dda14c18bea1b5cc75ffe486465ad90ec50b24d5e3eddeca310e78b642",
+      ".session-learning/lessons/za4-fixed-game-build-guards.json": "3727966015d94fb68325242a69d01917b81c13b14df6558b05de57a6b97a7761",
+      ".session-learning/lessons/za4-gate-repeat-user-captures.json": "1481fab775a205a7fee388bc1b581c44a78bbc5e71d37f5653696c19eaca23da",
+      ".session-learning/lessons/za4-hud-event-awareness.json": "80e72bccf04aed7d4296385af9bda417954b837c0eec754666b3656c6b88256e",
+      ".session-learning/lessons/za4-hud-host-abi-diagnosis.json": "1dc0decf9f8468e280ce369a87fdb17f90d53d81bf7331c343fd48ea673809d1",
+      ".session-learning/lessons/za4-hud-required-actions-in-display.json": "b703142fc7e61e14c4236767c2a912105b66dac01a5ac5de613e9185001866c8",
+      ".session-learning/lessons/za4-hud-rotated-receipt-reconciliation.json": "5e4f3d236ac0ace0854ee6f182a93710123dc1bbe787df0cfa17023cd4e86dbf",
+      ".session-learning/lessons/za4-identical-stream-loading-discriminator.json": "ce9e87be5d44de78da2a26f11115ec705ccee68b99b14d8266467001592d52e5",
+      ".session-learning/lessons/za4-imperative-operating-docs.json": "656e9f2d195af00465ac542c38e09d33c2f1fec9ac00b58c3090b70b4c8ffbff",
+      ".session-learning/lessons/za4-inverted-world-y-axis.json": "da21ff7d9c09b4c6924be64832be3c148ccfde723284c171b01c3b463b20cf00",
+      ".session-learning/lessons/za4-justify-time-restrictions.json": "781cac7a0fc0552e50b995add1381a716aab3ee4ba792e130a4bcad6bd03b780",
+      ".session-learning/lessons/za4-ledger-owner-before-user-coordination.json": "737f539a68652844ea16633f7b634136e8bd357b74f6f71666b7a96c95bfe209",
+      ".session-learning/lessons/za4-live-budget-open-discriminator.json": "c90df80c5568cb6696be2380de8802b45624a33c5a90bace68f6070863f3db22",
+      ".session-learning/lessons/za4-live-test-stopping-value.json": "e05e71bffece5673e9ae152f29c9bd246e77940f64eb1b9376732321080f9e87",
+      ".session-learning/lessons/za4-mandatory-experiment-conditions.json": "8a6e4b278b0e74a1a0cef5e2ab654b02445214b82e5f5cdb184833a1878b2c9b",
+      ".session-learning/lessons/za4-mark-spawn-visibility-target.json": "cd35b0cca6cf5f6063bcc11019b5e6cc3df47a7826ada0e4fca6544d37c2bd13",
+      ".session-learning/lessons/za4-marker-clear-placement.json": "caedc03c65505d10ff30621657fc6711c157265fd60684e2b835bd5d63544b64",
+      ".session-learning/lessons/za4-marker-guided-route-selection.json": "911f844fea93e361811e04acc0c111ecbbd1cc86fc4f163913ce5719b90ba0d7",
+      ".session-learning/lessons/za4-melee-special-takedown-controls.json": "b15eae9a675a2ab057a619be92d7f0eadd70caa265223811401d2ac4f27c6172",
+      ".session-learning/lessons/za4-minimize-user-install-dependencies.json": "1a121e1f712d6408323cdfe33a2d88b4e5ef976234d341120b834a3e8d235e51",
+      ".session-learning/lessons/za4-mod-functionality-independent-of-tests.json": "cc1c24e29200a20b77f624f211ee026f74f5fe6c2319568799158d228fa2573c",
+      ".session-learning/lessons/za4-modular-experiment-providers.json": "5f2c80d7c00b22b4f3c0af92ec6de485d2be79b38eb0d14e747e587b335bd7e1",
+      ".session-learning/lessons/za4-movement-limit-is-not-speed.json": "931ec80186cceae8d0071a13f933bab20b1f14b8e5f0918f5fc932c1dfb16591",
+      ".session-learning/lessons/za4-native-menu-character-stock-playback.json": "45f9983bd5bfe4f2c7ab8186a0a259d055231bf1e713130d0f999eb8f2fb8b29",
+      ".session-learning/lessons/za4-native-state-controls-command-retries.json": "f0841934602e3c5059fad2b35d4b35d3dd953debbcd5902b3c847e0d3128f892",
+      ".session-learning/lessons/za4-original-object-evidence-gates.json": "df2f5d2fb0771a7d524307dc24f73e3ff137cbf78e14969824b2fc64a65825b6",
+      ".session-learning/lessons/za4-pause-gated-hud-trials.json": "e03d1a8db6506399b9e9f02f3e336c95a1231b5f96cab73bedf90d826256311f",
+      ".session-learning/lessons/za4-pending-proposal-source-validation.json": "9f477534f7c98ebd1e78111893a3e920c86a0312f1eb3e36866d46a72677b25c",
+      ".session-learning/lessons/za4-perk-experiment-provider-prefix.json": "63bb3e7174f3f3bae195c866db40ef68144e0a0d2919bfcfc9f8b7775e234279",
+      ".session-learning/lessons/za4-pickup-registry-first.json": "fed544a0d4341d96cca42b089dc4230d084277c6cd2b12a139c35efe345bd559",
+      ".session-learning/lessons/za4-pin-intro-skip-provider.json": "3b7ec92e3c58e85f348d07581bf545117e7e10212dfdf640ac88362dae079002",
+      ".session-learning/lessons/za4-preserve-direct-launch-during-recovery.json": "12ab1c95de197840da139f75e79bb91d36d4375bda088e8c69628f4f4cd463c7",
+      ".session-learning/lessons/za4-preserve-state-on-common-paths.json": "a98c836b896f07300a38479d1a5eb3599d4b3bd65dbd8c06fd54201734441d23",
+      ".session-learning/lessons/za4-procedural-reading-dag.json": "33f72ffac4c783e63310de6a990fbe8bb54aa5a645c9cd32aaea0ed8d7d3193a",
+      ".session-learning/lessons/za4-proportionate-research-checks.json": "8a8a468893ab48dfa0681dd93b39e7f0fc4d580b9848c7047f72454a4401d72d",
+      ".session-learning/lessons/za4-queue-offline-preparation.json": "87f18778e44236f7a703c2caa9ccd4bfe5b22d46209a32969a0b0b23fec9a4b1",
+      ".session-learning/lessons/za4-queue-readonly-preparation-boundary.json": "029d754d5a9db93c466255b8bffc9daa29e6161e1e10101f01fdb9be4ba6cb2c",
+      ".session-learning/lessons/za4-reconcile-queued-recipes-with-prior-art.json": "e9805e20af028053438dfe4372205627fbd226384d93b171a9a20f9f0a22b704",
+      ".session-learning/lessons/za4-release-idle-live-resources.json": "bce2098ff095f885f7c91dc2614d4af4996c20f47634eeb864d9262f42f85691",
+      ".session-learning/lessons/za4-require-informative-baselines.json": "61bdc4184609df2b2515be851e029a58a759bbfaf6802dfbc04a4e6f149b5a3d",
+      ".session-learning/lessons/za4-research-support-boundary.json": "6fb4f93fc2d9752ecf9f189da9aa8c07b8d51c3314bdd3e7ce5774f423527d7f",
+      ".session-learning/lessons/za4-restore-verify-loaded-profile.json": "025f343f74202573b512cf41cf8e861aeb8e42e5e6a8ad4867252ddcd8a49799",
+      ".session-learning/lessons/za4-resume-native-setup-from-live-main.json": "863f1990edd08408a6f74c64090f5b1ef513234c8bfe5c3eee1490d0dfafca21",
+      ".session-learning/lessons/za4-retained-installation-artifact-closeout.json": "234efce0142f52d431ec6301e6fa91f7e7b5500b2d5b8c7b0fbb8f9f4e3013eb",
+      ".session-learning/lessons/za4-reuse-existing-experiment-tools.json": "aed2499ed7de5a9850758aa9b27b9330583a8272997ce2e24cb03e63fc3c5ebf",
+      ".session-learning/lessons/za4-reuse-stock-multiplayer-baseline.json": "765b64aab1c4db6d00dbcf71169126e22135f20679624bb58d193adda1a2df5c",
+      ".session-learning/lessons/za4-reuse-verified-controller-context.json": "ba10f1968876d862b0376c4ad2c5ddde4a17a5aaa6953d08a269aa208611ec8a",
+      ".session-learning/lessons/za4-reviewed-numeric-recipe-check.json": "a910e10229fa921fb65625c8a9472498c9d68c8c208d77ebef85d73cce3aa67e",
+      ".session-learning/lessons/za4-scripted-preparation-after-explicit-readiness.json": "3a717c54c221719fb5b873023a75f92f1d368ad47aeaa8348deb08683cd1222f",
+      ".session-learning/lessons/za4-separate-spawn-capture-from-exit-watch.json": "97570b16e6844eb9ec18e0246fda1436373a8a8da6f4831b36fc884527af9d5d",
+      ".session-learning/lessons/za4-shared-file-staging-patches.json": "50bd113534a9fddd1bf9d2e0de37fb4b4ffc9bfc986dd5f1a5180b4e87950703",
+      ".session-learning/lessons/za4-sparse-visual-evidence-no-cv-runtime.json": "f9056dea5a363e33bb5006773e0a3c27d36872dfe8280992f1f3da73605e5d0c",
+      ".session-learning/lessons/za4-spawn-test-observation-windows.json": "fe755ba94694e12e29a062e9373b053e95cc07390c068ab770f63abd39371b42",
+      ".session-learning/lessons/za4-stage-own-hunks-in-shared-files.json": "a39befe084910dc4eb66cfb27c9c4180d60545af21013be459375be734a13c21",
+      ".session-learning/lessons/za4-stamina-producer-expenditure-authoritative.json": "ad96e06013d8e7add14040344c511f4dd9d1b67e61252f089b3d0b14f01f199f",
+      ".session-learning/lessons/za4-stock-item-ground-definition-from-profile.json": "0203a760871d254fc9774f4b80a7f27aee088b8563ee552e71ff57199b2b3ba5",
+      ".session-learning/lessons/za4-task-fit-feasibility-before-implementation.json": "e88a9070bd9edee3a6dc5c317b2d4335c9ded4e0ec4df353d33f874eda86bf6f",
+      ".session-learning/lessons/za4-testing-hud-default-and-ownership.json": "afb2c04017e9fc5e91aed27b0c3985a81766f9116c90ebb03a0136d823fd32a6",
+      ".session-learning/lessons/za4-third-party-adoption-rediscovery.json": "38cb37947c4f9e2be268f5e4a8380941e07da31a0311e83accdf0ceec970a96f",
+      ".session-learning/lessons/za4-trainstation-safe-room-basement-gallery.json": "48165f04db5b9590f26e4efec62d5bfecc9f920c5577a8f19f2aff93f8f795ee",
+      ".session-learning/lessons/za4-unattended-automation-boundary.json": "0fc7ce974eae6984dd72aab7b210f11a1cf70fce15ccd89b1c70511f2d33b163",
+      ".session-learning/lessons/za4-unverified-player-limits.json": "ec79139153d2c7e77804e6d5b41346ac2fee1b005dc8fa39edd322c9b01df24e",
+      ".session-learning/lessons/za4-use-maintained-workflow-for-requested-outcome.json": "93403068a8815e32e357a66f33101be79492afe47217c23768697b80a834f389",
+      ".session-learning/lessons/za4-verify-external-data-before-validation.json": "09f52c8daeceee1e66fa4ad07504687e1bdc020963eec3158fc8c4196fc8f80d",
+      ".session-learning/lessons/za4-verify-required-console-commands-before-handoff.json": "7624737e3548bf3225808f70a73a114b2be37078500f9cd6dd0e83b20a8a43f7",
+      ".session-learning/lessons/za4-visible-countdown-over-30-seconds.json": "a82c0bbded433befa5bd2ee09d2d892733ad74acf8b89deb872699747eb730b4",
+      ".session-learning/lessons/za4-wand-historical-only.json": "57af04dcdf8b0f16126017250a8908016d881a32e186f05042c6574e9bba4621",
+      ".session-learning/receipts/actor-menu-phase-20261020-supervisor.json": "4e0755805cb957dc72a64394028d6783de35e6dde6ee6d596a9758638a0949cc",
+      ".session-learning/receipts/cedar-20261005-sparse-visual-boundary.json": "60c29890950b34dee33e32fe4e5c329c291efc6becb52885136505fe55bda051",
+      ".session-learning/receipts/hud-retrospective-20261013.json": "fd4b211cff37d8b0b3712b6e6f1542878f83cc288ef1604ccf5beaf6dbbaa776",
+      ".session-learning/receipts/pending-proposal-source-validation-20261009.json": "efa7f116c789c5014bf186feec1e66922b53c8f87462f150d9ad3194764299f7",
+      ".session-learning/receipts/za4-console-handover-retrospective-20261021.json": "ac637660f67a0128262e3c06118eca0276f150217ee4972aff1269c01993cfd0",
+      ".session-learning/receipts/za4-marker-corrections-20261006-project.json": "a944b695ce1bbb6cbad820341ef5453037944c4b74ab8809ac9af441aaf47943",
+      ".session-learning/receipts/za4-marker-retrospective-20261028.json": "fce2442d8c33a4619959f79d2933e922506157423017f03da0a4698f9e8a9a17",
+      ".session-learning/receipts/za4-provider-bundle-retrospective-20261022.json": "458b86ed7aa242d2a6218424c5dff2ac5accce85d86873dbe253609f7322dacb",
+      ".session-learning/receipts/za4-reshade-session-project-20261016-a.json": "9fe05e9477a8f1185d338eef99cab555d3bd765f77170f1b5caac5baeda1da2d",
+      ".session-learning/receipts/za4-reshade-session-project-20261016-b.json": "e11ccb2dba75f981eb7a8f82e63b2b55e5df87c5db0376dfd6608bb499fbdf75",
+      ".session-learning/receipts/za4-supervisor-marker-retrospective-20261028.json": "0d1f75836c1e679efe9b4d0e8fc9874d152e020a548acc2c7103bcbb4070ac50",
+      "AGENTS.md": "c8288b3722a692f0aa078531629509167479e84fa7eb29e105acf40c5b56f116"
+    }
+  },
+  "pools": {
+    "za4mods83": {
+      "records": 83,
+      "lesson_input_sha256": {
+        "za4-actor-commands-after-live-gameplay.json": "7fe527b6002cfb30c4f00c5c3e5dc602afaaed54dcde1f6152ecaf071c071830",
+        "za4-agent-locks-not-tool-dependencies.json": "94d3b37c61883a196ff39bc0571e17a3dd7788c254b5e8535c1d02ac74277a03",
+        "za4-authorized-manual-sidecar-isolation.json": "5ffa21ca010beee1bc1aa015452de927d688664c0889195de92de1b3d2ac9a50",
+        "za4-automated-console-handover.json": "c8e1e9cd16f133c04aad15a8328a604b3eebeaac27d446ac4f320dbd0d0817c5",
+        "za4-bind-runtime-identity-before-live-test.json": "b6745dda06dbe0e0a87805269edd04d40e53856baf16806a05016e55591169e3",
+        "za4-bundle-performance-and-regression-validation.json": "3076128681ef95e43b0f3929c17dde257977cec605cd940689d3b1b6e57fe6d5",
+        "za4-check-registered-commands-before-live-tests.json": "1a67a3b41a4d6bbbd8a64935a6aa42aa826035c4a1f6f0c1143e1d49b3f54394",
+        "za4-checkpoint-control-acceptance.json": "4a3426bcdbce3753db11afdda7f95b4e39b42c81d8a202521d713d2017a2c1ff",
+        "za4-claim-installation-inventory.json": "dffc8ba1729e4263fc87730dc402651ed422875b0fb3c646e51bfa8fd59dcdbf",
+        "za4-clarify-ambiguous-user-observation.json": "a9670900ed5ab512634a3233fb8dd8326aabb10bf4f5fb5ea2701fca0fa6c0d7",
+        "za4-complete-experiment-briefing.json": "582fb2732f171ec21bb02a9e3ba04c219bf0d15f0db5fc5afa1775fb9a2b796d",
+        "za4-complete-preparation-before-user-start.json": "6d234d324bb3b97495acc04db041a577767d6ca499b6078f6bc7663594d12a00",
+        "za4-complete-provider-bundle-reuse.json": "07d1cbe2d8aa54e646ce68ab089339a2dd51cf16e90a15293ebf2b99c1c2db65",
+        "za4-console-installer-is-base-mod.json": "aa01514daeabad2909c0f1c71cf0cfbfdd26ae3ff6e449bce1fb0bc072467f3e",
+        "za4-dashboard-observational-scope.json": "014ccbdb4d6dcb02830bfac6e190794d7cba5044a10841db0ccb374c074a3493",
+        "za4-door-capture-label-is-not-target.json": "b34976ccd219d648c06f4cd1ee9c59e5352dd2725c8c7b5b39c450e7de60b065",
+        "za4-experiment-commands-stay-in-providers.json": "700fd7dda14c18bea1b5cc75ffe486465ad90ec50b24d5e3eddeca310e78b642",
+        "za4-fixed-game-build-guards.json": "3727966015d94fb68325242a69d01917b81c13b14df6558b05de57a6b97a7761",
+        "za4-gate-repeat-user-captures.json": "1481fab775a205a7fee388bc1b581c44a78bbc5e71d37f5653696c19eaca23da",
+        "za4-hud-event-awareness.json": "80e72bccf04aed7d4296385af9bda417954b837c0eec754666b3656c6b88256e",
+        "za4-hud-host-abi-diagnosis.json": "1dc0decf9f8468e280ce369a87fdb17f90d53d81bf7331c343fd48ea673809d1",
+        "za4-hud-required-actions-in-display.json": "b703142fc7e61e14c4236767c2a912105b66dac01a5ac5de613e9185001866c8",
+        "za4-hud-rotated-receipt-reconciliation.json": "5e4f3d236ac0ace0854ee6f182a93710123dc1bbe787df0cfa17023cd4e86dbf",
+        "za4-identical-stream-loading-discriminator.json": "ce9e87be5d44de78da2a26f11115ec705ccee68b99b14d8266467001592d52e5",
+        "za4-imperative-operating-docs.json": "656e9f2d195af00465ac542c38e09d33c2f1fec9ac00b58c3090b70b4c8ffbff",
+        "za4-inverted-world-y-axis.json": "da21ff7d9c09b4c6924be64832be3c148ccfde723284c171b01c3b463b20cf00",
+        "za4-justify-time-restrictions.json": "781cac7a0fc0552e50b995add1381a716aab3ee4ba792e130a4bcad6bd03b780",
+        "za4-ledger-owner-before-user-coordination.json": "737f539a68652844ea16633f7b634136e8bd357b74f6f71666b7a96c95bfe209",
+        "za4-live-budget-open-discriminator.json": "c90df80c5568cb6696be2380de8802b45624a33c5a90bace68f6070863f3db22",
+        "za4-live-test-stopping-value.json": "e05e71bffece5673e9ae152f29c9bd246e77940f64eb1b9376732321080f9e87",
+        "za4-mandatory-experiment-conditions.json": "8a6e4b278b0e74a1a0cef5e2ab654b02445214b82e5f5cdb184833a1878b2c9b",
+        "za4-mark-spawn-visibility-target.json": "cd35b0cca6cf5f6063bcc11019b5e6cc3df47a7826ada0e4fca6544d37c2bd13",
+        "za4-marker-clear-placement.json": "caedc03c65505d10ff30621657fc6711c157265fd60684e2b835bd5d63544b64",
+        "za4-marker-guided-route-selection.json": "911f844fea93e361811e04acc0c111ecbbd1cc86fc4f163913ce5719b90ba0d7",
+        "za4-melee-special-takedown-controls.json": "b15eae9a675a2ab057a619be92d7f0eadd70caa265223811401d2ac4f27c6172",
+        "za4-minimize-user-install-dependencies.json": "1a121e1f712d6408323cdfe33a2d88b4e5ef976234d341120b834a3e8d235e51",
+        "za4-mod-functionality-independent-of-tests.json": "cc1c24e29200a20b77f624f211ee026f74f5fe6c2319568799158d228fa2573c",
+        "za4-modular-experiment-providers.json": "5f2c80d7c00b22b4f3c0af92ec6de485d2be79b38eb0d14e747e587b335bd7e1",
+        "za4-movement-limit-is-not-speed.json": "931ec80186cceae8d0071a13f933bab20b1f14b8e5f0918f5fc932c1dfb16591",
+        "za4-native-menu-character-stock-playback.json": "45f9983bd5bfe4f2c7ab8186a0a259d055231bf1e713130d0f999eb8f2fb8b29",
+        "za4-native-state-controls-command-retries.json": "f0841934602e3c5059fad2b35d4b35d3dd953debbcd5902b3c847e0d3128f892",
+        "za4-original-object-evidence-gates.json": "df2f5d2fb0771a7d524307dc24f73e3ff137cbf78e14969824b2fc64a65825b6",
+        "za4-pause-gated-hud-trials.json": "e03d1a8db6506399b9e9f02f3e336c95a1231b5f96cab73bedf90d826256311f",
+        "za4-pending-proposal-source-validation.json": "9f477534f7c98ebd1e78111893a3e920c86a0312f1eb3e36866d46a72677b25c",
+        "za4-perk-experiment-provider-prefix.json": "63bb3e7174f3f3bae195c866db40ef68144e0a0d2919bfcfc9f8b7775e234279",
+        "za4-pickup-registry-first.json": "fed544a0d4341d96cca42b089dc4230d084277c6cd2b12a139c35efe345bd559",
+        "za4-pin-intro-skip-provider.json": "3b7ec92e3c58e85f348d07581bf545117e7e10212dfdf640ac88362dae079002",
+        "za4-preserve-direct-launch-during-recovery.json": "12ab1c95de197840da139f75e79bb91d36d4375bda088e8c69628f4f4cd463c7",
+        "za4-preserve-state-on-common-paths.json": "a98c836b896f07300a38479d1a5eb3599d4b3bd65dbd8c06fd54201734441d23",
+        "za4-procedural-reading-dag.json": "33f72ffac4c783e63310de6a990fbe8bb54aa5a645c9cd32aaea0ed8d7d3193a",
+        "za4-proportionate-research-checks.json": "8a8a468893ab48dfa0681dd93b39e7f0fc4d580b9848c7047f72454a4401d72d",
+        "za4-queue-offline-preparation.json": "87f18778e44236f7a703c2caa9ccd4bfe5b22d46209a32969a0b0b23fec9a4b1",
+        "za4-queue-readonly-preparation-boundary.json": "029d754d5a9db93c466255b8bffc9daa29e6161e1e10101f01fdb9be4ba6cb2c",
+        "za4-reconcile-queued-recipes-with-prior-art.json": "e9805e20af028053438dfe4372205627fbd226384d93b171a9a20f9f0a22b704",
+        "za4-release-idle-live-resources.json": "bce2098ff095f885f7c91dc2614d4af4996c20f47634eeb864d9262f42f85691",
+        "za4-require-informative-baselines.json": "61bdc4184609df2b2515be851e029a58a759bbfaf6802dfbc04a4e6f149b5a3d",
+        "za4-research-support-boundary.json": "6fb4f93fc2d9752ecf9f189da9aa8c07b8d51c3314bdd3e7ce5774f423527d7f",
+        "za4-restore-verify-loaded-profile.json": "025f343f74202573b512cf41cf8e861aeb8e42e5e6a8ad4867252ddcd8a49799",
+        "za4-resume-native-setup-from-live-main.json": "863f1990edd08408a6f74c64090f5b1ef513234c8bfe5c3eee1490d0dfafca21",
+        "za4-retained-installation-artifact-closeout.json": "234efce0142f52d431ec6301e6fa91f7e7b5500b2d5b8c7b0fbb8f9f4e3013eb",
+        "za4-reuse-existing-experiment-tools.json": "aed2499ed7de5a9850758aa9b27b9330583a8272997ce2e24cb03e63fc3c5ebf",
+        "za4-reuse-stock-multiplayer-baseline.json": "765b64aab1c4db6d00dbcf71169126e22135f20679624bb58d193adda1a2df5c",
+        "za4-reuse-verified-controller-context.json": "ba10f1968876d862b0376c4ad2c5ddde4a17a5aaa6953d08a269aa208611ec8a",
+        "za4-reviewed-numeric-recipe-check.json": "a910e10229fa921fb65625c8a9472498c9d68c8c208d77ebef85d73cce3aa67e",
+        "za4-scripted-preparation-after-explicit-readiness.json": "3a717c54c221719fb5b873023a75f92f1d368ad47aeaa8348deb08683cd1222f",
+        "za4-separate-spawn-capture-from-exit-watch.json": "97570b16e6844eb9ec18e0246fda1436373a8a8da6f4831b36fc884527af9d5d",
+        "za4-shared-file-staging-patches.json": "50bd113534a9fddd1bf9d2e0de37fb4b4ffc9bfc986dd5f1a5180b4e87950703",
+        "za4-sparse-visual-evidence-no-cv-runtime.json": "f9056dea5a363e33bb5006773e0a3c27d36872dfe8280992f1f3da73605e5d0c",
+        "za4-spawn-test-observation-windows.json": "fe755ba94694e12e29a062e9373b053e95cc07390c068ab770f63abd39371b42",
+        "za4-stage-own-hunks-in-shared-files.json": "a39befe084910dc4eb66cfb27c9c4180d60545af21013be459375be734a13c21",
+        "za4-stamina-producer-expenditure-authoritative.json": "ad96e06013d8e7add14040344c511f4dd9d1b67e61252f089b3d0b14f01f199f",
+        "za4-stock-item-ground-definition-from-profile.json": "0203a760871d254fc9774f4b80a7f27aee088b8563ee552e71ff57199b2b3ba5",
+        "za4-task-fit-feasibility-before-implementation.json": "e88a9070bd9edee3a6dc5c317b2d4335c9ded4e0ec4df353d33f874eda86bf6f",
+        "za4-testing-hud-default-and-ownership.json": "afb2c04017e9fc5e91aed27b0c3985a81766f9116c90ebb03a0136d823fd32a6",
+        "za4-third-party-adoption-rediscovery.json": "38cb37947c4f9e2be268f5e4a8380941e07da31a0311e83accdf0ceec970a96f",
+        "za4-trainstation-safe-room-basement-gallery.json": "48165f04db5b9590f26e4efec62d5bfecc9f920c5577a8f19f2aff93f8f795ee",
+        "za4-unattended-automation-boundary.json": "0fc7ce974eae6984dd72aab7b210f11a1cf70fce15ccd89b1c70511f2d33b163",
+        "za4-unverified-player-limits.json": "ec79139153d2c7e77804e6d5b41346ac2fee1b005dc8fa39edd322c9b01df24e",
+        "za4-use-maintained-workflow-for-requested-outcome.json": "93403068a8815e32e357a66f33101be79492afe47217c23768697b80a834f389",
+        "za4-verify-external-data-before-validation.json": "09f52c8daeceee1e66fa4ad07504687e1bdc020963eec3158fc8c4196fc8f80d",
+        "za4-verify-required-console-commands-before-handoff.json": "7624737e3548bf3225808f70a73a114b2be37078500f9cd6dd0e83b20a8a43f7",
+        "za4-visible-countdown-over-30-seconds.json": "a82c0bbded433befa5bd2ee09d2d892733ad74acf8b89deb872699747eb730b4",
+        "za4-wand-historical-only.json": "57af04dcdf8b0f16126017250a8908016d881a32e186f05042c6574e9bba4621"
+      },
+      "samples": [
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 15.542769,
+          "candidate_ms": 21.920742,
+          "validation_only_ms": 5.033519,
+          "paired_delta_ms": 6.377973000000001
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 22.138902,
+          "baseline_ms": 16.063143,
+          "validation_only_ms": 4.836672,
+          "paired_delta_ms": 6.0757590000000015
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.117142,
+          "candidate_ms": 21.850103,
+          "validation_only_ms": 4.992599,
+          "paired_delta_ms": 5.7329609999999995
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.705469,
+          "baseline_ms": 16.288519,
+          "validation_only_ms": 4.898151,
+          "paired_delta_ms": 5.41695
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.183895,
+          "candidate_ms": 21.827757,
+          "validation_only_ms": 5.021491,
+          "paired_delta_ms": 5.643861999999999
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 22.024683,
+          "baseline_ms": 17.080371,
+          "validation_only_ms": 18.146724,
+          "paired_delta_ms": 4.944312
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.405658,
+          "candidate_ms": 21.496205,
+          "validation_only_ms": 5.112868,
+          "paired_delta_ms": 5.090547000000001
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 25.804872,
+          "baseline_ms": 26.916639,
+          "validation_only_ms": 14.513673,
+          "paired_delta_ms": -1.1117670000000004
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 20.843847,
+          "candidate_ms": 23.073996,
+          "validation_only_ms": 4.833864,
+          "paired_delta_ms": 2.230149000000001
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.940699,
+          "baseline_ms": 16.05065,
+          "validation_only_ms": 5.146294,
+          "paired_delta_ms": 5.890048999999998
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.038355,
+          "candidate_ms": 22.046327,
+          "validation_only_ms": 5.087698,
+          "paired_delta_ms": 6.007972000000002
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.75237,
+          "baseline_ms": 26.936633,
+          "validation_only_ms": 22.375991,
+          "paired_delta_ms": -5.184263000000001
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 25.776329,
+          "candidate_ms": 25.121964,
+          "validation_only_ms": 5.223222,
+          "paired_delta_ms": -0.6543650000000021
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.823576,
+          "baseline_ms": 15.848637,
+          "validation_only_ms": 5.205888,
+          "paired_delta_ms": 5.974938999999999
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.946407,
+          "candidate_ms": 21.883865,
+          "validation_only_ms": 5.024677,
+          "paired_delta_ms": 4.9374579999999995
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.99679,
+          "baseline_ms": 16.183954,
+          "validation_only_ms": 4.978149,
+          "paired_delta_ms": 5.812836000000001
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 15.895097,
+          "candidate_ms": 22.416478,
+          "validation_only_ms": 5.304493,
+          "paired_delta_ms": 6.521381000000002
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.987173,
+          "baseline_ms": 16.419269,
+          "validation_only_ms": 4.881458,
+          "paired_delta_ms": 5.567903999999999
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.361705,
+          "candidate_ms": 21.966039,
+          "validation_only_ms": 5.014382,
+          "paired_delta_ms": 5.604333999999998
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 25.400886,
+          "baseline_ms": 15.769107,
+          "validation_only_ms": 4.882236,
+          "paired_delta_ms": 9.631779
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.001247,
+          "candidate_ms": 22.240378,
+          "validation_only_ms": 5.250592,
+          "paired_delta_ms": 6.239131
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.94158,
+          "baseline_ms": 15.855452,
+          "validation_only_ms": 4.819047,
+          "paired_delta_ms": 6.086127999999999
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.773111,
+          "candidate_ms": 21.910044,
+          "validation_only_ms": 4.905831,
+          "paired_delta_ms": 5.136932999999999
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 22.056331,
+          "baseline_ms": 16.253587,
+          "validation_only_ms": 4.996477,
+          "paired_delta_ms": 5.802744000000001
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 22.666889,
+          "candidate_ms": 44.174516,
+          "validation_only_ms": 5.645307,
+          "paired_delta_ms": 21.507626999999996
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 22.579856,
+          "baseline_ms": 17.331278,
+          "validation_only_ms": 18.754166,
+          "paired_delta_ms": 5.248577999999998
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 22.072999,
+          "candidate_ms": 24.132746,
+          "validation_only_ms": 5.241825,
+          "paired_delta_ms": 2.0597470000000015
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 21.835802,
+          "baseline_ms": 16.039468,
+          "validation_only_ms": 4.86699,
+          "paired_delta_ms": 5.796334000000002
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 16.121367,
+          "candidate_ms": 21.930011,
+          "validation_only_ms": 4.907431,
+          "paired_delta_ms": 5.808644000000001
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 22.39059,
+          "baseline_ms": 16.257474,
+          "validation_only_ms": 4.912661,
+          "paired_delta_ms": 6.133116000000001
+        }
+      ],
+      "summaries": {
+        "baseline_ms": {
+          "n": 30,
+          "mean_ms": 17.834699933333333,
+          "median_ms": 16.2555305,
+          "stdev_ms": 3.442674388475682,
+          "min_ms": 15.542769,
+          "max_ms": 26.936633
+        },
+        "candidate_ms": {
+          "n": 30,
+          "mean_ms": 23.179025,
+          "median_ms": 21.9919815,
+          "stdev_ms": 4.122253905121616,
+          "min_ms": 21.496205,
+          "max_ms": 44.174516
+        },
+        "paired_delta_ms": {
+          "n": 30,
+          "mean_ms": 5.344325066666666,
+          "median_ms": 5.764647500000001,
+          "stdev_ms": 4.1372611533024575,
+          "min_ms": -5.184263000000001,
+          "max_ms": 21.507626999999996
+        },
+        "validation_only_ms": {
+          "n": 30,
+          "mean_ms": 6.827145866666667,
+          "median_ms": 5.023084,
+          "stdev_ms": 4.753329472336234,
+          "min_ms": 4.819047,
+          "max_ms": 22.375991
+        }
+      },
+      "valid_cli_smoke": {
+        "returncode": 0,
+        "stdout": "/home/sean/Code/skills/temp_linux_live_fixture/tmp1en1o10d/za4mods83/.session-learning/index.md\n",
+        "stderr": ""
+      }
+    },
+    "synthetic5": {
+      "records": 5,
+      "lesson_input_sha256": {
+        "lesson.synthetic.000.json": "0279b892a30fd0cbc535d2b7532dc97bdae7acae596ba034279811529024c80a",
+        "lesson.synthetic.001.json": "4fa799403ac6527e01ee16e10dc8b5ad5670636eebc8cbdfc80702a3c71ca30f",
+        "lesson.synthetic.002.json": "48e708273963788ccb79c1620f8d56d9bea5af9712cbf25e496531f7777d6783",
+        "lesson.synthetic.003.json": "b52a83e44f80341b83778881d470cde832c8ad165c4c7562f30e36af9de8cb90",
+        "lesson.synthetic.004.json": "5668b21a4a44d6ff12eb6f9e035df01dbe6bc9fe2b75415a1a285e891aac8790"
+      },
+      "samples": [
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 10.391807,
+          "candidate_ms": 10.578946,
+          "validation_only_ms": 0.414389,
+          "paired_delta_ms": 0.18713900000000017
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 10.535227,
+          "baseline_ms": 10.776532,
+          "validation_only_ms": 0.617885,
+          "paired_delta_ms": -0.24130499999999877
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 11.337383,
+          "candidate_ms": 12.863241,
+          "validation_only_ms": 1.426975,
+          "paired_delta_ms": 1.5258579999999995
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 15.970693,
+          "baseline_ms": 10.10493,
+          "validation_only_ms": 0.410307,
+          "paired_delta_ms": 5.865763000000001
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 10.26598,
+          "candidate_ms": 10.769661,
+          "validation_only_ms": 0.468156,
+          "paired_delta_ms": 0.5036809999999985
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 10.908103,
+          "baseline_ms": 10.811147,
+          "validation_only_ms": 0.719725,
+          "paired_delta_ms": 0.09695600000000049
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 11.368527,
+          "candidate_ms": 13.297674,
+          "validation_only_ms": 0.943731,
+          "paired_delta_ms": 1.9291470000000004
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 13.700534,
+          "baseline_ms": 12.038748,
+          "validation_only_ms": 0.984624,
+          "paired_delta_ms": 1.6617859999999993
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.438992,
+          "candidate_ms": 20.239175,
+          "validation_only_ms": 2.230315,
+          "paired_delta_ms": 5.800182999999999
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 19.882311,
+          "baseline_ms": 17.583365,
+          "validation_only_ms": 2.224221,
+          "paired_delta_ms": 2.298946000000001
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 15.744579,
+          "candidate_ms": 16.148011,
+          "validation_only_ms": 1.551966,
+          "paired_delta_ms": 0.40343200000000046
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 16.260683,
+          "baseline_ms": 14.681676,
+          "validation_only_ms": 1.54843,
+          "paired_delta_ms": 1.5790070000000007
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.75981,
+          "candidate_ms": 16.522567,
+          "validation_only_ms": 1.57288,
+          "paired_delta_ms": 1.7627569999999988
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 16.275257,
+          "baseline_ms": 14.705087,
+          "validation_only_ms": 1.521252,
+          "paired_delta_ms": 1.5701699999999992
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.677246,
+          "candidate_ms": 16.550617,
+          "validation_only_ms": 1.564469,
+          "paired_delta_ms": 1.8733709999999988
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 16.765019,
+          "baseline_ms": 14.790237,
+          "validation_only_ms": 1.639717,
+          "paired_delta_ms": 1.9747819999999994
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.70175,
+          "candidate_ms": 16.568124,
+          "validation_only_ms": 1.555763,
+          "paired_delta_ms": 1.8663740000000004
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 16.383181,
+          "baseline_ms": 15.00674,
+          "validation_only_ms": 1.676394,
+          "paired_delta_ms": 1.3764409999999998
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.861271,
+          "candidate_ms": 16.285539,
+          "validation_only_ms": 1.546064,
+          "paired_delta_ms": 1.4242679999999996
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 16.466136,
+          "baseline_ms": 14.687906,
+          "validation_only_ms": 1.523262,
+          "paired_delta_ms": 1.7782299999999989
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.756583,
+          "candidate_ms": 16.631499,
+          "validation_only_ms": 1.59327,
+          "paired_delta_ms": 1.8749160000000025
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 16.473685,
+          "baseline_ms": 14.934646,
+          "validation_only_ms": 1.543701,
+          "paired_delta_ms": 1.539038999999999
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.535513,
+          "candidate_ms": 13.328964,
+          "validation_only_ms": 0.400844,
+          "paired_delta_ms": -1.2065490000000008
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 10.469968,
+          "baseline_ms": 10.045685,
+          "validation_only_ms": 0.399406,
+          "paired_delta_ms": 0.4242829999999991
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 10.218346,
+          "candidate_ms": 11.6653,
+          "validation_only_ms": 2.225705,
+          "paired_delta_ms": 1.4469539999999999
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 12.065709,
+          "baseline_ms": 10.612281,
+          "validation_only_ms": 2.234215,
+          "paired_delta_ms": 1.4534280000000006
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 17.732431,
+          "candidate_ms": 20.015046,
+          "validation_only_ms": 2.228693,
+          "paired_delta_ms": 2.2826150000000034
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 18.823748,
+          "baseline_ms": 14.721691,
+          "validation_only_ms": 1.551687,
+          "paired_delta_ms": 4.1020569999999985
+        },
+        {
+          "order": [
+            "baseline",
+            "candidate"
+          ],
+          "baseline_ms": 14.718642,
+          "candidate_ms": 16.564662,
+          "validation_only_ms": 1.533237,
+          "paired_delta_ms": 1.8460199999999993
+        },
+        {
+          "order": [
+            "candidate",
+            "baseline"
+          ],
+          "candidate_ms": 16.122366,
+          "baseline_ms": 14.732507,
+          "validation_only_ms": 1.531112,
+          "paired_delta_ms": 1.3898589999999995
+        }
+      ],
+      "summaries": {
+        "baseline_ms": {
+          "n": 30,
+          "mean_ms": 13.491401266666667,
+          "median_ms": 14.684791,
+          "stdev_ms": 2.2959139483125224,
+          "min_ms": 10.045685,
+          "max_ms": 17.732431
+        },
+        "candidate_ms": {
+          "n": 30,
+          "mean_ms": 15.171054866666667,
+          "median_ms": 16.26797,
+          "stdev_ms": 2.915622221982172,
+          "min_ms": 10.469968,
+          "max_ms": 20.239175
+        },
+        "paired_delta_ms": {
+          "n": 30,
+          "mean_ms": 1.6796536,
+          "median_ms": 1.5745885,
+          "stdev_ms": 1.4759483432506662,
+          "min_ms": -1.2065490000000008,
+          "max_ms": 5.865763000000001
+        },
+        "validation_only_ms": {
+          "n": 30,
+          "mean_ms": 1.3794131666666667,
+          "median_ms": 1.5448825,
+          "stdev_ms": 0.590806918509212,
+          "min_ms": 0.399406,
+          "max_ms": 2.234215
+        }
+      },
+      "valid_cli_smoke": {
+        "returncode": 0,
+        "stdout": "/home/sean/Code/skills/temp_linux_live_fixture/tmp1en1o10d/synthetic5/.session-learning/index.md\n",
+        "stderr": ""
+      }
+    }
+  },
+  "source_after_equals_before": true
+}

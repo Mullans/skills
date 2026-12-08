@@ -79,6 +79,13 @@ for handoff or a recurring experiment-backlog audit.
 
 ### Session Learning
 
+For cross-project learning, follow the [installed learning checks](plugins/mullans-productivity/skills/session-learning/references/authority-routing.md#verify-installed-learning) to initialize the shared store, grant the agent write access to that directory, and verify hook trust. Run the checks from the same host and permission profile the agent will use.
+
+After cloning/setting up a project with existing canonical lessons, explicitly
+initialize its generated retrieval catalog using the [catalog lifecycle guide](plugins/mullans-productivity/skills/session-learning/references/catalog-lifecycle.md).
+Installation and session-start hooks do not rebuild it; inspect project and personal
+authorities separately and audit after rebuilding.
+
 The `session-learning` skill comes with four hooks that need to be enabled/trusted for the skill to work best: 
 
 * `UserPromptSubmit`: Fires whenever the user submits a prompt and injects active lessons whose triggers or topics clearly match that prompt.
@@ -86,7 +93,7 @@ The `session-learning` skill comes with four hooks that need to be enabled/trust
 * `SessionStart`: Fires on startup, resume, clear, and post-compaction—and on Claude forks—to initialize, restore, or clear retrieval state and restore relevant lessons when earlier context may have disappeared.
 * `SessionEnd`: Fires when the main session ends and removes that session’s transient cooldown/relevance state while pruning stale state files.
 
-The `session-learning` retrospective is manual. It can preserve repository guidance in `.session-learning`, keep project-specific personal guidance in a hashed store under `~/.agents/learning/projects/`, and optionally mine bounded Codex history for verified recovery patterns. Historical mining is always read-only until the explicit retrospective accepts a finding. Version 0.8.0 adds optional machine-local draft capture, explicit semantic reflection, and local activity reports. Canonical lesson/evidence schemas are unchanged.
+The `session-learning` retrospective is manual. It can preserve repository guidance in `.session-learning`, keep general personal guidance in the explicitly initialized shared private `~/.agents/learning/user` store, and optionally mine bounded Codex history for verified recovery patterns. Historical mining is always read-only until the explicit retrospective accepts a finding. Version 0.8.0 adds optional machine-local draft capture, explicit semantic reflection, and local activity reports. Canonical lesson/evidence schemas are unchanged.
 
 Patch release 0.8.1 adds evidence-scoped diagnosis and prioritized recommendations for enforcement, navigation, tool cost, and information access. Migration now follows supported older lesson schemas rather than writing-release age; compatible current-schema lessons retain their original writing version and require no migration after a skill release bump.
 
@@ -94,13 +101,15 @@ Patch release 0.8.2 scopes maintenance safeguards to the proposed transaction an
 
 Patch release 0.8.3 adds bounded summary search with scope, pagination, and exact record lookup, and makes summary screening explicit before duplicate/conflict review.
 
+Patch release 0.8.4 documents the verified installation workflow and reports a read-only shared store before retrospective authoring. The installation evaluation verified cross-project capture and recall. It also measured substantial context use during capture and found cold-start timing inconclusive. See the [verification report](docs/session-learning/evaluation-results/recovery-capability.md).
+
 Drafting defaults off. Run `python <skill-root>/scripts/session_learning.py configure --root <project> --drafting on` to enroll just this user/machine/project. This creates `.session-learning/config.local.json`, excludes it using Git's local `info/exclude`, and reports exact editable paths and effective settings. Subsequent manual edits are read at later hook events. The command works with global or project skill installation; mutable settings never live in installation files. User defaults and committed project settings cannot enable capture. Use `configure` without setting arguments for read-only inspection, or `--audit on|off` to control activity measurement independently.
 
 Enabled hooks emit one compact drafting pointer at initialization, first-prompt fallback, context restoration, or an enable transition. Full capture instructions load only through the gated `draft-context` helper at a meaningful learning moment. There are no periodic reminders. Disabling emits one revocation notice and stops future automatic instructions and saves. Disabled projects receive no drafting instructions or save attempts. Automatic exposure requires functioning plugin hooks; standalone skill installation alone does not install them.
 
 Drafts stay in hashed machine-local staging and never enter retrieval or repository state. An explicit retrospective reviews pending/deferred observations, preserves verification gaps, and accepts lessons through a recoverable receipt-backed handoff. Reflection reviews existing canonical evidence through stable, bounded snapshots and hash-guarded maintenance, preserving provenance, exceptions, conflict history, and historical usage. Request `session-learning` reflection to consolidate guidance; request activity to inspect emission/capture/review counts and coverage. Counts measure engine emissions and characters, not exact tokens or proven helpfulness. Aggregate activity retains 90 days and does not store prompts, tool arguments, lesson text, raw project paths, or conversation logs.
 
-Version 0.7.0 uses only `.session-learning` for project state. Move earlier stores using the two-sentence instructions in [the skill](plugins/mullans-productivity/skills/session-learning/SKILL.md#retrospective). Personal project guidance stays in its separate hashed home store; writing it may require host permission approval.
+Version 0.7.0 uses only `.session-learning` for project state. Move earlier stores using the two-sentence instructions in [the skill](plugins/mullans-productivity/skills/session-learning/SKILL.md#retrospective). Personal canonical guidance uses `~/.agents/learning/user`; drafts, capture consent, and handoffs remain project-hashed operational state. Before first local/both canonical use, review the layout and explicitly run `python <skill-root>/scripts/session_learning.py init-user-store --root <project>`. This prepares only a reviewed empty destination, preserves ordinary staging, and refuses nonempty legacy canonical/acceptance state pending reviewed migration. Read-only hooks never initialize/migrate/recover/rebuild; unready local state does not block available project guidance. Project-only commands remain usable. Stop old writers before cutover; mixed old/new writers are unsupported. Personal-store writes may require host permission approval.
 
 Automatic retrieval requires Node.js 22+ on the host application's PATH and Python 3.10+ on Windows, macOS, and Linux. Both host adapters use the same JavaScript launcher, which starts Python directly without a shell. Claude uses executable-plus-arguments hooks; Codex uses a fixed command that reads the plugin path inside Node rather than expanding it in shell code. If Python is unavailable, the launcher returns normally and the project-local index remains the fallback. If Node itself cannot start, the host reports a launch failure; the launcher cannot suppress a failure that occurs before it runs. A terminal finding Node does not prove that an already-running desktop app has the same PATH; restart the host after changing runtime installations.
 

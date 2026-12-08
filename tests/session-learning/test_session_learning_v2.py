@@ -149,6 +149,7 @@ class SessionLearningV2StorageTests(unittest.TestCase):
         self.assertEqual([], session_learning.validate_store(self.root))
 
     def test_retrospective_context_compacts_health_and_related_lessons(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.root)
         self.seed_v1()
         context = session_learning.retrospective_context(
             self.root, "API schema", home_dir=self.root, limit=1
@@ -165,6 +166,7 @@ class SessionLearningV2StorageTests(unittest.TestCase):
             session_learning.retrospective_context(self.root, "API", limit=0)
 
     def test_retrospective_context_blocks_invalid_store(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.root)
         path = self.seed_v1()
         record = json.loads(path.read_text(encoding="utf-8"))
         record["schema_version"] = 999
@@ -177,7 +179,37 @@ class SessionLearningV2StorageTests(unittest.TestCase):
         self.assertGreater(context["issues"]["total"], 0)
         self.assertFalse(context["related_lessons"]["evaluated"])
 
+    def test_retrospective_context_distinguishes_read_only_user_store(self) -> None:
+        with self.assertRaisesRegex(ValueError, "init-user-store"):
+            session_learning.retrospective_context(self.root, "API schema", home_dir=self.root)
+        session_learning.init_user_store(self.root, home_dir=self.root)
+        store = session_learning.user_store_path(home_dir=self.root)
+        transactions = store / ".transactions"
+        transactions.mkdir()
+        before = sorted(store.rglob("*"))
+        access = os.access
+        for blocked in (store, transactions):
+            with self.subTest(blocked=blocked.name):
+                def read_only(path, mode):
+                    return False if path == blocked and mode & os.W_OK else access(path, mode)
+
+                with mock.patch.object(os, "access", side_effect=read_only):
+                    self.assertTrue(session_learning.user_store_ready(home_dir=self.root))
+                    context = session_learning.retrospective_context(
+                        self.root, "API schema", home_dir=self.root
+                    )
+                    self.assertFalse(context["can_author"])
+                    self.assertFalse(context["related_lessons"]["evaluated"])
+                    self.assertRegex(context["issues"]["items"][0], "initialized.*write access")
+                    self.assertNotIn("init-user-store", context["issues"]["items"][0])
+                    self.assertEqual([], session_learning.audit_store(
+                        self.root, authority="local", home_dir=self.root)["validation_errors"])
+        self.assertEqual(before, sorted(store.rglob("*")))
+        self.assertTrue(session_learning.retrospective_context(
+            self.root, "API schema", home_dir=self.root)["can_author"])
+
     def test_unmigrated_legacy_lessons_remain_searchable_and_hook_eligible(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.root)
         for schema in (1, 2):
             with self.subTest(schema=schema):
                 path = self.seed_v1()
@@ -225,6 +257,7 @@ class SessionLearningV2StorageTests(unittest.TestCase):
                 self.assertEqual(before, path.read_bytes())
 
     def test_current_schema_062_lesson_requires_no_migration_and_remains_hook_eligible(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.root)
         path = self.seed_v1()
         record = json.loads(path.read_text(encoding="utf-8"))
         record.update({"schema_version": 4, "version": "0.6.2"})
@@ -255,6 +288,7 @@ class SessionLearningV2StorageTests(unittest.TestCase):
     def test_legacy_local_authority_comes_from_its_store(self) -> None:
         self.seed_v1()
         home = self.root / "home"
+        session_learning.init_user_store(self.root, home_dir=home)
         local_store = session_learning.store_path(
             self.root, authority="local", home_dir=home
         )
@@ -774,7 +808,8 @@ class SessionLearningV2ContractTests(unittest.TestCase):
         session_learning.rebuild_index(self.root)
         return path, record
 
-    def test_local_authority_uses_hashed_home_store_without_projection(self) -> None:
+    def test_local_authority_uses_shared_home_store_without_projection(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.home)
         local_evidence = evidence()
         local_evidence["id"] = "evidence.local.001"
         local_evidence["authority"] = "local"
@@ -803,7 +838,7 @@ class SessionLearningV2ContractTests(unittest.TestCase):
             home_dir=self.home,
         )
 
-        expected = self.home / ".agents" / "learning" / "projects" / session_learning.project_key(self.root)
+        expected = self.home / ".agents" / "learning" / "user"
         self.assertEqual(expected, session_learning.store_path(self.root, authority="local", home_dir=self.home))
         self.assertTrue(result["changed"])
         self.assertTrue((expected / "retrieval.json").is_file())
@@ -813,6 +848,7 @@ class SessionLearningV2ContractTests(unittest.TestCase):
         self.assertEqual([], session_learning.validate_store(self.root, authority="local", home_dir=self.home))
 
     def test_local_manifest_rejects_projection_paths(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.home)
         with self.assertRaisesRegex(ValueError, "local manifests accept only"):
             session_learning.apply_manifest(
                 self.root,
@@ -824,9 +860,10 @@ class SessionLearningV2ContractTests(unittest.TestCase):
                 authority="local",
                 home_dir=self.home,
             )
-        self.assertFalse(session_learning.store_path(self.root, authority="local", home_dir=self.home).exists())
+        self.assertEqual({"ready.json"}, {p.name for p in session_learning.store_path(self.root, authority="local", home_dir=self.home).iterdir()})
 
     def test_dual_authority_retrieval_suppresses_only_explicit_equivalence(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.home)
         project_store = session_learning.store_path(self.root)
         project_evidence = evidence()
         project_lesson = v1_lesson()
@@ -1024,15 +1061,11 @@ class SessionLearningV2ContractTests(unittest.TestCase):
         )
         self.assertEqual({}, result)
 
-    def test_nearest_ancestor_finds_local_only_project(self) -> None:
-        local_store = session_learning.store_path(self.root, authority="local", home_dir=self.home)
-        local_store.mkdir(parents=True)
+    def test_shared_local_store_is_not_a_project_marker(self) -> None:
+        session_learning.init_user_store(self.root, home_dir=self.home)
         nested = self.root / "packages" / "client"
         nested.mkdir(parents=True)
-        self.assertEqual(
-            self.root,
-            session_learning.find_learning_root(nested, home_dir=self.home),
-        )
+        self.assertIsNone(session_learning.find_learning_root(nested, home_dir=self.home))
 
     def seed_conflict(self, second_scope: str) -> tuple[Path, dict[str, object]]:
         store = session_learning.store_path(self.root)
@@ -1541,6 +1574,9 @@ class SessionLearningV2HookTests(SessionLearningV2StorageTests):
         for mode, delivery in deliveries.items():
             record = dict(base)
             record["delivery"] = delivery
+            record["kind"] = "workflow" if mode == "workflow" else "invariant"
+            if mode == "none":
+                record["status"] = "candidate"
             lesson_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
             session_learning.rebuild_index(self.root)
             result = session_learning.handle_hook_event(
@@ -1586,7 +1622,6 @@ class SessionLearningV2HookTests(SessionLearningV2StorageTests):
             )
             record["id"] = f"lesson.generated-files.{index:03d}"
             record["title"] = f"Generated client rule {index}"
-            record["provenance"] = []
             self.write_record("lessons", record)
         config = self.store / "config.json"
         config.write_text(
@@ -1620,7 +1655,6 @@ class SessionLearningV2HookTests(SessionLearningV2StorageTests):
             record["statement"] = f"Use unrelated operation {index}."
             record["triggers"] = [f"unique-trigger-{index}"]
             record["scope"] = {"type": "paths", "paths": [f"area-{index}/**"]}
-            record["provenance"] = []
             self.write_record("lessons", record)
         session_learning.rebuild_index(self.root)
         payload = self.event(
@@ -1987,6 +2021,7 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
                 "references/schema-compatibility.md",
                 "references/reflection.md",
                 "references/configuration-and-activity.md",
+                "references/catalog-lifecycle.md",
                 "references/draft-review.md",
             },
             set(links),
@@ -2047,7 +2082,20 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
         for manifest in manifests:
             version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
             self.assertEqual(session_learning.SKILL_VERSION, version)
-        self.assertEqual("0.8.3", session_learning.SKILL_VERSION)
+        self.assertEqual("0.8.4", session_learning.SKILL_VERSION)
+
+    def test_current_local_store_guidance_documents_explicit_shared_readiness(self) -> None:
+        for relative in ('references/authority-routing.md', 'references/catalog-lifecycle.md',
+                         'references/configuration-and-activity.md'):
+            text = (SKILL_ROOT / relative).read_text()
+            self.assertIn('~/.agents/learning/user', text, relative)
+            self.assertIn('init-user-store', text, relative)
+        text = (SKILL_ROOT / 'references/authority-routing.md').read_text()
+        self.assertIn('ready.json', text)
+        self.assertIn('old', text)
+        self.assertNotIn('Hashed personal project store', text)
+        self.assertNotIn('current local store remains project-hashed',
+                         (SKILL_ROOT / 'references/configuration-and-activity.md').read_text())
 
     def test_cli_exposes_v2_commands(self) -> None:
         help_stream = io.StringIO()
@@ -2072,7 +2120,7 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
             "hook",
         ):
             self.assertIn(command, help_text)
-        self.assertNotIn("migrate", help_text)
+        self.assertNotIn("migrate-store", help_text)
 
 
 if __name__ == "__main__":

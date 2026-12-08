@@ -11,16 +11,17 @@ Use Python 3.10+: `python <skill-root>/scripts/session_learning.py <command> --r
 
 ## Choose the requested mode
 
+- Initialize or repair derived catalogs after clone/setup: read [references/catalog-lifecycle.md](references/catalog-lifecycle.md); use explicit CLI maintenance, never a hook rebuild.
 - Fresh-session learning: follow the retrospective below.
 - Review existing guidance: follow [references/reflection.md](references/reflection.md).
-- Inspect or change configuration/activity: read [references/configuration-and-activity.md](references/configuration-and-activity.md).
+- Inspect or change configuration/activity, including local retrieval diagnostics: read [references/configuration-and-activity.md](references/configuration-and-activity.md).
 - Inspect prior sessions: read [references/history-mining.md](references/history-mining.md) before historical mining or recovery-pair authoring. Mine only when requested or explicitly included in the retrospective.
 
 ## Retrospective
 
 1. Read [references/decision-policy.md](references/decision-policy.md); its evidence, promotion, reconciliation, privacy, and usage gates are mandatory.
 2. Resolve the project root. If `.agents/learning` exists, follow [references/schema-compatibility.md](references/schema-compatibility.md) before proceeding. Otherwise load compatibility guidance only for migration candidates or version errors.
-3. Run `retrospective-context --root <root> <terms>` once. Stop authoring if `can_author` is false; inspect `audit --root <root> --authority both --json`. Resolve errors before writing.
+3. Run `retrospective-context --root <root> <terms>` once. Stop authoring if it fails or `can_author` is false. For initialization or write-access guidance, follow [references/authority-routing.md](references/authority-routing.md#explicit-local-readiness). For structural issues, inspect `audit --root <root> --authority both --json`. Resolve the reported issue before writing.
 4. Compare visible session evidence and applicable instructions/enforcement with compact lesson summaries first. For additional matches, use `search <terms> --summary --json --authority both`; follow `next_page` with the same query/filters and reuse screened results. Inspect only plausible overlaps with `read <id> --authority <matched-authority>`, optionally `--fields <needed-fields>`. Read complete selected fields when `truncated_fields` or omitted details prevent duplicate/conflict reconciliation. Stop searching once reconciliation is supported.
 5. Check preflight's `drafts`: if `reviewable`, `interrupted_acceptance`, or `issue_total` is nonzero, follow [references/draft-review.md](references/draft-review.md). Otherwise skip draft lookup.
 6. Before choosing/changing authority, equivalence, or delivery, read [references/authority-routing.md](references/authority-routing.md). Existing same-authority confirmation needs no new routing decision.
@@ -29,7 +30,7 @@ Use Python 3.10+: `python <skill-root>/scripts/session_learning.py <command> --r
 
 ## Authorization and permissions
 
-Explicit invocation authorizes scoped canonical writes to `<project>/.session-learning` and that project's hashed personal store under `~/.agents/learning/projects/`. It grants no global memory or unrelated implementation authority. Changes to capture criteria, reminders, configuration, or skill implementation require a separate request.
+Explicit invocation authorizes scoped canonical writes to `<project>/.session-learning` and, once explicitly initialized, shared private `~/.agents/learning/user` guidance. Repository-specific facts stay in project authority; drafts and capture consent remain project-private. Unready local/both preflight stops with `init-user-store` guidance: review [references/authority-routing.md](references/authority-routing.md), never initialize or migrate from hooks. Invocation grants no unrelated memory collection or implementation authority. Changes to capture criteria, reminders, configuration, or skill implementation require a separate request.
 
 Keep mutable project state in `.session-learning`. Protected instruction/skill projections and personal-store writes may require host permission approval. Prepare the scoped change and retain rollback; report blocked permissions rather than weakening the sandbox or switching authority.
 

@@ -7,6 +7,14 @@ const os = require("node:os");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
 const { spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
+
+function operationalOwner(root) {
+  let normalized = fs.realpathSync(root).replace(/\\/g, "/").replace(/\/+$/, "");
+  if (process.platform === "win32") normalized = normalized.toLowerCase();
+  const key = createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 16);
+  return fs.existsSync(path.join(os.homedir(), ".agents/learning/projects", key, "staging/configuration-owner.json"));
+}
 
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")); } catch { return null; }
@@ -14,11 +22,12 @@ function readJson(file) {
 
 function projectConfig(cwd, filename = "config.json") {
   if (typeof cwd !== "string" || !path.isAbsolute(cwd)) return null;
-  let current = cwd;
+  let current;
+  try { current = fs.realpathSync(cwd); } catch { return null; }
   while (true) {
     const candidate = path.join(current, ".session-learning", filename);
     if (fs.existsSync(candidate)) return candidate;
-    if (fs.existsSync(path.join(current, ".session-learning")) || fs.existsSync(path.join(current, ".git"))) return null;
+    if (fs.existsSync(path.join(current, ".session-learning")) || fs.existsSync(path.join(current, ".git")) || operationalOwner(current)) return null;
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;

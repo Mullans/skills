@@ -3,6 +3,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 import json
+import shutil
 import sys
 from pathlib import Path
 import tempfile
@@ -42,7 +43,73 @@ class ExtensionTests(unittest.TestCase):
     def enabled(self):
         return x.configure(e, self.root, home=self.home, drafting=True)
 
+    def test_operational_staging_preserves_project_and_home_paths(self):
+        other = Path(self.temp.name) / "project-b"
+        moved = Path(self.temp.name) / "moved-clone"
+        new_home = Path(self.temp.name) / "new-home"
+        routes = []
+        for root, home in ((self.root, self.home), (other, self.home),
+                           (moved, self.home), (self.root, new_home)):
+            with self.subTest(root=root, home=home):
+                expected = home / ".agents/learning/projects" / e.project_key(root)
+                self.assertEqual(expected / "staging", x.staging(e, root, home))
+                # U01-c shares canonical records, never operational staging.
+                self.assertEqual(home / ".agents/learning/user", e.store_path(root, authority="local", home_dir=home))
+                self.assertEqual(root / ".session-learning", e.store_path(root))
+                routes.append(x.staging(e, root, home))
+        self.assertEqual(4, len(set(routes)))
+        with mock.patch.object(Path, "home", return_value=self.home):
+            self.assertEqual(routes[0], x.staging(e, self.root))
+        self.assertEqual([], list(self.home.iterdir()))
+
+    def test_copied_configuration_does_not_share_operational_state(self):
+        self.enabled()
+        saved = x.save_draft(e, self.root, draft(), home=self.home)
+        expected = self.home / ".agents/learning/projects" / e.project_key(self.root) / "staging"
+        self.assertTrue((expected / "configuration-owner.json").is_file())
+        self.assertTrue((expected / "drafts" / (saved["id"] + ".json")).is_file())
+        self.assertEqual(expected / "activity", x.data_path(e, self.root, self.home))
+        self.assertEqual(1, x.activity(e, self.root, home=self.home)["counts"]["draft_created"])
+        other = Path(self.temp.name) / "project-b"
+        moved = Path(self.temp.name) / "moved-clone"
+        for root in (other, moved):
+            shutil.copytree(self.root, root)
+        new_home = Path(self.temp.name) / "new-home"
+        for root, home in ((other, self.home), (moved, self.home), (self.root, new_home)):
+            with self.subTest(root=root, home=home):
+                self.assertFalse(x.configuration(e, root, home)["effective"]["drafting_enabled"])
+                self.assertEqual({"enabled": False}, x.draft_context(e, root, home=home))
+                self.assertEqual({"saved": False, "reason": "disabled"},
+                                 x.save_draft(e, root, draft(), home=home))
+                self.assertEqual(0, x.pending(e, root, home=home)["total"])
+                self.assertEqual({}, x.activity(e, root, home=home)["counts"])
+                self.assertEqual([], x.recover_acceptance(e, root, home=home)["operations"])
+                self.assertFalse(x.staging(e, root, home).exists())
+        x.configure(e, other, home=self.home, drafting=True)
+        x.save_draft(e, other, draft(statement="Verify the independently scoped schema contract."), home=self.home)
+        self.assertEqual(draft()["proposed_guidance"],
+                         x.pending(e, self.root, home=self.home)["items"][0]["proposed_guidance"])
+
+    def test_operational_staging_is_independent_of_local_canonical_routing(self):
+        self.enabled()
+        saved = x.save_draft(e, self.root, draft(), home=self.home)
+        expected = self.home / ".agents/learning/projects" / e.project_key(self.root) / "staging"
+        canonical = e.store_path
+
+        def future_store_path(root, *, authority="project", home_dir=None):
+            if authority == "local":
+                return x.home_path(home_dir) / ".agents/learning/user"
+            return canonical(root, authority=authority, home_dir=home_dir)
+
+        with mock.patch.object(e, "store_path", side_effect=future_store_path):
+            self.assertEqual(expected, x.staging(e, self.root, self.home))
+            self.assertEqual(expected / "activity", x.data_path(e, self.root, self.home))
+            self.assertTrue(x.configuration(e, self.root, self.home)["effective"]["drafting_enabled"])
+            self.assertEqual(saved["id"], x.pending(e, self.root, home=self.home)["items"][0]["id"])
+        self.assertFalse((self.home / ".agents/learning/user").exists())
+
     def test_preflight_draft_counts_summary_and_selected_read(self):
+        e.init_user_store(self.root, home_dir=self.home)
         self.assertEqual(0, e.retrospective_context(self.root, "schema", home_dir=self.home)["drafts"]["reviewable"])
         self.enabled()
         x.save_draft(e, self.root, draft(statement="A" * 300), home=self.home)
@@ -82,6 +149,7 @@ class ExtensionTests(unittest.TestCase):
         lesson.update(schema_version=4, version=e.SKILL_VERSION, authority=authority)
         proof["authority"] = authority
         if authority == "local":
+            e.init_user_store(self.root, home_dir=self.home)
             lesson["delivery"]["instruction_path"] = None
         manifest = {"manifest_schema_version": 2, "origin": "current_session", "changes": [
             {"path": f".session-learning/evidence/{proof['id']}.json", "json": proof},
@@ -280,6 +348,7 @@ class ExtensionTests(unittest.TestCase):
         self.assertTrue(saved["warning"])
 
     def test_acceptance_creates_active_pointer_in_fresh_project(self):
+        e.init_user_store(self.root, home_dir=self.home)
         self.enabled()
         saved = x.save_draft(e, self.root, draft(), home=self.home)
         lesson, proof = v1_lesson(), evidence()
@@ -309,6 +378,16 @@ class ExtensionTests(unittest.TestCase):
         with mock.patch.object(x, "review_draft", side_effect=OSError("simulated interruption")):
             with self.assertRaises(OSError):
                 x.accept_draft(e, self.root, saved["id"], saved["expected_sha256"], manifest, home=self.home)
+        self.assertEqual("pending", x.pending(e, self.root, home=self.home)["items"][0]["disposition"])
+        expected = self.home / ".agents/learning/projects" / e.project_key(self.root) / "staging"
+        handoffs = list((expected / "acceptance").glob("accept.*.json"))
+        self.assertEqual(1, len(handoffs))
+        operation = handoffs[0].stem
+        self.assertTrue((self.root / ".session-learning/receipts" / (operation + ".json")).is_file())
+        self.assertFalse((expected / "receipts").exists())
+        for root, home in ((Path(self.temp.name) / "other-project", self.home),
+                           (self.root, Path(self.temp.name) / "other-home")):
+            self.assertEqual([], x.recover_acceptance(e, root, home=home)["operations"])
         self.assertEqual("pending", x.pending(e, self.root, home=self.home)["items"][0]["disposition"])
         recovered = x.recover_acceptance(e, self.root, home=self.home)
         self.assertEqual("accepted", recovered["operations"][0]["disposition"])
@@ -378,6 +457,7 @@ class ExtensionTests(unittest.TestCase):
                 "expected_store_revision": revision or x.store_revision(e, self.root, "project", self.home)}
 
     def test_reflection_pagination_guards_evidence_cases_and_instruction_surfaces(self):
+        e.init_user_store(self.root, home_dir=self.home)
         self.seed()
         extra = []
         for i in range(21):
@@ -404,6 +484,7 @@ class ExtensionTests(unittest.TestCase):
             path.write_bytes(content) if content is not None else path.unlink()
 
     def test_reflection_summaries_bound_long_fields_and_match_scope_topics(self):
+        e.init_user_store(self.root, home_dir=self.home)
         manifest, lesson = self.seed()
         raw = copy.deepcopy(lesson)
         raw["id"] = "lesson.bounded"
@@ -516,6 +597,7 @@ class ExtensionTests(unittest.TestCase):
             self.assertTrue(result["changed"])
 
     def test_default_index_and_search_hide_history_but_explicit_review_finds_it(self):
+        e.init_user_store(self.root, home_dir=self.home)
         old, source_path, _, _ = self.superseded_fixture()
         retired = v1_lesson()
         retired["id"] = "lesson.retired"
@@ -660,7 +742,9 @@ class ExtensionTests(unittest.TestCase):
         self.seed(authority="local")
         context = x.reflection_context(e, self.root, home=self.home)
         (self.root / "AGENTS.md").write_text("Different always-visible project convention.")
-        self.assertNotEqual(context["revisions"]["local"], x.store_revision(e, self.root, "local", self.home))
+        after = x.store_revision(e, self.root, "local", self.home)
+        self.assertEqual(context["revisions"]["local"]["canonical_sha256"], after["canonical_sha256"])
+        self.assertNotEqual(context["revisions"]["local"]["context_sha256"], after["context_sha256"])
 
 
 if __name__ == "__main__":

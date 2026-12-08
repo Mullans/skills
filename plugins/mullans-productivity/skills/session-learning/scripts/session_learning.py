@@ -21,11 +21,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterable
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 import uuid
 
 sys.dont_write_bytecode = True
@@ -33,7 +35,7 @@ sys.dont_write_bytecode = True
 SCHEMA_VERSION = 1
 EVIDENCE_SCHEMA_VERSION = 2
 LESSON_SCHEMA_VERSION = 4
-SKILL_VERSION = "0.8.3"
+SKILL_VERSION = "0.8.4"
 VERSIONED_LESSON_SCHEMA_VERSION = 4
 MANIFEST_SCHEMA_VERSION = 3
 STORE_RELATIVE = Path(".session-learning")
@@ -63,6 +65,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retrieval_enabled": True,
     "drafting_enabled": False,
     "activity_audit_enabled": True,
+    "retrieval_diagnostics_enabled": True,
     "cooldown_user_prompts": 5,
     "max_lessons_per_event": 3,
     "max_context_characters": 4000,
@@ -153,6 +156,8 @@ def _delivery_from_legacy_destination(
     if not isinstance(destination, dict) or record.get("status") != "active":
         return _none_delivery()
     destination_type = destination.get("type")
+    if not isinstance(destination_type, str):
+        raise ValueError("destination.type must be a string")
     destination_host = destination.get("host")
     destination_path = destination.get("path")
     scope = record.get("scope")
@@ -358,8 +363,176 @@ def store_path(
     root_path = Path(root).expanduser().resolve()
     if authority == "project":
         return root_path / STORE_RELATIVE
+    return user_store_path(home_dir=home_dir)
+
+
+USER_STORE_READY = {"schema_version": 1, "layout": "shared-user-v1", "state": "ready"}
+USER_STORE_READY_MAX_BYTES = 1024
+USER_STORE_MARKER = "ready.json"
+USER_STORE_PENDING = ".ready.pending.json"
+USER_STORE_DIRECTORIES = ("lessons", "evidence", "cases", "receipts", ".transactions")
+
+
+def user_store_path(*, home_dir: str | os.PathLike[str] | None = None) -> Path:
+    """Stable canonical destination; resolving it never initializes anything."""
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
-    return home / ".agents" / "learning" / "projects" / project_key(root_path)
+    return home / ".agents" / "learning" / "user"
+
+
+def _user_store_marker_valid(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(USER_STORE_READY_MAX_BYTES + 1)
+        if len(raw) > USER_STORE_READY_MAX_BYTES:
+            return False
+        value = json.loads(raw)
+        return (isinstance(value, dict) and value == USER_STORE_READY
+                and type(value.get("schema_version")) is int)
+    except (OSError, ValueError):
+        return False
+
+
+def user_store_ready(*, home_dir: str | os.PathLike[str] | None = None) -> bool:
+    """Bounded read-only readiness check, not a legacy inventory or initializer."""
+    try:
+        target = user_store_path(home_dir=home_dir)
+        if any(path.is_symlink() for path in (target.parent.parent, target.parent, target)):
+            return False
+        if not target.is_dir() or not _user_store_marker_valid(target / USER_STORE_MARKER):
+            return False
+        # Fixed-size layout checks only: never inventory canonical records here.
+        # A marker cannot make a file/symlink at a directory position healthy.
+        for folder in USER_STORE_DIRECTORIES:
+            path = target / folder
+            if path.is_symlink() or (path.exists() and (
+                    not path.is_dir() or not os.access(path, os.R_OK | os.X_OK))):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def require_user_store_ready(*, home_dir: str | os.PathLike[str] | None = None) -> None:
+    if not user_store_ready(home_dir=home_dir):
+        raise ValueError("local user store is unavailable or uninitialized; explicitly run init-user-store after review")
+
+
+def _preflight_empty_user_store(home: Path, *, recover_empty_initialization: bool) -> None:
+    """Fail closed on unknown layout; inspect every legacy partition once.
+
+    Staging is operational, never imported. Ordinary drafts use the reader's
+    complete root-independent contract; handoffs and accepted drafts require U01-d.
+    Source bytes, archives and empty record/transaction directories are retained.
+    """
+    learning = home / ".agents" / "learning"
+    target = learning / "user"
+    refusal = "empty initialization refused; reviewed U01-d migration/recovery plan required"
+
+    def directory(path):
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(refusal)
+        return sorted(path.iterdir(), key=lambda item: item.name)
+
+    def staging(path):
+        for child in directory(path):
+            if child.name in {"drafts", "activity", "acceptance"}:
+                entries = directory(child)
+                if child.name == "acceptance" and entries:
+                    raise ValueError(refusal)
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file():
+                        raise ValueError(refusal)
+                    # Activity can contain nested bounded engine state; do not
+                    # infer canonical emptiness from unreadable operational data.
+                    with entry.open("rb") as stream:
+                        stream.read(1)
+                    if child.name == "drafts":
+                        extension = _extensions()
+                        value = extension.read_json(entry, limit=extension.MAX_DRAFT_BYTES)
+                        extension.validate_draft_record(_extension_engine(), value, entry.stem)
+                        if (not re.fullmatch(r"draft\.[a-z0-9._-]+\.json", entry.name)
+                                or value["disposition"] not in ("pending", "deferred", "dismissed")
+                                or value["accepted"] is not None):
+                            raise ValueError(refusal)
+            elif child.name in {"configuration-owner.json", "backlog-warning.json"}:
+                if child.is_symlink() or not child.is_file():
+                    raise ValueError(refusal)
+                _extensions().read_json(child, limit=8192)
+            else:
+                raise ValueError(refusal)
+
+    try:
+        agents = home / ".agents"
+        if agents.is_symlink() or (agents.exists() and not agents.is_dir()):
+            raise ValueError(refusal)
+        if not learning.exists() and not learning.is_symlink():
+            return
+        for child in directory(learning):
+            if child.name == "user":
+                entries = directory(target)
+                if entries:
+                    if (not recover_empty_initialization or len(entries) != 1
+                            or entries[0].name != USER_STORE_PENDING
+                            or not _user_store_marker_valid(entries[0])):
+                        raise ValueError(refusal + "; interrupted initialization")
+            elif child.name == "projects":
+                for partition in directory(child):
+                    if not re.fullmatch(r"[0-9a-f]{16}", partition.name):
+                        raise ValueError(refusal)
+                    for item in directory(partition):
+                        if item.name == "staging":
+                            staging(item)
+                        elif item.name in {"lessons", "evidence", "cases", "receipts", ".transactions"}:
+                            if directory(item):
+                                raise ValueError(refusal)
+                        else:
+                            raise ValueError(refusal)
+            else:
+                raise ValueError(refusal)
+    except (OSError, ValueError) as exc:
+        raise ValueError(refusal + "; preserve all source state") from exc
+
+
+def init_user_store(
+    root: str | os.PathLike[str], *, home_dir: str | os.PathLike[str] | None = None,
+    recover_empty_initialization: bool = False,
+) -> dict[str, Any]:
+    """Explicit maintenance only: prepare a known-empty, private user store.
+
+    Readiness is published last. A known complete pending marker can be resumed
+    only by the explicit recovery flag after rechecking ALL legacy sources. A
+    partial/malformed marker or any other destination data is never healed.
+    This does not migrate nonempty stores and is not a release of U01-d.
+    """
+    target = user_store_path(home_dir=home_dir)
+    home = target.parent.parent.parent
+    marker = target / USER_STORE_MARKER
+    if marker.exists() or marker.is_symlink():
+        if not user_store_ready(home_dir=home):
+            raise ValueError("invalid user-store readiness; preserve and review, never auto-heal")
+        with writer_lock(root, authority="local", canonical_target=target):
+            if not user_store_ready(home_dir=home):
+                raise ValueError("user-store readiness changed during initialization")
+            return {"initialized": False, "path": str(target), "state": "ready"}
+    _preflight_empty_user_store(home, recover_empty_initialization=recover_empty_initialization)
+    target.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with writer_lock(root, authority="local", canonical_target=target):
+        # A concurrent initializer may already have completed while we waited.
+        if marker.exists() or marker.is_symlink():
+            if not user_store_ready(home_dir=home):
+                raise ValueError("invalid user-store readiness; preserve and review")
+            return {"initialized": False, "path": str(target), "state": "ready"}
+        _preflight_empty_user_store(home, recover_empty_initialization=recover_empty_initialization)
+        pending = target / USER_STORE_PENDING
+        if not pending.exists():
+            with pending.open("xb") as stream:
+                stream.write(_json_bytes(USER_STORE_READY))
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.replace(pending, marker)
+    return {"initialized": True, "path": str(target), "state": "ready"}
 
 
 def authority_stores(
@@ -431,6 +604,8 @@ def search_lessons(
     """Return lessons ranked by trigger/scope, statement, then general metadata."""
     if authority not in AUTHORITIES | {"both"}:
         raise ValueError("authority must be project, local, or both")
+    if authority in {"local", "both"}:
+        require_user_store_ready(home_dir=home_dir)
     lessons: list[dict[str, Any]] = []
     load_errors: list[str] = []
     for store_authority, store in authority_stores(root, authority, home_dir=home_dir):
@@ -526,12 +701,14 @@ def _validate_string_list(record: dict[str, Any], field: str, label: str) -> lis
     return []
 
 
-def _validate_relative_path(root: Path, value: Any, label: str) -> list[str]:
+def _validate_relative_path(root: Path, value: Any, label: str, *, _closed: bool = False) -> list[str]:
     if not isinstance(value, str) or not value.strip():
         return [f"{label}: path must be a non-empty relative path"]
     candidate = Path(value)
     if candidate.is_absolute() or ".." in candidate.parts:
         return [f"{label}: path must stay within the project root"]
+    if _closed:
+        return []  # Lexical paths in a complete pinned view; no current symlink sampling.
     try:
         (root / candidate).resolve().relative_to(root.resolve())
     except ValueError:
@@ -959,17 +1136,36 @@ def _atomic_write_bytes(target: Path, content: bytes) -> None:
         raise
 
 
+def canonical_lock_target(
+    root: str | os.PathLike[str], *, authority: str,
+    canonical_target: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Select an existing canonical or operational lock owner.
+
+    Canonical local maintenance passes the stable user directory explicitly;
+    project canonical and project-bound operational locks retain their roots.
+    Hooks do not acquire this lock. Internal validators never reacquire it.
+    """
+    if authority not in AUTHORITIES:
+        raise ValueError("authority must be project or local")
+    return Path(root if canonical_target is None else canonical_target).expanduser().resolve()
+
+
 @contextmanager
 def writer_lock(
     root: str | os.PathLike[str],
     *,
     authority: str,
     timeout_seconds: float = WRITER_LOCK_TIMEOUT_SECONDS,
-) -> Iterable[None]:
+    canonical_target: str | os.PathLike[str] | None = None,
+) -> Iterator[None]:
     """Serialize writers with an OS-owned handle; no persistent lock file is used."""
     if authority not in AUTHORITIES:
         raise ValueError("authority must be project or local")
-    root_path = Path(root).expanduser().resolve()
+    root_path = canonical_lock_target(root, authority=authority, canonical_target=canonical_target)
+    # A lock must never initialize a missing canonical or operational directory.
+    if not root_path.is_dir():
+        raise FileNotFoundError(root_path)
     deadline = time.monotonic() + timeout_seconds
     if os.name == "nt":
         import ctypes
@@ -1004,6 +1200,13 @@ def writer_lock(
             kernel32.CloseHandle(handle)
         return
 
+    with _posix_writer_lock(root_path, deadline):
+        yield
+
+
+@contextmanager
+def _posix_writer_lock(root_path: Path, deadline: float) -> Iterator[int]:
+    """Share the ordinary POSIX acquisition loop and the actual locked FD."""
     try:
         import fcntl
     except ImportError as exc:
@@ -1019,11 +1222,62 @@ def writer_lock(
                     raise TimeoutError("session-learning writer lock is busy; retry")
                 time.sleep(0.01)
         try:
-            yield
+            yield descriptor
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)
+
+
+class _LockedRoot(NamedTuple):
+    root: Path
+    identity: tuple[int, int]
+
+
+def _guarded_directory_path(path: Path) -> Path:
+    """Read-only component checks; absent scaffold is observed, never owned.
+
+    Callers must hold the cooperating writer lock and require quiescence. These
+    path checks do not provide hostile ancestor-rename-resistant IO.
+    """
+    absolute = path.absolute()
+    for component in (*reversed(absolute.parents), absolute):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"guarded directory component is not a real directory: {component}")
+    return absolute.resolve()
+
+
+@contextmanager
+def _checked_writer_lock(
+    root: str | os.PathLike[str], *, expected_identity: tuple[int, int],
+    timeout_seconds: float = WRITER_LOCK_TIMEOUT_SECONDS,
+) -> Iterator[_LockedRoot]:
+    """Bind the actual locked directory FD to an independently pinned identity.
+
+    This observation is not canonical ownership or proof of owned scaffold.
+    Windows' ordinary named mutex cannot supply this directory-FD guarantee.
+    """
+    if (type(expected_identity) is not tuple or len(expected_identity) != 2
+            or any(type(value) is not int or value < 0 for value in expected_identity)):
+        raise ValueError("expected_identity must be a pair of nonnegative integers")
+    if os.name == "nt":
+        raise OSError("checked directory-FD writer locking is unsupported on Windows")
+    root_path = _guarded_directory_path(Path(root))
+    if not root_path.is_dir():
+        raise FileNotFoundError(root_path)
+    with _posix_writer_lock(root_path, time.monotonic() + timeout_seconds) as descriptor:
+        locked = os.fstat(descriptor)
+        current = root_path.lstat()
+        identity = (locked.st_dev, locked.st_ino)
+        if (not stat.S_ISDIR(locked.st_mode) or not stat.S_ISDIR(current.st_mode)
+                or identity != expected_identity
+                or (current.st_dev, current.st_ino) != identity):
+            raise ValueError("checked writer lock root identity changed or does not match")
+        yield _LockedRoot(root_path, identity)
 
 
 def _within_root(root: Path, target: Path) -> Path:
@@ -1050,6 +1304,72 @@ def apply_file_transaction(
     root_path = Path(root).resolve()
     journal_store = transaction_store.resolve() if transaction_store is not None else store_path(root_path)
     recover_transactions(root_path, transaction_store=journal_store)
+    return _apply_file_transaction(root_path, changes, journal_store, validator=validator)
+
+
+class _ActiveFileTransaction(NamedTuple):
+    """Actual engine metadata, not publication authority or persisted prearm."""
+    transaction_id: str
+    root: Path
+    transaction_store: Path
+    transaction_dir: Path
+    journal_raw: bytes
+    changes: tuple[tuple[Path, bytes | None], ...]
+    target_identities: tuple[tuple[Path, tuple[int, int] | None], ...]
+
+
+def _apply_guarded_file_transaction(
+    root: str | os.PathLike[str], changes: dict[Path, bytes | None], *,
+    transaction_id: str, active_validator: Callable[[_ActiveFileTransaction], Iterable[Any]],
+    transaction_store: Path | None = None,
+) -> list[Path]:
+    """Recovery-free private entry; requires quiescence and cooperating locks.
+
+    Reject all preexisting transaction entries before inspecting changes. The
+    required callback runs with actual live metadata inside the rollback boundary;
+    a coordinator must independently verify live journal/backups and persisted
+    prepared proof there. A constructible descriptor is not such proof.
+    """
+    if type(transaction_id) is not str or re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None:
+        raise ValueError("transaction_id must be exactly 32 lowercase hexadecimal characters")
+    if not callable(active_validator):
+        raise TypeError("active_validator must be callable")
+    root_path = _guarded_directory_path(Path(root))
+    if not root_path.is_dir():
+        raise FileNotFoundError(root_path)
+    journal_store = _guarded_directory_path(
+        Path(transaction_store) if transaction_store is not None else store_path(root_path))
+    if not journal_store.is_relative_to(root_path):
+        raise ValueError("guarded transaction store escapes confinement root")
+    transaction_root = _guarded_directory_path(journal_store / ".transactions")
+    if transaction_root.exists() and next(transaction_root.iterdir(), None) is not None:
+        raise ValueError("guarded transaction requires an empty transaction store; recovery is not permitted")
+    # Validate the entire request before allocating metadata, even no-op targets.
+    for path, content in changes.items():
+        if content is not None and type(content) is not bytes:
+            raise TypeError("guarded transaction content must be bytes or None")
+        target = Path(path).absolute()
+        _guarded_directory_path(target.parent)
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"guarded target is not a regular file: {target}")
+        target = _within_root(root_path, target)
+        if target.is_relative_to(transaction_root) or transaction_root.is_relative_to(target):
+            raise ValueError("guarded target overlaps transaction metadata")
+    return _apply_file_transaction(root_path, changes, journal_store,
+                                   transaction_id=transaction_id, active_validator=active_validator)
+
+
+def _apply_file_transaction(
+    root_path: Path, changes: dict[Path, bytes | None], journal_store: Path, *,
+    validator: Any | None = None, transaction_id: str | None = None,
+    active_validator: Callable[[_ActiveFileTransaction], Iterable[Any]] | None = None,
+) -> list[Path]:
+    """Shared journal/write/rollback engine; entrypoints select recovery policy."""
     normalized = {
         _within_root(root_path, Path(path)): content for path, content in changes.items()
     }
@@ -1066,16 +1386,20 @@ def apply_file_transaction(
         return []
 
     transaction_root = journal_store / ".transactions"
-    transaction_dir = transaction_root / uuid.uuid4().hex
+    transaction_dir = transaction_root / (uuid.uuid4().hex if transaction_id is None else transaction_id)
     transaction_dir.mkdir(parents=True, exist_ok=False)
     originals: dict[Path, bytes | None] = {}
     applied: list[Path] = []
     rollback_failed = False
     journal_entries: list[dict[str, Any]] = []
+    target_identities: list[tuple[Path, tuple[int, int] | None]] = []
     try:
         for index, target in enumerate(sorted(normalized, key=lambda item: str(item))):
             original = target.read_bytes() if target.exists() else None
             originals[target] = original
+            if active_validator is not None:
+                info = target.lstat() if original is not None else None
+                target_identities.append((target, (info.st_dev, info.st_ino) if info is not None else None))
             relative = target.relative_to(root_path).as_posix()
             backup_name = None
             if original is not None:
@@ -1094,10 +1418,8 @@ def apply_file_transaction(
                     ),
                 }
             )
-        _atomic_write_bytes(
-            transaction_dir / "journal.json",
-            _json_bytes({"transaction_schema_version": 1, "files": journal_entries}),
-        )
+        journal_raw = _json_bytes({"transaction_schema_version": 1, "files": journal_entries})
+        _atomic_write_bytes(transaction_dir / "journal.json", journal_raw)
 
         for target in sorted(normalized, key=lambda item: str(item)):
             content = normalized[target]
@@ -1108,7 +1430,14 @@ def apply_file_transaction(
                 _atomic_write_bytes(target, content)
             applied.append(target)
 
-        validation_errors = list(validator() if validator is not None else [])
+        if active_validator is not None:
+            active = _ActiveFileTransaction(
+                transaction_dir.name, root_path, journal_store, transaction_dir, journal_raw,
+                tuple((target, normalized[target]) for target in sorted(normalized, key=lambda item: str(item))),
+                tuple(target_identities))
+            validation_errors = list(active_validator(active))
+        else:
+            validation_errors = list(validator() if validator is not None else [])
         if validation_errors:
             raise ValueError("; ".join(str(item) for item in validation_errors))
     except BaseException as failure:
@@ -1138,6 +1467,30 @@ def apply_file_transaction(
             except OSError:
                 pass
     return sorted(normalized, key=lambda item: str(item))
+
+
+def _rollback_owned_file_transaction(*, checked):
+    """Selected-only executor; its owning migration preflights the entire world.
+
+    Recheck before the FIRST effect. Keep all metadata until exact restored world
+    proof succeeds. No scan, missing-journal inference or ordinary recovery call.
+    Failures retain remaining evidence and propagate their actual cause.
+    """
+    checked.recheck()
+    for target, original in reversed(checked.originals):
+        actual = target.read_bytes() if target.exists() else None
+        if actual == original:
+            continue
+        if original is None:
+            target.unlink()
+        else:
+            _atomic_write_bytes(target, original)
+    checked.restored()
+    for name in checked.metadata:
+        (checked.transaction_dir / name).unlink()
+    checked.transaction_dir.rmdir()
+    if not checked.retain_parent:
+        checked.transaction_dir.parent.rmdir()
 
 
 def recover_transactions(
@@ -1316,6 +1669,8 @@ def _load_lesson_by_id(
     root: Path, lesson_id: str, *, authority: str = "project",
     home_dir: str | os.PathLike[str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
     path = store_path(root, authority=authority, home_dir=home_dir) / "lessons" / f"{lesson_id}.json"
     if not path.is_file():
         raise ValueError(f"lesson not found: {lesson_id}")
@@ -1973,6 +2328,7 @@ def _verify_evidence_reinterpretation(
     home_dir: str | os.PathLike[str] | None,
     old: dict[str, Any],
     replacement: dict[str, Any],
+    source_root: str | os.PathLike[str] | None = None,
 ) -> None:
     history = _load_history_module()
     history.validate_interpretation_references(
@@ -1980,6 +2336,7 @@ def _verify_evidence_reinterpretation(
         old,
         replacement,
         home_dir=home_dir,
+        source_root=source_root,
     )
 
 
@@ -2084,7 +2441,9 @@ def read_record(
     """Read one original record and its update guard without auditing or recovery."""
     project_root = Path(root).expanduser().resolve()
     store = store_path(project_root, authority=authority, home_dir=home_dir)
-    with writer_lock(project_root, authority=authority):
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
+    with writer_lock(project_root, authority=authority, canonical_target=store if authority == "local" else None):
         if (store / ".transactions").exists() and any((store / ".transactions").iterdir()):
             raise ValueError('interrupted transaction pending; recover with apply-manifest using '
                              '{"manifest_schema_version":3,"origin":"current_session","changes":[]}; '
@@ -2098,12 +2457,30 @@ def read_record(
                 "record": record if fields is None else {field: record[field] for field in fields}}
 
 
+_OMITTED_STORE_REVISION: Any = object()
+
+
+def _validate_manifest_guard_protocol(manifest: Any) -> None:
+    """Check known input metadata without reading state or preparing changes."""
+    if not isinstance(manifest, dict):
+        return  # The transaction engine retains general manifest validation.
+    if "expected_store_revision" in manifest:
+        _extensions().validate_revision_guard(manifest["expected_store_revision"])
+    elif manifest.get("manifest_schema_version") == 3 and manifest.get("origin") == "maintenance":
+        raise ValueError("schema 3 maintenance requires expected_store_revision guard; re-review and reprepare")
+
+
 def update_lesson(
     root: str | os.PathLike[str], lesson_id: str, patch: dict[str, Any], *,
-    origin: str = "current_session", expected_store_revision: str | None = None,
+    origin: str = "current_session", expected_store_revision: dict[str, Any] | None = _OMITTED_STORE_REVISION,
     authority: str = "project", home_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Wrap a single typed patch; only provenance-only confirmation can omit its hash."""
+    metadata: dict[str, Any] = {"manifest_schema_version": MANIFEST_SCHEMA_VERSION, "origin": origin}
+    if expected_store_revision is not _OMITTED_STORE_REVISION:
+        metadata["expected_store_revision"] = expected_store_revision
+    _validate_manifest_guard_protocol(metadata)
+
     def prepare() -> dict[str, Any]:
         if not isinstance(patch, dict):
             raise ValueError("lesson patch must be a JSON object")
@@ -2117,11 +2494,7 @@ def update_lesson(
                 raise ValueError("expected_sha256 from read is required except for pure confirm")
             guarded["expected_sha256"] = canonical_record_sha256(
                 _read_canonical_record(target, lesson_id, "lesson", authority))
-        manifest = {"manifest_schema_version": MANIFEST_SCHEMA_VERSION, "origin": origin,
-                    "changes": [{"path": logical, "lesson_patch": guarded}]}
-        if expected_store_revision is not None:
-            manifest["expected_store_revision"] = expected_store_revision
-        return manifest
+        return {**metadata, "changes": [{"path": logical, "lesson_patch": guarded}]}
 
     return _apply_manifest_transaction(root, prepare, authority=authority, home_dir=home_dir)
 
@@ -2213,14 +2586,19 @@ def apply_manifest(
     *,
     authority: str = "project",
     home_dir: str | os.PathLike[str] | None = None,
+    source_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Apply one authority-scoped, typed authoring manifest transactionally."""
-    return _apply_manifest_transaction(root, lambda: manifest, authority=authority, home_dir=home_dir)
+    _validate_manifest_guard_protocol(manifest)
+    return _apply_manifest_transaction(
+        root, lambda: manifest, authority=authority, home_dir=home_dir, source_root=source_root
+    )
 
 
 def _apply_manifest_transaction(
     root: str | os.PathLike[str], prepare: Callable[[], dict[str, Any]], *,
     authority: str = "project", home_dir: str | os.PathLike[str] | None = None,
+    source_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve targeted changes after recovery, then use the shared commit engine."""
     if authority not in AUTHORITIES:
@@ -2228,7 +2606,9 @@ def _apply_manifest_transaction(
     project_root = Path(root).expanduser().resolve()
     store = store_path(project_root, authority=authority, home_dir=home_dir)
     confinement = project_root if authority == "project" else store
-    with writer_lock(project_root, authority=authority):
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
+    with writer_lock(project_root, authority=authority, canonical_target=store if authority == "local" else None):
         recover_transactions(confinement, transaction_store=store)
         manifest = prepare()
         if not isinstance(manifest, dict) or manifest.get("manifest_schema_version") not in {2, MANIFEST_SCHEMA_VERSION}:
@@ -2244,6 +2624,8 @@ def _apply_manifest_transaction(
         if not isinstance(entries, list):
             raise ValueError("manifest changes must be a list")
         extras, engine = _extensions(), _extension_engine()
+        expected_revision = manifest.get("expected_store_revision")
+        _validate_manifest_guard_protocol(manifest)
         operation_id = manifest.get("operation_id")
         receipt = None
         fingerprint = extras.manifest_fingerprint(engine, manifest)
@@ -2257,11 +2639,8 @@ def _apply_manifest_transaction(
                         "validation": "passed", "actionable_deferrals": [], "files": [],
                         "operation_id": operation_id, "replayed": True,
                         "resulting_ids": previous["resulting_ids"]}
-        expected_revision = manifest.get("expected_store_revision")
-        if manifest.get("manifest_schema_version") == 3 and origin == "maintenance" and expected_revision is None:
-            raise ValueError("schema 3 maintenance requires expected_store_revision")
         if expected_revision is not None and expected_revision != extras.store_revision(engine, project_root, authority, home_dir):
-            raise ValueError("reflection coverage invalidated: stale authority revision")
+            raise ValueError("reflection coverage invalidated: stale authority revision or project context")
         if not entries:
             if operation_id is not None:
                 raise ValueError("operation receipts require canonical changes")
@@ -2374,7 +2753,7 @@ def _apply_manifest_transaction(
                         normalized_patch,
                         verify_references=lambda old_record, replacement: (
                             _verify_evidence_reinterpretation(
-                                project_root, home_dir, old_record, replacement
+                                project_root, home_dir, old_record, replacement, source_root
                             )
                         ),
                     )
@@ -2514,8 +2893,10 @@ def find_learning_root(
     candidates = [start, *start.parents]
     for candidate in candidates:
         project_store = store_path(candidate, authority="project", home_dir=home_dir)
-        local_store = store_path(candidate, authority="local", home_dir=home_dir)
-        if project_store.is_dir() or local_store.is_dir():
+        # A global user store is never a project marker. Only explicit project
+        # surfaces or project-keyed operational ownership establish context.
+        owner = _extensions().staging(_extension_engine(), candidate, home_dir) / "configuration-owner.json"
+        if project_store.is_dir() or owner.is_file():
             return candidate
         if (candidate / ".git").exists():
             break  # Another repository's learning/consent must not be inherited.
@@ -2908,35 +3289,73 @@ def _string_values(value: Any) -> list[str]:
     return []
 
 
-def _relative_event_paths(root: Path, tool_input: Any) -> list[str]:
+def _event_scoring_view(
+    root: Path, cwd: Path, tool_input: Any, text: str | None,
+) -> tuple[str, set[str], set[str], list[str]]:
+    """Prepare shared lexical/path inputs without changing the host request.
+
+    None text means a tool event; prompt prose otherwise remains verbatim.
+    Only named structured path fields (including nested lists) are paths.
+    External/unresolvable paths retain their original lexical meaning.
+    """
+    root = root.resolve()
+    cwd = cwd.resolve()
     paths: list[str] = []
-    if not isinstance(tool_input, dict):
-        return paths
-    for key, value in tool_input.items():
-        if "path" not in str(key).casefold() and "file" not in str(key).casefold():
-            continue
-        for item in _string_values(value):
-            candidate = Path(item)
-            try:
-                relative = candidate.resolve().relative_to(root) if candidate.is_absolute() else candidate
-            except (OSError, ValueError):
-                continue
-            paths.append(_normalized_relative(str(relative)))
-    return paths
+    path_fields = {
+        "path", "paths", "file_path", "file_paths", "filepath",
+        "filename", "filenames", "file_name", "file_names",
+    }
+
+    def strings(value: Any, *, path_field: bool = False) -> list[str]:
+        if isinstance(value, dict):
+            return [item for key, nested in value.items()
+                    for item in strings(nested, path_field=str(key).casefold() in path_fields)]
+        if isinstance(value, list):
+            return [item for nested in value for item in strings(nested, path_field=path_field)]
+        if not isinstance(value, str):
+            return []
+        if path_field and value.strip():
+            # Foreign Windows drive/UNC paths are not relative POSIX paths.
+            foreign_windows = os.name != "nt" and (re.match(r"^[A-Za-z]:", value) or value.startswith("\\\\"))
+            if not foreign_windows:
+                candidate = Path(value.replace("\\", "/"))
+                try:
+                    resolved = (candidate if candidate.is_absolute() else cwd / candidate).resolve()
+                    relative = _normalized_relative(str(resolved.relative_to(root)))
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                else:
+                    paths.append(relative)
+                    return [relative]
+        return [value]
+
+    operation_text = _normalize_text(" ".join(strings(tool_input)))
+    normalized_text = operation_text if text is None else _normalize_text(text)
+    return normalized_text, _tokens(normalized_text), _tokens(operation_text), paths
 
 
 def _load_retrieval_catalog(
-    store: Path, authority: str, *, report_errors: bool = False
+    store: Path, authority: str, *, report_errors: bool = False,
+    source_status: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    # Observe only checks already required for selection; never inspect freshness.
     transaction_root = store / ".transactions"
     try:
         if transaction_root.is_dir() and any(transaction_root.iterdir()):
+            if source_status is not None:
+                source_status["catalog_status"] = "transaction_blocked"
             return []
     except OSError:
+        if source_status is not None:
+            source_status["catalog_status"] = "unavailable"
         return []
     path = store / "retrieval.json"
+    if source_status is not None:
+        source_status["catalog_status"] = "invalid"
     try:
         if not path.is_file():
+            if source_status is not None:
+                source_status["catalog_status"] = "missing"
             return []
         if path.stat().st_size > MAX_RETRIEVAL_BYTES:
             if report_errors:
@@ -2994,6 +3413,8 @@ def _load_retrieval_catalog(
                 "invalid_catalog", "Retrieval catalog is not canonical.", path=path
             )
         return []
+    if source_status is not None:
+        source_status.update(source="catalog", catalog_status="loaded")
     return lessons
 
 
@@ -3049,8 +3470,16 @@ def _path_matches(pattern: str, value: str) -> bool:
 
 
 def _lesson_score(
-    lesson: dict[str, Any], *, text: str, event_paths: list[str], tool_input: Any
+    lesson: dict[str, Any], *, text: str, event_paths: list[str], tool_input: Any,
+    scoring_view: tuple[str, set[str], set[str], list[str]] | None = None,
 ) -> int:
+    if scoring_view is None:
+        # Preserve direct callers which have no event root/cwd to normalize against.
+        normalized_text = _normalize_text(text)
+        text_tokens = _tokens(normalized_text)
+        operation_tokens = _tokens(_normalize_text(" ".join(_string_values(tool_input))))
+    else:
+        normalized_text, text_tokens, operation_tokens, event_paths = scoring_view
     score = 0
     scope = lesson.get("scope")
     scope_paths = scope.get("paths", []) if isinstance(scope, dict) else []
@@ -3060,18 +3489,16 @@ def _lesson_score(
         for event_path in event_paths
     ):
         score += 100
-    normalized_text = _normalize_text(text)
     for trigger in lesson.get("triggers", []) if isinstance(lesson.get("triggers"), list) else []:
         normalized_trigger = _normalize_text(str(trigger))
         if normalized_trigger and normalized_trigger in normalized_text:
             score += 50
-    operation_text = _normalize_text(" ".join(_string_values(tool_input)))
     operation_terms = _normalize_text(" ".join(str(item) for item in lesson.get("safe_path", [])))
-    if operation_text and len(_tokens(operation_text) & _tokens(operation_terms)) >= 2:
+    if len(operation_tokens & _tokens(operation_terms)) >= 2:
         score += 25
     if score:
         statement_tokens = _tokens(lesson.get("statement", "")) | _tokens(lesson.get("title", ""))
-        score += len(_tokens(normalized_text) & statement_tokens)
+        score += len(text_tokens & statement_tokens)
     return score
 
 
@@ -3247,22 +3674,37 @@ def _handle_hook_event_unlocked(
     bypass_cooldown = event_name == "SessionStart" and source in {"compact", "resume"}
     text = ""
     event_paths: list[str] = []
+    scoring_view = None
     if bypass_cooldown:
         pass
     elif event_name in {"UserPromptSubmit", "PreToolUse"}:
         if event_name == "UserPromptSubmit":
             state["prompt_sequence"] += 1
             text = str(payload.get("prompt", ""))
-        else:
-            text = " ".join(_string_values(payload.get("tool_input")))
-        event_paths = _relative_event_paths(root, payload.get("tool_input"))
+        scoring_view = _event_scoring_view(
+            root, Path(cwd_value), payload.get("tool_input"),
+            text if event_name == "UserPromptSubmit" else None,
+        )
+        text, _, _, event_paths = scoring_view
     active: list[dict[str, Any]] = []
+    catalog_sources = {} if config["retrieval_diagnostics_enabled"] else None
     for authority in ("project", "local"):
         store = store_path(root, authority=authority, home_dir=home)
+        source_status = None
+        if catalog_sources is not None:
+            source_status = {"source": "none", "catalog_status": "unknown", "fallback_status": "not_attempted"}
+            catalog_sources[authority] = source_status
+        if authority == "local" and not user_store_ready(home_dir=home):
+            # Static bounded historical-source metadata only: no recurring
+            # context warning, legacy scan, initialization, or canonical lock.
+            if source_status is not None:
+                source_status["catalog_status"] = "unavailable"
+            continue
         catalog_unavailable = False
         try:
             loaded = _load_retrieval_catalog(
                 store, authority, report_errors=True,
+                **({"source_status": source_status} if source_status is not None else {}),
             )
         except Exception as exc:
             loaded = []
@@ -3275,47 +3717,62 @@ def _handle_hook_event_unlocked(
                 home=home,
                 operation=f"load_{authority}_retrieval_catalog",
             )
-        if (
-            (catalog_unavailable or not (store / "retrieval.json").is_file())
-            and not (store / ".transactions").exists()
-        ):
-            try:
-                loaded = _catalog_from_canonical_lessons(store, authority, root)
-            except Exception as exc:
-                _record_hook_error(
-                    exc,
-                    payload=payload,
-                    root=root,
-                    data_dir=data_path,
-                    home=home,
-                    operation=f"fallback_{authority}_retrieval_catalog",
-                )
+        if catalog_unavailable or not (store / "retrieval.json").is_file():
+            if (store / ".transactions").exists():
+                if source_status is not None:
+                    source_status["fallback_status"] = "transaction_blocked"
+            else:
+                try:
+                    loaded = _catalog_from_canonical_lessons(store, authority, root)
+                    if source_status is not None:
+                        source_status.update(source="canonical_fallback", fallback_status="loaded")
+                except Exception as exc:
+                    if source_status is not None:
+                        source_status["fallback_status"] = "failed"
+                    _record_hook_error(
+                        exc,
+                        payload=payload,
+                        root=root,
+                        data_dir=data_path,
+                        home=home,
+                        operation=f"fallback_{authority}_retrieval_catalog",
+                    )
         active.extend(loaded)
     by_identity = {
         f"{item.get('authority')}:{item.get('id')}": item for item in active
     }
 
+    decisions: list[dict[str, Any]] = []
     selected: list[dict[str, Any]] = []
     if bypass_cooldown:
         selected = [by_identity[item] for item in state["relevant"] if item in by_identity]
+        decisions = [{"identity": f"{item.get('authority')}:{item.get('id')}", "score": 0, "reason": "budget"}
+                     for item in selected]
     elif event_name in {"UserPromptSubmit", "PreToolUse"}:
         scored: list[tuple[int, dict[str, Any]]] = []
         cwd = Path(cwd_value)
         visibility: dict[str, Any] = {"cache": {}, "bytes": 0}
         for lesson in active:
+            identity = f"{lesson.get('authority')}:{lesson.get('id')}"
+            decision = {"identity": identity, "score": 0, "reason": "budget"}
+            decisions.append(decision)
             if lesson.get("authority") == "project" and _static_visible(
                 lesson, root, cwd, host, visibility
             ):
+                decision["reason"] = "static_visible"
                 continue
             score = _lesson_score(
-                lesson, text=text, event_paths=event_paths, tool_input=payload.get("tool_input")
+                lesson, text=text, event_paths=event_paths, tool_input=payload.get("tool_input"),
+                scoring_view=scoring_view,
             )
+            decision["score"] = score
             if score < 25:
+                decision["reason"] = "threshold"
                 continue
-            identity = f"{lesson.get('authority')}:{lesson.get('id')}"
             last = state["delivered"].get(identity)
             cooldown = int(config["cooldown_user_prompts"])
             if isinstance(last, int) and state["prompt_sequence"] - last < cooldown:
+                decision["reason"] = "cooldown"
                 continue
             scored.append((score, lesson))
         scored.sort(
@@ -3339,12 +3796,20 @@ def _handle_hook_event_unlocked(
             )
         ]
 
+        selected_ids = {f"{item.get('authority')}:{item.get('id')}" for item in selected}
+        for decision in decisions:
+            if decision["reason"] == "budget" and decision["identity"] not in selected_ids:
+                decision["reason"] = "equivalence"
+
     maximum = int(config["max_lessons_per_event"])
     result = _hook_context(
         event_name, selected, int(config["max_context_characters"]), maximum
     )
+    emitted = set(result.pop("_emitted", []))
+    for decision in decisions:
+        if decision["identity"] in emitted:
+            decision["reason"] = "emitted"
     if result:
-        emitted = set(result.pop("_emitted", []))
         state["event_lesson_emissions"] = sorted(emitted)
         selected = [
             lesson for lesson in selected
@@ -3370,6 +3835,15 @@ def _handle_hook_event_unlocked(
                 state["relevant"].append(identity)
     result = _extensions().finish_hook(_extension_engine(), root, home, data_path, state, result, payload, host=host)
     _save_state(state_path, state)
+    if config["retrieval_diagnostics_enabled"] and (bypass_cooldown or event_name in {"UserPromptSubmit", "PreToolUse"}):
+        try:
+            _extensions().record_retrieval_diagnostics(
+                _extension_engine(), root, home=home, data_dir=data_path, host=host,
+                event=event_name, mode="replay" if bypass_cooldown else "scored", config=config,
+                active=active, decisions=decisions, catalog_sources=catalog_sources,
+            )
+        except Exception:
+            pass  # Diagnostic failure must never suppress output or recursively report itself.
     return result
 
 
@@ -3390,8 +3864,9 @@ def handle_hook_event(
     root = find_learning_root(cwd_value, home_dir=home_dir)
     if root is None:
         root = _hook_project_root(cwd_value, home_dir=home_dir)
-        if not _load_config(root, Path(home_dir).resolve() if home_dir is not None else Path.home())["activity_audit_enabled"]:
-            return {}  # No learning store and no requested measurement.
+        if (not user_store_ready(home_dir=home_dir)
+                and not _load_config(root, Path(home_dir).resolve() if home_dir is not None else Path.home())["activity_audit_enabled"]):
+            return {}  # Neither ready local guidance nor requested measurement.
     state_path = _state_path(Path(data_dir).expanduser().resolve(), root, session_id)
     try:
         with _state_lock(state_path):
@@ -3416,6 +3891,40 @@ def handle_hook_event(
         return {}
 
 
+class _ClosedSnapshotFiles:
+    """Internal exhaustive byte reader, not approval or a filesystem guard.
+
+    Missing keys are malformed views, never permission to consult live files.
+    None is explicit absence. Copy the map so later caller edits cannot alter it.
+    """
+    def __init__(self, files):
+        if not isinstance(files, dict) or any(
+            not isinstance(path, Path) or not path.is_absolute()
+            or (raw is not None and type(raw) is not bytes)
+            for path, raw in files.items()
+        ):
+            raise ValueError('invalid closed snapshot files')
+        self._files = MappingProxyType(dict(files))
+
+    def exists(self, path):
+        if path not in self._files:
+            raise ValueError('incomplete closed snapshot files')
+        return self._files[path] is not None
+
+    def read(self, path):
+        if not self.exists(path):
+            raise FileNotFoundError(path)
+        return self._files[path]
+
+
+def _projection_text(path, *, closed=None, partial=None):
+    if closed is not None:
+        return closed.read(path).decode("utf-8")
+    if partial is not None and path in partial:
+        return partial[path].decode("utf-8")
+    return path.read_text(encoding="utf-8")
+
+
 def _validate_delivery(
     root: Path,
     value: Any,
@@ -3425,6 +3934,8 @@ def _validate_delivery(
     label: str,
     authority: str = "project",
     *, check_projections: bool = True,
+    surfaces: dict[Path, bytes] | None = None,
+    _closed_files: _ClosedSnapshotFiles | None = None,
 ) -> list[str]:
     if not isinstance(value, dict):
         return [f"{label}: delivery must be an object"]
@@ -3436,10 +3947,12 @@ def _validate_delivery(
     path_value = value.get("path")
     instruction_path = value.get("instruction_path")
     enforcement_target = value.get("enforcement_target")
-    if mode not in DELIVERY_MODES:
+    if not isinstance(mode, str) or mode not in DELIVERY_MODES:
         errors.append(f"{label}: unsupported delivery mode {mode!r}")
-    if host not in HOSTS:
+    if host is not None and (not isinstance(host, str) or host not in HOSTS):
         errors.append(f"{label}: delivery.host must be 'codex', 'claude', or null")
+    if errors:
+        return errors
     if authority == "local" and mode not in {"dynamic", "none"}:
         errors.append(f"{label}: local lessons support only dynamic or none delivery")
 
@@ -3454,7 +3967,7 @@ def _validate_delivery(
             "invariant": {"automation", "dynamic"},
         }
         if (
-            kind in expected_modes
+            isinstance(kind, str) and kind in expected_modes
             and mode not in expected_modes[kind]
             and not (authority == "local" and mode == "none")
         ):
@@ -3462,10 +3975,10 @@ def _validate_delivery(
             errors.append(f"{label}: active {kind} lesson requires delivery mode {expected}")
 
     marker = f"session-learning:{lesson_id}"
-    if check_projections and status != "active":
+    if check_projections and authority == "project" and status != "active":
         for instruction in (root / "AGENTS.md", root / "CLAUDE.md"):
             try:
-                content = instruction.read_text(encoding="utf-8")
+                content = _projection_text(instruction, closed=_closed_files, partial=surfaces)
             except OSError:
                 continue
             if marker in content:
@@ -3478,11 +3991,11 @@ def _validate_delivery(
             if instruction_path is not None:
                 errors.append(f"{label}: local dynamic delivery must not set instruction_path")
         else:
-            errors.extend(_validate_relative_path(root, instruction_path, f"{label}: delivery.instruction_path"))
+            errors.extend(_validate_relative_path(root, instruction_path, f"{label}: delivery.instruction_path", _closed=_closed_files is not None))
         if check_projections and authority == "project" and isinstance(instruction_path, str) and not errors:
             pointer = root / instruction_path
             try:
-                content = pointer.read_text(encoding="utf-8")
+                content = _projection_text(pointer, closed=_closed_files, partial=surfaces)
             except OSError:
                 errors.append(f"{label}: dynamic index pointer is missing at {instruction_path}")
             else:
@@ -3491,7 +4004,7 @@ def _validate_delivery(
     elif mode in {"static", "workflow"}:
         if host not in {"codex", "claude"}:
             errors.append(f"{label}: {mode} delivery requires a codex or claude host")
-        errors.extend(_validate_relative_path(root, path_value, f"{label}: delivery.path"))
+        errors.extend(_validate_relative_path(root, path_value, f"{label}: delivery.path", _closed=_closed_files is not None))
         if instruction_path is not None or enforcement_target is not None:
             errors.append(f"{label}: {mode} delivery has incompatible fields")
         if isinstance(path_value, str):
@@ -3509,7 +4022,7 @@ def _validate_delivery(
             projection = root / path_value
             if check_projections and status == "active":
                 try:
-                    content = projection.read_text(encoding="utf-8")
+                    content = _projection_text(projection, closed=_closed_files)
                 except OSError:
                     errors.append(f"{label}: active projection is missing at {path_value}")
                 else:
@@ -3517,15 +4030,19 @@ def _validate_delivery(
                         errors.append(f"{label}: active projection is missing projection marker {marker}")
                     if mode == "workflow" and not _has_skill_frontmatter(content):
                         errors.append(f"{label}: workflow projection lacks valid SKILL.md frontmatter")
-            elif check_projections and projection.exists() and marker in projection.read_text(encoding="utf-8"):
+            elif (check_projections
+                  and (_closed_files.exists(projection) if _closed_files is not None else projection.exists())
+                  and marker in _projection_text(projection, closed=_closed_files)):
                 errors.append(f"{label}: inactive lesson remains projected with marker {marker}")
     elif mode == "automation":
         if any(item is not None for item in (host, path_value, instruction_path)):
             errors.append(f"{label}: automation delivery only accepts enforcement_target")
         errors.extend(
-            _validate_relative_path(root, enforcement_target, f"{label}: delivery.enforcement_target")
+            _validate_relative_path(root, enforcement_target, f"{label}: delivery.enforcement_target", _closed=_closed_files is not None)
         )
-        if check_projections and isinstance(enforcement_target, str) and not (root / enforcement_target).exists():
+        if (check_projections and isinstance(enforcement_target, str)
+                and not (_closed_files.exists(root / enforcement_target) if _closed_files is not None
+                         else (root / enforcement_target).exists())):
             errors.append(f"{label}: automation target is missing at {enforcement_target}")
     elif mode == "none":
         if any(item is not None for item in (host, path_value, instruction_path, enforcement_target)):
@@ -3535,6 +4052,8 @@ def _validate_delivery(
 
 def _validate_current_lesson_record(
     record: dict[str, Any], path: Path, root: Path, *, check_projections: bool = True,
+    surfaces: dict[Path, bytes] | None = None,
+    _closed_files: _ClosedSnapshotFiles | None = None,
 ) -> list[str]:
     label = str(path)
     errors = _require_fields(
@@ -3575,12 +4094,12 @@ def _validate_current_lesson_record(
         errors.append(f"{label}: current lesson schema requires delivery")
     if record.get("record_type") != "lesson":
         errors.append(f"{label}: record_type must be 'lesson'")
-    if record.get("kind") not in LESSON_KINDS:
+    if not isinstance(record.get("kind"), str) or record.get("kind") not in LESSON_KINDS:
         errors.append(f"{label}: unsupported kind {record.get('kind')!r}")
-    if record.get("status") not in LESSON_STATUSES:
+    if not isinstance(record.get("status"), str) or record.get("status") not in LESSON_STATUSES:
         errors.append(f"{label}: unsupported status {record.get('status')!r}")
     authority = record.get("authority")
-    if authority not in AUTHORITIES:
+    if not isinstance(authority, str) or authority not in AUTHORITIES:
         errors.append(f"{label}: authority must be project or local")
     equivalence_key = record.get("equivalence_key")
     if equivalence_key is not None and (
@@ -3603,7 +4122,8 @@ def _validate_current_lesson_record(
             errors.append(f"{label}: conflicted lessons require conflict_targets")
         if record.get("status") != "conflicted" and conflict_targets:
             errors.append(f"{label}: only conflicted lessons may have conflict_targets")
-    if isinstance(conflict_targets, list) and isinstance(conflict_history, list):
+    if (isinstance(conflict_targets, list) and isinstance(conflict_history, list)
+            and all(isinstance(item, str) for item in conflict_targets + conflict_history)):
         if not set(conflict_targets).issubset(set(conflict_history)):
             errors.append(f"{label}: conflict_history must contain every conflict target")
     for field in ("title", "statement"):
@@ -3614,7 +4134,7 @@ def _validate_current_lesson_record(
         errors.extend(_validate_string_list(record, field, label))
 
     scope = record.get("scope")
-    if not isinstance(scope, dict) or scope.get("type") not in {"repository", "paths", "subsystem"}:
+    if not isinstance(scope, dict) or scope.get("type") not in ("repository", "paths", "subsystem"):
         errors.append(f"{label}: scope.type must be repository, paths, or subsystem")
     elif not isinstance(scope.get("paths"), list) or any(
         not isinstance(item, str) or not item.strip() for item in scope.get("paths", [])
@@ -3630,7 +4150,8 @@ def _validate_current_lesson_record(
         for item in provenance:
             if not isinstance(item, dict) or not isinstance(item.get("evidence_id"), str):
                 errors.append(f"{label}: each provenance item needs an evidence_id")
-            if not isinstance(item, dict) or item.get("signal") not in SIGNALS:
+            if (not isinstance(item, dict) or not isinstance(item.get("signal"), str)
+                    or item.get("signal") not in SIGNALS):
                 errors.append(f"{label}: each provenance item needs a supported signal")
 
     relationships = record.get("relationships")
@@ -3661,7 +4182,7 @@ def _validate_current_lesson_record(
             record.get("id"),
             label,
             str(authority),
-            check_projections=check_projections,
+            check_projections=check_projections, surfaces=surfaces, _closed_files=_closed_files,
         )
     )
     return errors
@@ -3796,15 +4317,16 @@ def render_retrieval_catalog(lessons: list[dict[str, Any]]) -> bytes:
 
 
 def _derived_changes(
-    store: Path, lessons: list[dict[str, Any]], *, authority: str
+    store: Path, lessons: list[dict[str, Any]], *, authority: str,
+    _closed_files: _ClosedSnapshotFiles | None = None,
 ) -> dict[Path, bytes | None]:
     index_path = store / "index.md"
     catalog_path = store / "retrieval.json"
     if not lessons:
         changes: dict[Path, bytes | None] = {}
-        if index_path.exists():
+        if _closed_files.exists(index_path) if _closed_files is not None else index_path.exists():
             changes[index_path] = None
-        if catalog_path.exists():
+        if _closed_files.exists(catalog_path) if _closed_files is not None else catalog_path.exists():
             changes[catalog_path] = None
         return changes
     compatible = [
@@ -3826,16 +4348,35 @@ def rebuild_index(
     root_path = Path(root).resolve()
     store = store_path(root_path, authority=authority, home_dir=home_dir)
     confinement = root_path if authority == "project" else store
-    with writer_lock(root_path, authority=authority):
+    if authority == "local":
+        require_user_store_ready(home_dir=home_dir)
+    with writer_lock(root_path, authority=authority, canonical_target=store if authority == "local" else None):
         recover_transactions(confinement, transaction_store=store)
         lessons, load_errors = _load_records(store, "lessons")
         if load_errors:
             raise ValueError("; ".join(load_errors))
         if not lessons:
             raise ValueError("cannot rebuild index: no lesson records exist")
-        changes = _derived_changes(
-            store, [_public_record(item) for item in lessons], authority=authority
-        )
+        compatible = []
+        errors = []
+        for item in lessons:
+            path = Path(item["_path"])
+            try:
+                record = upgrade_lesson_record(_public_record(item), authority=authority)
+            except ValueError as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+            errors.extend(_validate_current_lesson_record(
+                record, path, root_path, check_projections=False,
+            ))
+            compatible.append(record)
+        if errors:
+            raise ValueError("; ".join(errors))
+        # All canonical inputs pass before either derived output is rendered.
+        changes: dict[Path, bytes | None] = {
+            store / "index.md": render_index(compatible).encode("utf-8"),
+            store / "retrieval.json": render_retrieval_catalog(compatible),
+        }
         apply_file_transaction(
             confinement,
             changes,
@@ -3859,6 +4400,8 @@ def validate_store(
     ] | None = None,
 ) -> list[str]:
     root_path = Path(root).resolve()
+    if authority in {"local", "both"}:
+        require_user_store_ready(home_dir=home_dir)
     if authority == "both":
         return sorted(
             set(
@@ -3873,6 +4416,30 @@ def validate_store(
     if not store.exists():
         return []
 
+    return _validate_store_snapshot(
+        root_path, store=store, authority=authority, home_dir=home_dir,
+        _preloaded=_preloaded,
+    )
+
+
+def _validate_store_snapshot(
+    root: str | os.PathLike[str], *, store: Path, authority: str,
+    home_dir: str | os.PathLike[str] | None = None,
+    _preloaded: Any = None,
+    _derived: dict[Path, bytes | None] | None = None,
+    _surfaces: dict[Path, bytes] | None = None,
+    _closed_files: _ClosedSnapshotFiles | None = None,
+) -> list[str]:
+    """Complete internal graph validator; no readiness IO or writer locking.
+
+    The public validator owns its readiness gate. Import callers supply a full
+    prospective canonical snapshot and derived bytes, never a fabricated marker.
+    Import may supply approved prospective instruction bytes; ordinary validation
+    reads actual files. Projection checking is never disabled by this seam.
+    """
+    if _closed_files is not None and (not isinstance(_closed_files, _ClosedSnapshotFiles) or _preloaded is None):
+        raise ValueError("closed snapshot requires complete preloaded records and files")
+    root_path = Path(root) if _closed_files is not None else Path(root).resolve()
     if _preloaded is None:
         lessons, lesson_load_errors = _load_records(store, "lessons")
         evidence_records, evidence_load_errors = _load_records(store, "evidence")
@@ -3903,7 +4470,7 @@ def validate_store(
                 path,
                 project_root=root_path,
                 home_dir=(
-                    Path(home_dir).expanduser().resolve()
+                    (Path(home_dir) if _closed_files is not None else Path(home_dir).expanduser().resolve())
                     if home_dir is not None
                     else Path.home()
                 ),
@@ -3920,7 +4487,7 @@ def validate_store(
             errors.append(f"{path}: {exc}")
             continue
         normalized["_path"] = item["_path"]
-        errors.extend(_validate_current_lesson_record(normalized, path, root_path))
+        errors.extend(_validate_current_lesson_record(normalized, path, root_path, surfaces=_surfaces, _closed_files=_closed_files))
         normalized_lessons.append(normalized)
     lessons = normalized_lessons
     for item in cases:
@@ -4032,7 +4599,15 @@ def validate_store(
         expected = render_index(lessons)
         index_path = store / "index.md"
         try:
-            actual = index_path.read_text(encoding="utf-8")
+            if _closed_files is not None:
+                actual = _closed_files.read(index_path).decode("utf-8")
+            elif _derived is not None and index_path in _derived:
+                index_bytes = _derived[index_path]
+                if index_bytes is None:
+                    raise FileNotFoundError(index_path)
+                actual = index_bytes.decode("utf-8")
+            else:
+                actual = index_path.read_text(encoding="utf-8")
         except OSError:
             errors.append(f"{index_path}: index.md is missing")
         else:
@@ -4040,9 +4615,16 @@ def validate_store(
                 errors.append(f"{index_path}: index.md is stale; run rebuild-index")
         catalog_path = store / "retrieval.json"
         try:
-            if catalog_path.stat().st_size > MAX_RETRIEVAL_BYTES:
+            if _closed_files is not None:
+                catalog_actual = _closed_files.read(catalog_path)
+            elif _derived is not None and catalog_path in _derived:
+                catalog_actual = _derived[catalog_path]
+            else:
+                if catalog_path.stat().st_size > MAX_RETRIEVAL_BYTES:
+                    raise ValueError("catalog is oversized")
+                catalog_actual = catalog_path.read_bytes()
+            if catalog_actual is None or len(catalog_actual) > MAX_RETRIEVAL_BYTES:
                 raise ValueError("catalog is oversized")
-            catalog_actual = catalog_path.read_bytes()
             catalog_expected = render_retrieval_catalog(
                 [_public_record(item) for item in lessons]
             )
@@ -4051,7 +4633,8 @@ def validate_store(
         else:
             if catalog_actual != catalog_expected:
                 errors.append(f"{catalog_path}: retrieval catalog is stale; run rebuild-index")
-    elif (store / "index.md").exists():
+    elif (_closed_files.exists(store / "index.md") if _closed_files is not None
+          else (store / "index.md").exists()):
         errors.append(f"{store / 'index.md'}: index exists without lesson records")
     return sorted(set(errors))
 
@@ -4061,6 +4644,8 @@ def audit_store(
     home_dir: str | os.PathLike[str] | None = None,
     data_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
+    if authority in {"local", "both"}:
+        require_user_store_ready(home_dir=home_dir)
     if authority == "both":
         reports = {
             item: audit_store(root, authority=item, home_dir=home_dir, data_dir=data_dir)
@@ -4180,10 +4765,20 @@ def retrospective_context(
     if not 1 <= limit <= 20:
         raise ValueError("limit must be between 1 and 20")
     audit = audit_store(root, authority="both", home_dir=home_dir)
-    issues = sorted(set(
+    issue_set = set(
         audit["load_errors"] + audit["validation_errors"]
         + audit["hook_error_load_errors"]
-    ))
+    )
+    store = user_store_path(home_dir=home_dir)
+    writable_directories = [store, *(store / name for name in USER_STORE_DIRECTORIES
+                                    if (store / name).is_dir())]
+    if any(not os.access(path, os.W_OK | os.X_OK) for path in writable_directories):
+        issue_set.add(
+            "The shared user store is initialized and this session lacks write access. "
+            "Ask the user to grant write access to ~/.agents/learning/user in the host's "
+            "active permissions, then rerun retrospective-context."
+        )
+    issues = sorted(issue_set)
     matches = (
         [] if issues else search_lessons(root, query, authority="both", home_dir=home_dir)
     )
@@ -4312,6 +4907,7 @@ def mine_history(
 ) -> tuple[dict[str, Any], int]:
     if host != "codex":
         raise ValueError("only the Codex history scanner is currently supported")
+    require_user_store_ready(home_dir=home_dir)
     history = _load_history_module()
     scan = history.CodexSessionScanner().scan(
         root, home_dir=home_dir, since=since, session_id=session_id
@@ -4348,6 +4944,14 @@ def mine_history(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    initialize = subparsers.add_parser(
+        "init-user-store", help="Explicitly prepare a known-empty private shared user store; never migrate legacy records",
+    )
+    initialize.add_argument("--root", required=True, help="Explicit operational project root")
+    initialize.add_argument("--home-dir", help="User home containing .agents/learning/user")
+    initialize.add_argument("--recover-empty-initialization", action="store_true",
+                            help="Resume only a complete pending readiness marker after a fresh all-partition empty preflight")
 
     search = subparsers.add_parser("search", help="Rank stored lessons for a query")
     search.add_argument("query", nargs="+", help="Search terms")
@@ -4398,7 +5002,7 @@ def _build_parser() -> argparse.ArgumentParser:
     update.add_argument("lesson_id")
     update.add_argument("patch", help="Typed lesson_patch JSON file, or - for stdin")
     update.add_argument("--origin", choices=sorted(MANIFEST_ORIGINS), default="current_session")
-    update.add_argument("--expected-store-revision", help="Required for maintenance; obtain from reflection-context")
+    update.add_argument("--expected-store-revision", help="JSON v1 guard object required for maintenance; obtain from reflection-context")
     for command in (read, submit, update, create):
         command.add_argument("--root", help="Project root (defaults to Git root or CWD)")
         command.add_argument("--authority", choices=("project", "local"), default="project")
@@ -4467,6 +5071,9 @@ def _build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("--root", help="Project root (defaults to Git root or CWD)")
     manifest.add_argument("--authority", choices=("project", "local"), default="project")
     manifest.add_argument("--home-dir")
+    manifest.add_argument(
+        "--source-root", help="Assert current source-session cwd for local evidence reinterpretation (not invocation root)"
+    )
 
     mine = subparsers.add_parser("mine-history", help="Dry-run recovery mining over Codex history")
     mine.add_argument("--host", choices=("codex",), default="codex")
@@ -4521,6 +5128,21 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, separators=(",", ":")))
         return 0
     root = resolve_project_root(args.root)
+    if getattr(args, "authority", None) in {"local", "both"}:
+        try:
+            require_user_store_ready(home_dir=args.home_dir)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "init-user-store":
+        try:
+            result = init_user_store(root, home_dir=args.home_dir,
+                                     recover_empty_initialization=args.recover_empty_initialization)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.command in {"read", "submit-evidence", "update-lesson", "create-lesson"}:
         try:
             shared = {"authority": args.authority, "home_dir": args.home_dir}
@@ -4538,15 +5160,22 @@ def main(argv: list[str] | None = None) -> int:
                                          evidence=_read_json_input(args.evidence) if args.evidence is not None else None,
                                          evidence_id=args.evidence_id, **shared)
             else:
+                try:
+                    guard = json.loads(args.expected_store_revision) if args.expected_store_revision is not None else None
+                except json.JSONDecodeError as exc:
+                    raise ValueError("revision guard must be a JSON v1 object; re-review and reprepare") from exc
+                if args.expected_store_revision is not None:
+                    _extensions().validate_revision_guard(guard)
                 result = update_lesson(root, args.lesson_id, _read_json_input(args.patch), origin=args.origin,
-                                       expected_store_revision=args.expected_store_revision, **shared)
+                                       **({"expected_store_revision": guard} if args.expected_store_revision is not None else {}),
+                                       **shared)
         except (OSError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.command in {"configure", "draft-context", "save-draft", "pending-drafts", "read-draft", "review-draft", "accept-draft",
-                        "recover-acceptance", "cancel-acceptance", "activity", "reflection-context"}:
+                        "recover-acceptance", "cancel-acceptance", "activity", "reflection-context", "retrieval-diagnostics"}:
         try:
             result = _extensions().dispatch(_extension_engine(), args, root)
         except Exception as exc:
@@ -4700,7 +5329,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             manifest_value = _read_json_input(args.manifest)
             result = apply_manifest(
-                root, manifest_value, authority=args.authority, home_dir=args.home_dir
+                root, manifest_value, authority=args.authority, home_dir=args.home_dir,
+                source_root=args.source_root,
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)

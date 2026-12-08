@@ -58,7 +58,8 @@ def home_path(home):
 
 
 def staging(e, root, home=None):
-    return e.store_path(root, authority="local", home_dir=home) / "staging"
+    # Operational state remains project-private regardless of canonical routing.
+    return home_path(home) / ".agents" / "learning" / "projects" / e.project_key(root) / "staging"
 
 
 def read_json(path, *, limit=MAX_ACTIVITY_BYTES):
@@ -112,7 +113,7 @@ def configuration(e, root, home=None):
         issues.append({"path": str(paths[-1]), "error": "drafting_enabled must be boolean"})
     values["drafting_enabled"] = consent
     sources["drafting_enabled"] = str(paths[-1]) if consent else "disabled"
-    for key in ("retrieval_enabled", "activity_audit_enabled"):
+    for key in ("retrieval_enabled", "activity_audit_enabled", "retrieval_diagnostics_enabled"):
         if not isinstance(values[key], bool):
             issues.append({"path": sources[key], "error": f"{key} must be boolean"})
             values[key] = e.DEFAULT_CONFIG[key]
@@ -155,11 +156,11 @@ def exclude_private(root):
         raise ValueError("personal project configuration is not excluded from Git")
 
 
-def configure(e, root, *, home=None, scope="project", drafting=None, audit=None):
+def configure(e, root, *, home=None, scope="project", drafting=None, audit=None, diagnostics=None):
     root, home = Path(root).resolve(), home_path(home)
     if scope == "user" and drafting is not None:
         raise ValueError("drafting consent requires individual project configuration")
-    if drafting is None and audit is None:
+    if drafting is None and audit is None and diagnostics is None:
         return configuration(e, root, home)
     path = (home / ".agents/session-learning/config.json" if scope == "user"
             else e.store_path(root) / "config.local.json")
@@ -177,6 +178,8 @@ def configure(e, root, *, home=None, scope="project", drafting=None, audit=None)
             value["drafting_enabled"] = drafting
         if audit is not None:
             value["activity_audit_enabled"] = audit
+        if diagnostics is not None:
+            value["retrieval_diagnostics_enabled"] = diagnostics
         e._atomic_write_bytes(path, e._json_bytes(value))
     report = configuration(e, root, home)
     report["changed_file"] = str(path)
@@ -187,6 +190,171 @@ def data_path(e, root, home=None, data_dir=None):
     # Explicit host data directory wins. CLI uses host environment when present.
     selected = data_dir or os.environ.get("PLUGIN_DATA") or os.environ.get("CLAUDE_PLUGIN_DATA")
     return Path(selected).expanduser().resolve() if selected else staging(e, root, home) / "activity"
+
+
+# Two fixed-size files per project, not a file per event/session/day. Inspection
+# reads bounded tails; collection never retains input text or hashes of queries.
+MAX_DIAGNOSTIC_FILE_BYTES = 1_000_000
+MAX_DIAGNOSTIC_EVENT_BYTES = 8192
+MAX_DIAGNOSTIC_TAIL_BYTES = 262144
+MAX_DIAGNOSTIC_DECISIONS = 20
+DIAGNOSTIC_RETENTION_DAYS = 30
+DIAGNOSTIC_REASONS = {"emitted", "cooldown", "static_visible", "equivalence", "threshold", "budget"}
+CATALOG_SOURCE_FIELDS = {
+    "source": {"catalog", "canonical_fallback", "none", "unknown"},
+    "catalog_status": {"loaded", "missing", "invalid", "transaction_blocked", "unavailable", "unknown"},
+    "fallback_status": {"loaded", "not_attempted", "transaction_blocked", "failed", "unknown"},
+}
+
+
+def unknown_catalog_sources():
+    return {authority: {key: "unknown" for key in CATALOG_SOURCE_FIELDS}
+            for authority in ("project", "local")}
+
+
+def valid_catalog_sources(value):
+    return (isinstance(value, dict) and set(value) == {"project", "local"}
+            and all(isinstance(item, dict) and set(item) == set(CATALOG_SOURCE_FIELDS)
+                    and all(isinstance(item[key], str) and item[key] in allowed
+                            for key, allowed in CATALOG_SOURCE_FIELDS.items())
+                    for item in value.values()))
+
+
+def record_retrieval_diagnostics(e, root, *, home, data_dir, host, event, mode, config, active, decisions,
+                                 catalog_sources=None):
+    """Best-effort metadata only; callers also isolate this from hook errors."""
+    try:
+        counts = Counter(item["reason"] for item in decisions)
+        # Preserve emitted identities before suppressed detail when catalogs grow.
+        ordered = sorted(decisions, key=lambda item: (item["reason"] != "emitted", item["reason"] == "threshold", -item["score"]))
+        details = [{"identity": item["identity"], "reason": item["reason"], "score": item["score"]}
+                   for item in ordered if safe_lessons(e, {item["identity"]: 1})][:MAX_DIAGNOSTIC_DECISIONS]
+        settings = {key: config[key] for key in ("retrieval_enabled", "cooldown_user_prompts",
+                    "max_lessons_per_event", "max_context_characters")}
+        settings["score_threshold"] = 25
+        catalog_sources = unknown_catalog_sources() if catalog_sources is None else catalog_sources
+        if not valid_catalog_sources(catalog_sources):
+            return
+        value = {"schema_version": 2, "algorithm_version": 1, "skill_version": e.SKILL_VERSION,
+                 "catalog_sources": catalog_sources,
+                 "created_at": now(), "host": host, "event": event, "selection_mode": mode,
+                 "configuration": settings, "configuration_fingerprint": fingerprint(settings),
+                 "catalog_fingerprint": fingerprint(active), "catalog_entries": len(active),
+                 "counts": dict(sorted(counts.items())), "decisions": details,
+                 "decisions_omitted": len(decisions) - len(details)}
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode() + b"\n"
+        if len(raw) > MAX_DIAGNOSTIC_EVENT_BYTES:
+            return
+        data = data_path(e, root, home, data_dir)
+        path = data / f"retrieval-{e.project_key(root)}.jsonl"
+        previous = path.with_name(path.stem + "-previous.jsonl")
+        cutoff = datetime.now(timezone.utc).timestamp() - DIAGNOSTIC_RETENTION_DAYS * 86400
+        with e._state_lock(path, timeout_seconds=0.05):
+            for candidate in (path, previous):
+                if not candidate.exists():
+                    continue
+                expired = candidate.stat().st_mtime < cutoff
+                if not expired and candidate.stat().st_size <= MAX_DIAGNOSTIC_FILE_BYTES:
+                    try:
+                        with candidate.open("rb") as stream:
+                            first = json.loads(stream.readline(MAX_DIAGNOSTIC_EVENT_BYTES + 1))
+                        expired = datetime.fromisoformat(first["created_at"]).timestamp() < cutoff
+                    except (ValueError, TypeError, KeyError):
+                        expired = True
+                if expired or candidate.stat().st_size > MAX_DIAGNOSTIC_FILE_BYTES:
+                    candidate.unlink()
+            if path.exists() and path.stat().st_size + len(raw) > MAX_DIAGNOSTIC_FILE_BYTES:
+                os.chmod(path, 0o600)
+                os.replace(path, previous)
+            descriptor = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            try:
+                os.chmod(path, 0o600)
+                os.write(descriptor, raw)
+            finally:
+                os.close(descriptor)
+    except Exception:
+        pass  # No hook-error recursion or context changes for measurement failures.
+
+
+def retrieval_diagnostics(e, root, *, home=None, data_dir=None, limit=20):
+    """Read-only inspection of recent bounded tails, never replay against today's catalog."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= 100:
+        raise ValueError("diagnostic event limit must be 0..100")
+    data = data_path(e, root, home, data_dir)
+    path = data / f"retrieval-{e.project_key(root)}.jsonl"
+    cutoff = datetime.now(timezone.utc) - timedelta(days=DIAGNOSTIC_RETENTION_DAYS)
+    events, counts = [], Counter()
+    bytes_read, invalid, tail_truncated = 0, 0, False
+    for candidate in (path.with_name(path.stem + "-previous.jsonl"), path):
+        try:
+            with candidate.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                if os.fstat(stream.fileno()).st_mtime < cutoff.timestamp():
+                    continue
+                start = max(0, size - MAX_DIAGNOSTIC_TAIL_BYTES)
+                stream.seek(start)
+                raw = stream.read(MAX_DIAGNOSTIC_TAIL_BYTES)
+            bytes_read += len(raw)
+            tail_truncated |= start > 0
+            lines = raw.splitlines()
+            if start:
+                lines = lines[1:]  # The first line might be incomplete.
+            for line in lines:
+                try:
+                    if len(line) > MAX_DIAGNOSTIC_EVENT_BYTES:
+                        raise ValueError("oversized event")
+                    value = json.loads(line)
+                    # Only our bounded schema is returned. Unknown/corrupt records
+                    # are coverage gaps, not data to echo into reflection context.
+                    schema = value.get("schema_version")
+                    if type(schema) is not int or schema not in (1, 2):
+                        raise ValueError("invalid event schema")
+                    extra_fields = {"catalog_sources"} if schema == 2 else set()
+                    if (set(value) != {"schema_version", "algorithm_version", "skill_version", "created_at", "host", "event",
+                            "selection_mode", "configuration", "configuration_fingerprint", "catalog_fingerprint", "catalog_entries",
+                            "counts", "decisions", "decisions_omitted"} | extra_fields
+                        or (schema == 2 and not valid_catalog_sources(value["catalog_sources"]))
+                        or value["algorithm_version"] != 1
+                        or not e.SKILL_VERSION_PATTERN.fullmatch(value["skill_version"])
+                        or value["host"] not in {"codex", "claude"}
+                        or value["event"] not in {"UserPromptSubmit", "PreToolUse", "SessionStart"}
+                        or value["selection_mode"] not in {"scored", "replay"}
+                        or not all(re.fullmatch(r"[a-f0-9]{64}", value[key]) for key in ("catalog_fingerprint", "configuration_fingerprint"))
+                        or set(value["configuration"]) != {"retrieval_enabled", "cooldown_user_prompts", "max_lessons_per_event", "max_context_characters", "score_threshold"}
+                        or any(not isinstance(v, (int, bool)) or v < 0 for v in value["configuration"].values())
+                        or any(k not in DIAGNOSTIC_REASONS or type(v) is not int or v < 0 for k, v in value["counts"].items())
+                        or len(value["decisions"]) > MAX_DIAGNOSTIC_DECISIONS
+                        or any(set(v) != {"identity", "reason", "score"} or not safe_lessons(e, {v["identity"]: 1})
+                               or v["reason"] not in DIAGNOSTIC_REASONS or type(v["score"]) is not int or v["score"] < 0 for v in value["decisions"])
+                        or any(type(value[key]) is not int or value[key] < 0 for key in ("catalog_entries", "decisions_omitted"))
+                        or sum(value["counts"].values()) != len(value["decisions"]) + value["decisions_omitted"]):
+                        raise ValueError("invalid event")
+                    stamp = datetime.fromisoformat(value["created_at"])
+                    if stamp < cutoff or stamp > datetime.now(timezone.utc):
+                        continue
+                    if schema == 1:
+                        value["catalog_sources"] = unknown_catalog_sources()
+                    events.append(value)
+                    counts.update(value["counts"])
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    invalid += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            invalid += 1
+    events.sort(key=lambda value: value["created_at"], reverse=True)
+    report = {"observed_events": len(events), "decision_counts": dict(sorted(counts.items())),
+              "catalog_source_counts": {authority: dict(sorted(Counter(
+                  value["catalog_sources"][authority]["source"] for value in events).items()))
+                  for authority in ("project", "local")},
+              "decisions_omitted": sum(value["decisions_omitted"] for value in events),
+              "retention_days": DIAGNOSTIC_RETENTION_DAYS, "bytes_read": bytes_read,
+              "tail_truncated": tail_truncated, "invalid_records_or_files": invalid,
+              "event_details_omitted": max(0, len(events) - limit),
+              "coverage": "historical engine decisions and source selection in retained tails, not current health or freshness, not current-catalog replay; missing hosts, failed writes, receipt, application, and effectiveness are unknown"}
+    if limit:
+        report["events"] = events[:limit]
+    return report
 
 
 def activity_file(e, root, data, date=None):
@@ -298,8 +466,12 @@ def flush_hook(e, root, home, data_dir, state):
 
 def _sanitize(e, value, root, home):
     if isinstance(value, str):
-        value = value.replace(str(Path(root).resolve()), "<project>").replace(str(home_path(home)), "<home>")
-        if len(value) > e.MAX_RECOVERY_TEXT_CHARS or e._recovery_privacy_error(value, project_root=Path(root), home_dir=home_path(home)):
+        # None means pure stored-content validation, never an inferred checkout.
+        if root is not None:
+            value = value.replace(str(Path(root).resolve()), "<project>").replace(str(home_path(home)), "<home>")
+        if len(value) > e.MAX_RECOVERY_TEXT_CHARS or e._recovery_privacy_error(
+                value, project_root=Path(root) if root is not None else None,
+                home_dir=home_path(home) if root is not None else None):
             raise ValueError("draft text must be bounded, normalized, and redacted")
         return value
     if isinstance(value, list):
@@ -338,7 +510,9 @@ def normalize_draft(e, root, value, home):
     if not isinstance(scope, dict) or set(scope) != {"type", "paths"} or scope["type"] not in {"repository", "paths", "subsystem"} or not isinstance(scope["paths"], list):
         raise ValueError("invalid proposed scope")
     for path in scope["paths"]:
-        if not isinstance(path, str) or e._validate_relative_path(Path(root), path, "scope"):
+        if (not isinstance(path, str) or not path.strip() or Path(path).is_absolute()
+                or ".." in Path(path).parts
+                or (root is not None and e._validate_relative_path(Path(root), path, "scope"))):
             raise ValueError("scope paths must stay within the project")
     for field in ("triggers", "safe_path", "exceptions"):
         items = proposed[field]
@@ -356,36 +530,123 @@ def normalize_draft(e, root, value, home):
     return result
 
 
-def drafts(e, root, home=None, *, draft_id=None):
+def validate_draft_record(e, value, identity):
+    """Complete stored-draft contract without checkout, privacy-root or receipt IO.
+
+    Legacy partition hashes cannot identify their original checkout. Validate
+    lexical scope and generic redaction here; readers additionally apply their
+    known checkout's path/privacy constraints and acceptance receipt boundary.
+    """
+    try:
+        fields = {"target_authority", "source", "signal", "observation", "proposed_guidance", "verification_gaps"}
+        metadata = {"schema_version", "record_type", "id", "content_fingerprint", "created_at", "updated_at", "disposition", "review_reason", "accepted"}
+        if (not isinstance(value, dict) or set(value) != fields | metadata
+                or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+                or value["record_type"] != "draft" or value["disposition"] not in DISPOSITIONS
+                or not isinstance(identity, str) or not identity.startswith("draft.")
+                or not e.ID_PATTERN.fullmatch(identity) or value["id"] != identity):
+            raise ValueError("invalid draft schema or identity")
+        original = {key: value[key] for key in fields}
+        normalized = normalize_draft(e, None, original, None)
+        if normalized != original or value["content_fingerprint"] != fingerprint({key: item for key, item in original.items() if key != "source"}):
+            raise ValueError("draft content must be normalized with a matching fingerprint")
+        if value["review_reason"] is not None and value["review_reason"] not in REASONS:
+            raise ValueError("invalid draft review reason")
+        accepted = value["accepted"]
+        if value["disposition"] == "accepted":
+            if not isinstance(accepted, dict) or set(accepted) != {"authority", "operation_id", "resulting_ids"} or accepted["authority"] != value["target_authority"]:
+                raise ValueError("invalid draft acceptance metadata")
+            operation = accepted["operation_id"]
+            if not isinstance(operation, str) or len(operation) > 100 or not e.ID_PATTERN.fullmatch(operation):
+                raise ValueError("operation_id must be a bounded opaque identifier")
+            if not isinstance(accepted["resulting_ids"], list) or any(not isinstance(item, str) or not e.ID_PATTERN.fullmatch(item) for item in accepted["resulting_ids"]):
+                raise ValueError("invalid accepted canonical IDs")
+        elif accepted is not None:
+            raise ValueError("reviewable/dismissed drafts cannot contain acceptance metadata")
+        for key in ("created_at", "updated_at"):
+            if not isinstance(value[key], str) or datetime.fromisoformat(value[key]).tzinfo is None:
+                raise ValueError("draft timestamps require timezone information")
+    except (TypeError, KeyError) as exc:
+        raise ValueError("invalid draft field type or structure") from exc
+
+
+_HISTORY = None
+
+
+def _history_module():
+    # Engine loads X by filename without sys.path/sys.modules registration.
+    # H has only stdlib dependencies and decorator-independent immutable data.
+    global _HISTORY
+    if _HISTORY is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('session_learning_effective_history',
+            Path(__file__).with_name('session_learning_effective_history.py'))
+        if spec is None or spec.loader is None:
+            raise ValueError('qualified history reader unavailable')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _HISTORY = module
+    return _HISTORY
+
+
+def effective_history(e, root, *, home=None, draft_id=None, operation_id=None):
+    result = _history_module().lookup_effective_history(home_path(home),
+        {'partition': e.project_key(root), 'origin_root': str(Path(root).resolve())},
+        draft_id=draft_id, operation_id=operation_id)
+    if result['outcome'] != 'present':
+        return result
+    entry = result['entry']
+    return {'outcome': 'present', 'historical_status': entry['historical_status'],
+            'effective_terminal': True, 'family': entry['family'],
+            'association': entry['association'], 'verification': entry['verification'],
+            'reviewed_disposition': entry['reviewed_outcomes']['disposition'],
+            'bookkeeping': result['bookkeeping']}
+
+
+def _history_gate(e, root, *, home=None, draft_id=None, operation_id=None, automatic=False):
+    history = effective_history(e, root, home=home, draft_id=draft_id, operation_id=operation_id)
+    if history['outcome'] == 'invalid-present-history':
+        raise ValueError('qualified historical association requires reviewed maintenance')
+    if automatic and history['outcome'] == 'present':
+        raise ValueError('historical terminal work requires explicit reviewed maintenance')
+    return history
+
+
+def _effective_totals(views):
+    histories = [view['effective_history'] for view in views if view['effective_history']['outcome'] == 'present']
+    return {'historical_statuses': dict(Counter(value['historical_status'] for value in histories)),
+            'historical_outcomes': dict(Counter(value['reviewed_disposition'] for value in histories))}
+
+
+def is_effectively_reviewable(view):
+    return (view['record']['disposition'] in REVIEWABLE
+            and view['effective_history']['outcome'] not in {'present', 'invalid-present-history'})
+
+
+def drafts(e, root, home=None, *, draft_id=None, views=False):
     directory = staging(e, root, home) / "drafts"
     result, issues = [], []
     paths = [directory / (draft_id + ".json")] if draft_id is not None else sorted(directory.glob("draft.*.json"))
+    if not paths:
+        issues.extend(_history_module().context_map_issues(home_path(home),
+            {'partition': e.project_key(root), 'origin_root': str(Path(root).resolve())}))
     for path in paths:
         try:
             value = read_json(path, limit=MAX_DRAFT_BYTES)
+            validate_draft_record(e, value, path.stem)
             fields = {"target_authority", "source", "signal", "observation", "proposed_guidance", "verification_gaps"}
-            metadata = {"schema_version", "record_type", "id", "content_fingerprint", "created_at", "updated_at", "disposition", "review_reason", "accepted"}
-            if set(value) != fields | metadata or value.get("schema_version") != 1 or value.get("record_type") != "draft" or value.get("disposition") not in DISPOSITIONS or value.get("id") != path.stem:
-                raise ValueError("invalid draft schema or identity")
             original = {key: value[key] for key in fields}
-            normalized = normalize_draft(e, root, original, home)
-            if normalized != original or value["content_fingerprint"] != fingerprint({key: item for key, item in original.items() if key != "source"}):
+            if normalize_draft(e, root, original, home) != original:
                 raise ValueError("draft content must be normalized with a matching fingerprint")
-            if value["review_reason"] is not None and value["review_reason"] not in REASONS:
-                raise ValueError("invalid draft review reason")
-            accepted = value["accepted"]
-            if value["disposition"] == "accepted":
-                if not isinstance(accepted, dict) or set(accepted) != {"authority", "operation_id", "resulting_ids"} or accepted["authority"] != value["target_authority"]:
-                    raise ValueError("invalid draft acceptance metadata")
+            history = effective_history(e, root, home=home, draft_id=value['id'])
+            if (value["disposition"] == "accepted"
+                    and history['outcome'] not in {'present', 'invalid-present-history'}):
+                accepted = value["accepted"]
                 receipt_path(e, root, accepted["authority"], accepted["operation_id"], home)
-                if not isinstance(accepted["resulting_ids"], list) or any(not isinstance(item, str) or not e.ID_PATTERN.fullmatch(item) for item in accepted["resulting_ids"]):
-                    raise ValueError("invalid accepted canonical IDs")
-            elif accepted is not None:
-                raise ValueError("reviewable/dismissed drafts cannot contain acceptance metadata")
-            for key in ("created_at", "updated_at"):
-                if datetime.fromisoformat(value[key]).tzinfo is None:
-                    raise ValueError("draft timestamps require timezone information")
-            result.append(value)
+            if history['outcome'] == 'invalid-present-history':
+                issues.append({'file': path.name, 'kind': 'effective-history',
+                               'error': 'qualified history requires reviewed maintenance'})
+            result.append({'record': value, 'effective_history': history} if views else value)
         except (OSError, ValueError, KeyError) as exc:
             issues.append({"file": path.name, "error": str(exc)})
     return result, issues
@@ -394,18 +655,33 @@ def drafts(e, root, home=None, *, draft_id=None):
 def draft_overview(e, root, *, home=None):
     """Read-only backlog/recovery counts; staging errors cannot look like an empty queue."""
     with e.writer_lock(root, authority="local"):
-        records, issues = drafts(e, root, home)
-        by_id = {v["id"]: v for v in records}
+        views, issues = drafts(e, root, home, views=True)
+        by_id = {v['record']['id']: v for v in views}
         interrupted = 0
         for path in sorted((staging(e, root, home) / "acceptance").glob("accept.*.json")):
             try:
                 prepared = read_json(path)
-                draft = by_id[prepared["draft_id"]]
+                view = by_id[prepared["draft_id"]]
+                draft = view['record']
+                history = view['effective_history']
+                # Optional annotation loss preserves the existing loose raw
+                # handoff diagnostics; it is not a new normal-protocol fence.
+                if history['outcome'] != 'annotations-unavailable':
+                    history = effective_history(e, root, home=home, draft_id=draft['id'],
+                                                operation_id=prepared['manifest']['operation_id'])
+                if history['outcome'] == 'invalid-present-history':
+                    issues.append({'file': path.name, 'kind': 'effective-history',
+                                   'error': 'qualified history requires reviewed maintenance'})
+                if history['outcome'] in {'present', 'invalid-present-history'}:
+                    continue
                 if (draft.get("accepted") or {}).get("operation_id") != prepared["manifest"]["operation_id"]:
                     interrupted += 1
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 issues.append({"file": path.name, "error": str(exc)})
-        return {"reviewable": sum(v["disposition"] in REVIEWABLE for v in records),
+        return {**_effective_totals(views),
+                "draft_dispositions": dict(Counter(v['record']['disposition'] for v in views)),
+                "reviewable": sum(is_effectively_reviewable(v) for v in views),
+                "historical_terminal": sum(v['effective_history']['outcome'] == 'present' for v in views),
                 "interrupted_acceptance": interrupted, "issue_total": len(issues),
                 "issues": issues[:6], "issues_truncated": len(issues) > 6}
 
@@ -417,20 +693,22 @@ def read_draft(e, root, draft_id, *, home=None):
     with e.writer_lock(root, authority="local"):
         e._within_root(staging(e, root, home), staging(e, root, home) / "drafts" / (draft_id + ".json"))
         # Reuse the same validation as discovery, restricted to the selected file.
-        records, issues = drafts(e, root, home, draft_id=draft_id)
+        records, issues = drafts(e, root, home, draft_id=draft_id, views=True)
         if issues:
             raise ValueError(issues[0]["error"])
         if not records:
             raise ValueError(f"draft not found: {draft_id}")
-        value = records[0]
-        return {"authority": "local", "id": draft_id, "expected_sha256": e.canonical_record_sha256(value), "record": value}
+        view = records[0]
+        value = view['record']
+        return {"authority": "local", "id": draft_id, "expected_sha256": e.canonical_record_sha256(value),
+                "record": value, "effective_history": view['effective_history']}
 
 
 def pending(e, root, *, home=None, page=1, summary=False):
     if page < 1:
         raise ValueError("page must be positive")
-    records, issues = drafts(e, root, home)
-    reviewable = sorted((v for v in records if v["disposition"] in REVIEWABLE), key=lambda v: (v["created_at"], v["id"]))
+    views, issues = drafts(e, root, home, views=True)
+    reviewable = sorted((v['record'] for v in views if is_effectively_reviewable(v)), key=lambda v: (v["created_at"], v["id"]))
     selected = reviewable[(page - 1) * 20:page * 20]
     items = [{**v, "expected_sha256": e.canonical_record_sha256(v),
               "age_days": max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(v["created_at"])).days)} for v in selected]
@@ -440,7 +718,9 @@ def pending(e, root, *, home=None, page=1, summary=False):
                   "statement": v["proposed_guidance"]["statement"][:240],
                   "statement_truncated": len(v["proposed_guidance"]["statement"]) > 240,
                   "verification_gap_count": len(v["verification_gaps"])} for v in items]
-    return {"total": len(reviewable), "page": page, "page_size": 20,
+    return {**_effective_totals(views), "total": len(reviewable), "page": page, "page_size": 20,
+            "historical_terminal": sum(v['effective_history']['outcome'] == 'present' for v in views),
+            "draft_dispositions": dict(Counter(v['record']['disposition'] for v in views)),
             "next_page": page + 1 if page * 20 < len(reviewable) else None,
             "issues": issues, "items": items}
 
@@ -472,16 +752,24 @@ def save_draft(e, root, value, *, home=None, data_dir=None, draft_id=None, expec
         # save waited for another writer. Never commit using an earlier grant.
         if not e._load_config(Path(root), home_path(home))["drafting_enabled"]:
             return {"saved": False, "reason": "disabled"}
-        existing, issues = drafts(e, root, home)
-        if issues:
+        existing_views, issues = drafts(e, root, home, views=True)
+        existing = [v['record'] for v in existing_views]
+        histories = {v['record']['id']: v['effective_history'] for v in existing_views}
+        if any(issue.get('kind') != 'effective-history' for issue in issues):
             raise ValueError("repair invalid staging records before capture")
+        if identity in histories:
+            _history_gate(e, root, home=home, draft_id=identity)
         old = read_json(path, limit=MAX_DRAFT_BYTES) if path.exists() else None
         duplicate = next((v for v in existing if v["content_fingerprint"] == content_fingerprint), None)
         if duplicate:
             add_activity(e, root, {"draft_deduplicated": 1}, home=home, data_dir=data_dir)
-            return {"saved": False, "reason": "duplicate", "id": duplicate["id"], "disposition": duplicate["disposition"]}
+            history = _history_gate(e, root, home=home, draft_id=duplicate['id'])
+            return {"saved": False, "reason": "historical-duplicate" if history['outcome'] == 'present' else "duplicate",
+                    "id": duplicate["id"], "disposition": duplicate["disposition"], "effective_history": history}
         if old and e.canonical_record_sha256(old) != expected_sha256:
             raise ValueError("stale draft revision")
+        if old:
+            _history_gate(e, root, home=home, draft_id=identity, automatic=True)
         if old and old["disposition"] in REVIEWABLE:
             for operation_path in (directory / "acceptance").glob("accept.*.json"):
                 prepared = read_json(operation_path)
@@ -493,7 +781,7 @@ def save_draft(e, root, value, *, home=None, data_dir=None, draft_id=None, expec
                   "content_fingerprint": content_fingerprint, "created_at": old["created_at"] if old else now(),
                   "updated_at": now(), "disposition": "pending", "review_reason": None, "accepted": None}
         e._atomic_write_bytes(path, e._json_bytes(result))
-        count = sum(v["disposition"] in REVIEWABLE for v in existing) + (0 if old and old["disposition"] in REVIEWABLE else 1)
+        count = sum(is_effectively_reviewable(v) for v in existing_views) + (0 if old and old["disposition"] in REVIEWABLE else 1)
         warning_path = directory / "backlog-warning.json"
         warned = warning_path.exists() and read_json(warning_path).get("warned") is True
         warning = count >= 50 and not warned
@@ -504,6 +792,10 @@ def save_draft(e, root, value, *, home=None, data_dir=None, draft_id=None, expec
             "reviewable": count, "warning": "50 or more drafts await explicit review" if warning else None}
 
 
+def acceptance_operation_id(draft_id, draft_sha256):
+    return "accept." + hashlib.sha256((draft_id + draft_sha256).encode()).hexdigest()[:24]
+
+
 def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None, data_dir=None, accepted=None):
     if disposition not in DISPOSITIONS - {"pending"} or reason not in REASONS:
         raise ValueError("invalid review disposition or reason")
@@ -512,6 +804,9 @@ def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None,
         raise ValueError("invalid draft ID")
     path = e._within_root(directory, directory / "drafts" / (draft_id + ".json"))
     with e.writer_lock(root, authority="local"):
+        history = _history_gate(e, root, home=home, draft_id=draft_id, automatic=disposition != 'accepted')
+        if disposition == 'accepted' and history['outcome'] == 'present' and history['family'] != 'current-retained-v1':
+            raise ValueError('historical legacy acceptance requires reviewed maintenance')
         value = read_json(path, limit=MAX_DRAFT_BYTES)
         if e.canonical_record_sha256(value) != expected:
             raise ValueError("stale draft review")
@@ -526,7 +821,7 @@ def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None,
             raise ValueError("accepted disposition requires a confirmed canonical operation receipt")
         if disposition == "accepted":
             receipt = read_receipt(e, receipt_path(e, root, accepted["authority"], accepted["operation_id"], home))
-            operation = "accept." + hashlib.sha256((draft_id + expected).encode()).hexdigest()[:24]
+            operation = acceptance_operation_id(draft_id, expected)
             if accepted["operation_id"] != operation:
                 raise ValueError("acceptance receipt belongs to a different draft revision")
             if receipt["resulting_ids"] != accepted["resulting_ids"] or accepted["authority"] != value["target_authority"]:
@@ -535,8 +830,8 @@ def review_draft(e, root, draft_id, expected, disposition, reason, *, home=None,
         if len(e._json_bytes(value)) > MAX_DRAFT_BYTES:
             raise ValueError("reviewed draft exceeds record size limit")
         e._atomic_write_bytes(path, e._json_bytes(value))
-        records, _ = drafts(e, root, home)
-        if sum(v["disposition"] in REVIEWABLE for v in records) < 50:
+        views, _ = drafts(e, root, home, views=True)
+        if sum(is_effectively_reviewable(v) for v in views) < 50:
             warning = directory / "backlog-warning.json"
             if warning.exists() and read_json(warning).get("warned"):
                 e._atomic_write_bytes(warning, e._json_bytes({"warned": False}))
@@ -552,13 +847,16 @@ def accept_draft(e, root, draft_id, expected, manifest, *, home=None, data_dir=N
         raise ValueError("invalid draft ID")
     path = e._within_root(directory, directory / "drafts" / (draft_id + ".json"))
     with e.writer_lock(root, authority="local"):
+        _history_gate(e, root, home=home, draft_id=draft_id, automatic=True)
         value = read_json(path, limit=MAX_DRAFT_BYTES)
         if e.canonical_record_sha256(value) != expected or value["disposition"] not in REVIEWABLE:
             raise ValueError("stale or terminal draft acceptance")
         if not isinstance(manifest, dict) or manifest.get("origin") != "current_session" or not manifest.get("changes"):
             raise ValueError("draft acceptance requires a nonempty current-session manifest")
-        operation = "accept." + hashlib.sha256((draft_id + expected).encode()).hexdigest()[:24]
-        prepared = {"manifest": {**manifest, "manifest_schema_version": 3, "operation_id": operation},
+        operation = acceptance_operation_id(draft_id, expected)
+        prepared = {"prepared_schema_version": 1, "project_key": e.project_key(root),
+                    "canonical_binding": canonical_binding(e, root, value["target_authority"], home),
+                    "manifest": {**manifest, "manifest_schema_version": 3, "operation_id": operation},
                     "draft_id": draft_id, "draft_sha256": expected, "authority": value["target_authority"], "reason": reason}
         # Never persist a raw projected instruction file in local staging.
         if any("content" in entry or "delete" in entry for entry in manifest["changes"]):
@@ -583,8 +881,8 @@ def validate_handoff(e, root, manifest, home):
     if not isinstance(manifest["changes"], list):
         raise ValueError("handoff changes must be a list")
     revision = manifest.get("expected_store_revision")
-    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)):
-        raise ValueError("invalid handoff revision guard")
+    if "expected_store_revision" in manifest:
+        validate_revision_guard(revision)
     if len(e._json_bytes(manifest)) > 65536:
         raise ValueError("acceptance manifest exceeds staging limit")
     prose_fields = {"title", "statement", "situation", "attempted_behavior", "feedback", "corrected_behavior",
@@ -664,25 +962,72 @@ def validate_handoff(e, root, manifest, home):
         check(entry)
 
 
+def canonical_binding(e, root, authority, home):
+    if authority == "local":
+        e.require_user_store_ready(home_dir=home)
+    return fingerprint({"authority": authority, "canonical": e.normalized_project_root(
+        e.store_path(root, authority=authority, home_dir=home))})
+
+
+def validate_prepared_binding(e, root, prepared, home):
+    fields = {"prepared_schema_version", "canonical_binding", "project_key", "manifest",
+              "draft_id", "draft_sha256", "authority", "reason"}
+    error = "legacy or changed prepared handoff; re-review and reprepare; legacy receipt links require U01-d"
+    if not isinstance(prepared, dict) or set(prepared) != fields:
+        raise ValueError(error)
+    authority = prepared["authority"]
+    if (type(prepared["prepared_schema_version"]) is not int or prepared["prepared_schema_version"] != 1
+            or not isinstance(authority, str) or authority not in e.AUTHORITIES
+            or prepared["project_key"] != e.project_key(root)
+            or not isinstance(prepared["draft_id"], str)
+            or not re.fullmatch(r"draft\.[a-z0-9._-]{1,94}", prepared["draft_id"])
+            or not isinstance(prepared["draft_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", prepared["draft_sha256"])
+            or prepared["reason"] not in ("useful_new", "useful_refinement", "confirmation")
+            or not isinstance(prepared["manifest"], dict)
+            or prepared["manifest"].get("operation_id") != acceptance_operation_id(
+                prepared["draft_id"], prepared["draft_sha256"])
+            or prepared["canonical_binding"] != canonical_binding(e, root, authority, home)):
+        raise ValueError(error)
+
+
 def complete_acceptance(e, root, prepared, *, home=None, data_dir=None):
-    operation = prepared["manifest"]["operation_id"]
+    if not isinstance(prepared, dict):
+        raise ValueError("invalid prepared handoff; re-review and reprepare")
+    e._validate_manifest_guard_protocol(prepared.get("manifest"))
+    validate_prepared_binding(e, root, prepared, home)
+    _history_gate(e, root, home=home, draft_id=prepared['draft_id'], operation_id=prepared['manifest']['operation_id'])
+    validate_handoff(e, root, prepared["manifest"], home)
+    operation = prepared["manifest"].get("operation_id")
     receipt_path(e, root, prepared["authority"], operation, home)
     directory = staging(e, root, home) / "acceptance"
     with e.writer_lock(directory, authority="local"):
-        if not (directory / (operation + ".json")).exists():
+        path = directory / (operation + ".json")
+        if not path.exists():
             raise ValueError("prepared acceptance was canceled")
+        if read_json(path) != prepared:
+            raise ValueError("prepared handoff changed; inspect and re-review before publication")
         return _complete_acceptance(e, root, prepared, home=home, data_dir=data_dir)
 
 
 def cancel_acceptance(e, root, operation, *, home=None, data_dir=None):
     directory = staging(e, root, home) / "acceptance"
+    if not isinstance(operation, str) or not _history_module().OPERATION.fullmatch(operation):
+        raise ValueError("invalid acceptance operation identity")
+    _history_gate(e, root, home=home, operation_id=operation, automatic=True)
     receipt_path(e, root, "project", operation, home)
-    with e.writer_lock(directory, authority="local"), e.writer_lock(root, authority="local"):
+    with e.writer_lock(directory, authority="local"):
         path = directory / (operation + ".json")
         prepared = read_json(path)
-        if receipt_path(e, root, prepared["authority"], operation, home).exists():
-            raise ValueError("canonical acceptance already committed; recover instead")
-        path.unlink()
+        validate_prepared_binding(e, root, prepared, home)
+        if operation != prepared["manifest"]["operation_id"]:
+            raise ValueError("prepared handoff filename does not match operation identity")
+        authority = prepared["authority"]
+        target = e.store_path(root, authority=authority, home_dir=home) if authority == "local" else None
+        with e.writer_lock(root, authority=authority, canonical_target=target):
+            if receipt_path(e, root, authority, operation, home).exists():
+                raise ValueError("canonical acceptance already committed; recover instead")
+            path.unlink()
     return {"operation_id": operation, "canceled": True, "draft_id": prepared["draft_id"]}
 
 
@@ -716,10 +1061,18 @@ def recover_acceptance(e, root, *, home=None, data_dir=None):
     for path in sorted((staging(e, root, home) / "acceptance").glob("accept.*.json")):
         try:
             prepared = read_json(path)
+            e._validate_manifest_guard_protocol(prepared.get("manifest"))
+            validate_prepared_binding(e, root, prepared, home)
+            if path.stem != prepared["manifest"]["operation_id"]:
+                raise ValueError("prepared handoff filename does not match operation identity")
+            history = _history_gate(e, root, home=home, draft_id=prepared['draft_id'],
+                                    operation_id=prepared['manifest']['operation_id'])
             draft = read_json(staging(e, root, home) / "drafts" / (prepared["draft_id"] + ".json"))
             if draft.get("accepted", {}) and draft["accepted"].get("operation_id") == prepared["manifest"]["operation_id"]:
                 continue
-            outcomes.append(complete_acceptance(e, root, prepared, home=home, data_dir=data_dir))
+            outcome = complete_acceptance(e, root, prepared, home=home, data_dir=data_dir)
+            outcome['effective_history'] = history
+            outcomes.append(outcome)
         except (OSError, ValueError, KeyError) as exc:
             outcomes.append({"operation": path.stem, "deferred": True, "error": str(exc)})
     return {"operations": outcomes}
@@ -751,6 +1104,8 @@ def read_receipt(e, path):
 
 
 def receipt_errors(e, root, authority, home=None):
+    if authority == "local":
+        e.require_user_store_ready(home_dir=home)
     errors = []
     for path in sorted((e.store_path(root, authority=authority, home_dir=home) / "receipts").glob("*.json")):
         try:
@@ -760,12 +1115,35 @@ def receipt_errors(e, root, authority, home=None):
     return errors
 
 
-def store_revision(e, root, authority, home=None):
-    root = Path(root).resolve()
+def validate_revision_guard(value):
+    """Guard protocol v1 is independent of manifest and canonical record schemas."""
+    fields = {"version", "canonical_sha256", "context_sha256", "context_id"}
+    if (not isinstance(value, dict) or set(value) != fields
+            or type(value.get("version")) is not int or value["version"] != 1
+            or any(not isinstance(value.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", value[key])
+                   for key in fields - {"version"})):
+        raise ValueError("unsupported or malformed revision guard; re-review and reprepare the operation")
+    return value
+
+
+def canonical_revision(e, root, authority, home=None):
+    """Hash canonical record bytes only; no invoking root or project surfaces."""
+    if authority == "local":
+        e.require_user_store_ready(home_dir=home)
     store = e.store_path(root, authority=authority, home_dir=home)
-    paths = [path for directory in ("lessons", "evidence", "cases") for path in sorted((store / directory).glob("*.json"))]
-    # Personal guidance also depends on applicable project instructions, even
-    # though local authority can never project into those files.
+    paths = [path for directory in ("lessons", "evidence", "cases")
+             for path in sorted((store / directory).glob("*.json"))]
+    return e.canonical_record_sha256([
+        (path.relative_to(store).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+        for path in paths])
+
+
+def store_revision(e, root, authority, home=None):
+    """Return the v1 canonical + project review-context guard, never a bare hash."""
+    root = Path(root).resolve()
+    canonical = canonical_revision(e, root, authority, home)
+    # Personal review also binds applicable project instructions, although local
+    # authority cannot project into them. Identity prevents cross-project reuse.
     surfaces = {root / "AGENTS.md", root / "CLAUDE.md"}
     lessons, _ = e._load_records(e.store_path(root), "lessons")
     for lesson in lessons:
@@ -779,11 +1157,11 @@ def store_revision(e, root, authority, home=None):
                     surfaces.add(e._within_root(root, root / location))
                 except (OSError, ValueError):
                     pass  # Structural audit reports unsafe projection metadata.
-    values = [("canonical:" + path.relative_to(store).as_posix(),
-               hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None) for path in paths]
-    values.extend(("surface:" + path.relative_to(root).as_posix(),
-                   hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None) for path in sorted(surfaces))
-    return e.canonical_record_sha256(values)
+    context_id = hashlib.sha256(e.normalized_project_root(root).encode("utf-8")).hexdigest()
+    values = [("surface:" + path.relative_to(root).as_posix(),
+               hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None) for path in sorted(surfaces)]
+    return {"version": 1, "canonical_sha256": canonical, "context_id": context_id,
+            "context_sha256": e.canonical_record_sha256({"context_id": context_id, "surfaces": values})}
 
 
 def reflection_context(e, root, *, home=None, authority="both", page=1, limit=20, query="", expected=None):
@@ -794,9 +1172,14 @@ def reflection_context(e, root, *, home=None, authority="both", page=1, limit=20
         raise ValueError("invalid reflection authority")
     if page > 1 and expected is None:
         raise ValueError("subsequent reflection pages require the original revisions")
+    if expected is not None:
+        if not isinstance(expected, dict) or set(expected) != set(authorities):
+            raise ValueError("malformed reflection revision guards; re-review the requested authorities")
+        for guard in expected.values():
+            validate_revision_guard(guard)
     revisions = {name: store_revision(e, root, name, home) for name in authorities}
     if expected is not None and expected != revisions:
-        raise ValueError("reflection coverage invalidated: canonical revision changed")
+        raise ValueError("reflection coverage invalidated: canonical revision or project context changed")
     health = e.audit_store(root, authority=authority, home_dir=home)
     errors = health["load_errors"] + health["validation_errors"]
     health = {"can_author": not errors, "error_count": len(errors), "errors": errors[:20],
@@ -874,24 +1257,27 @@ def activity(e, root, *, home=None, data_dir=None, lesson_page=1):
                 live += 1
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 issues.append({"file": path.name, "error": str(exc)})
-    records, draft_issues = drafts(e, root, home)
+    views, draft_issues = drafts(e, root, home, views=True)
+    records = [v['record'] for v in views]
     detail = sorted(lessons.items(), key=lambda item: (-item[1], item[0]))
-    reviewable = sorted((v for v in records if v["disposition"] in REVIEWABLE), key=lambda v: v["created_at"])
-    return {"counts": dict(sorted(counts.items())), "lesson_emissions": dict(detail[(lesson_page - 1) * 20:lesson_page * 20]),
+    reviewable = sorted((v['record'] for v in views if is_effectively_reviewable(v)), key=lambda v: v["created_at"])
+    return {**_effective_totals(views), "counts": dict(sorted(counts.items())), "lesson_emissions": dict(detail[(lesson_page - 1) * 20:lesson_page * 20]),
             "lesson_page": lesson_page, "total_lesson_identities": len(detail),
             "next_lesson_page": lesson_page + 1 if lesson_page * 20 < len(detail) else None,
             "oldest_reviewable": [{"id": v["id"], "created_at": v["created_at"],
                 "age_days": max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(v["created_at"])).days)} for v in reviewable[:5]],
             "draft_dispositions": dict(Counter(v["disposition"] for v in records)),
             "draft_review_reasons": dict(Counter(v["review_reason"] for v in records if v["review_reason"])),
-            "reviewable_drafts": sum(v["disposition"] in REVIEWABLE for v in records),
+            "reviewable_drafts": len(reviewable),
+            "historical_terminal_drafts": sum(v['effective_history']['outcome'] == 'present' for v in views),
             "retention_days": 90, "live_sessions": live, "issues": issues + draft_issues,
+            "retrieval_diagnostics": retrieval_diagnostics(e, root, home=home, data_dir=data_dir, limit=0),
             "coverage": "observed engine emissions only; concurrent live counters are provisional; unobserved hosts, missing sessions, application, and helpfulness are unknown"}
 
 
 def add_parsers(subparsers):
     for name in ("configure", "draft-context", "save-draft", "pending-drafts", "read-draft", "review-draft", "accept-draft",
-                 "recover-acceptance", "cancel-acceptance", "activity", "reflection-context"):
+                 "recover-acceptance", "cancel-acceptance", "activity", "reflection-context", "retrieval-diagnostics"):
         parser = subparsers.add_parser(name)
         parser.add_argument("--root")
         parser.add_argument("--home-dir")
@@ -900,6 +1286,9 @@ def add_parsers(subparsers):
             parser.add_argument("--scope", choices=("project", "user"), default="project")
             parser.add_argument("--drafting", choices=("on", "off"))
             parser.add_argument("--audit", choices=("on", "off"))
+            parser.add_argument("--diagnostics", choices=("on", "off"))
+        if name == "retrieval-diagnostics":
+            parser.add_argument("--limit", type=int, default=20, help="Recent event details, 0..100; 0 gives summary only")
         if name in {"save-draft", "accept-draft"}:
             parser.add_argument("input", help="JSON file or - for standard input")
         if name in {"save-draft", "accept-draft", "review-draft"}:
@@ -925,7 +1314,7 @@ def add_parsers(subparsers):
             parser.add_argument("--query", default="")
             parser.add_argument("--expect-revisions", help="JSON object from the first page")
     return {"configure", "draft-context", "save-draft", "pending-drafts", "read-draft", "review-draft", "accept-draft",
-            "recover-acceptance", "cancel-acceptance", "activity", "reflection-context"}
+            "recover-acceptance", "cancel-acceptance", "activity", "reflection-context", "retrieval-diagnostics"}
 
 
 def dispatch(e, args, root):
@@ -933,7 +1322,10 @@ def dispatch(e, args, root):
     if args.command == "configure":
         return configure(e, root, home=args.home_dir, scope=args.scope,
                          drafting=None if args.drafting is None else args.drafting == "on",
-                         audit=None if args.audit is None else args.audit == "on")
+                         audit=None if args.audit is None else args.audit == "on",
+                         diagnostics=None if args.diagnostics is None else args.diagnostics == "on")
+    if args.command == "retrieval-diagnostics":
+        return retrieval_diagnostics(e, root, limit=args.limit, **shared)
     if args.command == "pending-drafts":
         return pending(e, root, home=args.home_dir, page=args.page, summary=args.summary)
     if args.command == "read-draft":

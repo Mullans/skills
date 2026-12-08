@@ -1522,8 +1522,9 @@ def validate_interpretation_references(
     replacement: Mapping[str, Any],
     *,
     home_dir: str | os.PathLike[str] | None = None,
+    source_root: str | os.PathLike[str] | None = None,
 ) -> None:
-    """Verify reinterpretation roles against one bounded, fully readable source session."""
+    """Revalidate current source identity/context/causality, not historical raw bytes."""
     source = evidence.get("source")
     roles = replacement.get("causal_roles")
     if not isinstance(source, Mapping) or source.get("host") != HISTORY_HOST:
@@ -1533,6 +1534,15 @@ def validate_interpretation_references(
     session_id = evidence.get("session_id")
     if not _valid_id(session_id):
         raise ValueError("recovery evidence has an invalid source session")
+    fingerprint = _fingerprint([
+        source.get("host"), session_id,
+        source.get("failure_event_id"), source.get("verification_event_id"),
+    ])
+    if (
+        source.get("source_fingerprint") != fingerprint
+        or evidence.get("id") != f"evidence.recovery.{fingerprint[:20]}"
+    ):
+        raise ValueError("recovery evidence source identity does not match its fingerprint")
 
     root_path = Path(root).expanduser().resolve()
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
@@ -1547,14 +1557,23 @@ def validate_interpretation_references(
             raise ValueError("source-session discovery was incomplete")
         for path in paths:
             metadata = _metadata_from_prefix(path, history_root, budget)
-            if (
-                metadata is not None
-                and metadata.session_id == session_id
-                and _cwd_matches(root_path, metadata.cwd)
-            ):
+            if metadata is not None and metadata.session_id == session_id:
                 matches.append(metadata)
     if len(matches) != 1:
         raise ValueError("source session is missing or ambiguous")
+
+    metadata = matches[0]
+    if evidence.get("authority") == "local":
+        # General user evidence follows the selected current source, never the
+        # invoking project's normalization context or an inferred hash lookup.
+        root_path = metadata.cwd
+        if source_root is not None and _normalized_path_key(Path(source_root)) != _normalized_path_key(root_path):
+            raise ValueError("source context does not match current session metadata cwd")
+    elif (
+        not _cwd_matches(root_path, metadata.cwd)
+        or (source_root is not None and _normalized_path_key(Path(source_root)) != _normalized_path_key(root_path))
+    ):
+        raise ValueError("source context does not belong to the invoking project")
 
     raw_records = list(_bounded_json_lines(matches[0].path, budget))
     raw_events, diagnostics = _codex_events(
@@ -1569,6 +1588,8 @@ def validate_interpretation_references(
         )
         if _validate_normalized_event(normalized):
             raise ValueError("source session contains an invalid referenced event")
+        if normalized.session_id != session_id or normalized.event_id in events:
+            raise ValueError("source session contains mismatched or duplicate event identity")
         events[normalized.event_id] = normalized
 
     failure_id = roles.get("failure_event_id")
@@ -1605,6 +1626,11 @@ def validate_interpretation_references(
         raise ValueError("reinterpretation repair events do not address the failure")
     if not _is_verification(failure, repairs, verification):
         raise ValueError("reinterpretation verification does not confirm the repair")
+    # Role checks alone miss user boundaries, intervening failures, dependency
+    # installs and proximity limits that break attribution in the current stream.
+    scan = mine_recoveries(events.values())
+    if not any(item.source_fingerprint == fingerprint for item in scan.candidates):
+        raise ValueError("source recovery is no longer causal under current history")
 
 
 def candidate_id(candidate: RecoveryCandidate) -> str:

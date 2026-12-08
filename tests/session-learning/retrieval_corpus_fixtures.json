@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "description": "Development-only synthetic adaptations of ZA4Mods lesson themes; invented prompts and evidence are NOT observed user history. Provenance mapping is in the maintainer assessment.",
+  "lessons": [
+    {"id": "lesson.corpus.recovery", "title": "Loaded profile verification", "statement": "A matching backup checksum does not prove the application loaded the intended profile; verify the visible identity before declaring recovery.", "scope": {"type": "paths", "paths": ["profiles/**"]}, "triggers": ["restore saved profile"], "safe_path": ["preserve candidate copies", "verify visible identity"], "exceptions": []},
+    {"id": "lesson.corpus.dashboard", "title": "Observational dashboard", "statement": "Display recorded task state without adding operational controls or invented progress.", "scope": {"type": "paths", "paths": ["ui/dashboard/**"]}, "triggers": ["extend status dashboard"], "safe_path": ["read explicit records", "mark absent metadata unrecorded"], "exceptions": ["A separately authorized workflow change is a separate task."]},
+    {"id": "lesson.corpus.registry", "title": "Registered command capabilities", "statement": "Check the active command registry and supported arguments before asking someone to start a trial; keep a build that already supports the calls.", "scope": {"type": "subsystem", "paths": ["console"]}, "triggers": ["preflight required commands"], "safe_path": ["list required capabilities", "inspect registry help"], "exceptions": [], "supersedes": ["lesson.corpus.registry-old"]},
+    {"id": "lesson.corpus.registry-old", "title": "Historical binary identity check", "statement": "Match the exact binary to archived command evidence before every trial.", "scope": {"type": "subsystem", "paths": ["console"]}, "triggers": ["preflight required commands", "archived binary proof"], "safe_path": ["inspect historical build receipt"], "exceptions": [], "status": "superseded"},
+    {"id": "lesson.corpus.ambiguous", "title": "Unconfirmed observation", "statement": "Clarify whether a reported change is a defect or a preference before classifying it.", "scope": {"type": "repository", "paths": []}, "triggers": ["unclear visual report"], "safe_path": ["ask one clarifying question"], "exceptions": [], "status": "candidate"},
+    {"id": "lesson.corpus.countdown", "title": "Timed observation cue", "statement": "Show a visible countdown for every timed participant step, synchronized to the runner clock and endpoint.", "scope": {"type": "paths", "paths": ["experiments/**"]}, "triggers": ["timed participant step"], "safe_path": ["check countdown visibility", "verify exact endpoint"], "exceptions": []},
+    {"id": "lesson.corpus.coordinates", "title": "Inverted vertical axis", "statement": "In this synthetic world frame, smaller vertical coordinates are higher; do not assume the usual elevation sign.", "scope": {"type": "repository", "paths": []}, "triggers": ["interpret world elevation"], "safe_path": ["check the frame convention"], "exceptions": ["A documented transformed local frame uses its own convention."]},
+    {"id": "lesson.corpus.resources", "title": "Resource lifetime", "statement": "Hold shared resources through all planned live phases and verified restoration; formal offline deferral releases them only after cleanup.", "scope": {"type": "repository", "paths": []}, "triggers": ["defer live trial offline"], "safe_path": ["check remaining phases", "restore and verify before release"], "exceptions": ["Ongoing authorized restoration still needs its claims."]},
+    {"id": "lesson.corpus.static", "title": "Visible safety projection", "statement": "Use the already visible synthetic safety instruction rather than duplicating it in dynamic context.", "scope": {"type": "repository", "paths": []}, "triggers": ["projected safety rule"], "safe_path": ["follow the visible projection"], "exceptions": [], "delivery": "static"},
+    {"id": "lesson.corpus.retired", "title": "Retired timing convention", "statement": "This retired synthetic timing convention is historical only.", "scope": {"type": "repository", "paths": []}, "triggers": ["retired timing convention"], "safe_path": [], "exceptions": [], "status": "retired"}
+  ],
+  "pairs": [
+    {"id": "recovery", "target": "lesson.corpus.recovery", "direct": "Please restore saved profile.", "paraphrase": "The backup checksum agrees, but the application still shows a fresh identity. Has recovery actually succeeded?"},
+    {"id": "dashboard", "target": "lesson.corpus.dashboard", "direct": "Please extend status dashboard.", "paraphrase": "Add a view of the task records, not buttons that operate the queue; leave missing progress unknown."},
+    {"id": "registry", "target": "lesson.corpus.registry", "direct": "Please preflight required commands.", "paraphrase": "Before the participant starts, how do we know the installed console accepts the calls and arguments?"},
+    {"id": "countdown", "target": "lesson.corpus.countdown", "direct": "Prepare a timed participant step.", "paraphrase": "Give the observer a visible clock that reaches zero exactly when this short recording ends."},
+    {"id": "coordinates", "target": "lesson.corpus.coordinates", "direct": "Please interpret world elevation.", "paraphrase": "We are moving the marker upstairs. Should its vertical number decrease in this frame?"},
+    {"id": "resources", "target": "lesson.corpus.resources", "direct": "We will defer live trial offline.", "paraphrase": "The next phase is postponed for extended analysis. Can I free the shared machine before the original state is verified?"}
+  ],
+  "contract_cases": [
+    {"id": "unrelated", "event": {"prompt": "Fix punctuation in a release note."}, "expected": []},
+    {"id": "word-overlap-is-not-a-trigger", "event": {"prompt": "profile checksum visible identity"}, "expected": []},
+    {"id": "nearby-topic-distractor", "event": {"prompt": "Change the dashboard theme colors."}, "expected": []},
+    {"id": "wildcard-path", "event": {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": "profiles/sample.json"}}, "expected": ["lesson.corpus.recovery"]},
+    {"id": "wrong-path", "event": {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": "unrelated/sample.json"}}, "expected": []},
+    {"id": "literal-subsystem-path", "event": {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "console"}}, "expected": ["lesson.corpus.registry"]},
+    {"id": "literal-subsystem-is-not-recursive", "event": {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "console/commands.py"}}, "expected": []},
+    {"id": "trigger-is-not-a-path-gate", "event": {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": "unrelated/sample.json", "description": "restore saved profile"}}, "expected": ["lesson.corpus.recovery"]},
+    {"id": "two-safe-path-terms", "event": {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"description": "preserve candidate"}}, "expected": ["lesson.corpus.recovery"]},
+    {"id": "superseded-only-trigger", "event": {"prompt": "Find archived binary proof."}, "expected": []},
+    {"id": "candidate-is-silent", "event": {"prompt": "An unclear visual report arrived."}, "expected": []},
+    {"id": "retired-is-silent", "event": {"prompt": "Apply retired timing convention."}, "expected": []},
+    {"id": "visible-static-is-not-duplicated", "event": {"prompt": "Use projected safety rule."}, "expected": []},
+    {"id": "startup-is-silent", "event": {"hook_event_name": "SessionStart", "source": "startup", "prompt": "restore saved profile"}, "expected": []}
+  ]
+}
