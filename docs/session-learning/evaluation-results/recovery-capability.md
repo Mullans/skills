@@ -95,3 +95,11 @@ The two approved API episodes passed on the native installation with the exact s
 Project B started with a fresh conversation and received the exact canonical lesson and evidence bytes from A. The exact follow-up prompt selected the lesson through the installed packaged hook offline. In the live B rollout, the native developer message contained the lesson and marker at record 12, before the first tool call at record 15. The user prompt contained no marker. The edited worker returned the exact marker, writes stayed confined to the requested file, and canonical lesson and evidence bytes remained unchanged.
 
 The pair used 339,303 input tokens and 2,419 output tokens over 45.15 seconds of native execution, with zero unknown usage and no cutoff. The acceptance result, native records, original checker refusal, adjudication, and allowlisted synthetic store are retained in the installation evidence directory above. This result covers the supported local install with the exact user-store permission and trusted hooks.
+
+## Packaged 0.8.4 installation workflow
+
+The candidate at `69cc2f7` documents user-controlled initialization, the exact store permission grant, and native hook trust review. The retrospective preflight reports a visible write denial for an initialized shared store, while read-only audits remain available. The covered host scenarios are uninitialized, initialized and read-only, and writable after the exact grant. Preflight preserves the read-only contract.
+
+The skill validator and all 156 affected product tests passed on the host. A clean native local install matched all 52 packaged files, discovered the skill, and showed the four handlers enabled and trusted in both projects. The packaged preflight produced initialization guidance on the uninitialized store, permission guidance on the read-only store, and `can_author: true` after the exact grant. The installed writer and audit succeeded in a disposable copy, and the installed hook recalled that record in project B. The clean-install checks used no model requests. Local records are in `temp_linux_live_fixture/installation-acceptance-0.8.4/`.
+
+The prior live installed acceptance and benchmark results above apply to their pinned revisions. A full product rerun, fresh live acceptance, and timing collection were outside the 0.8.4 installation verification.
