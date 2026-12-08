@@ -118,22 +118,28 @@ class DerivedCandidate(Candidate):
         return score
 
 
-def fixture_distractor(case):
+def synthetic_record(case, trigger):
     key, authority = case["id"], case["authority"]
     proof = {**evidence(), "id": f"evidence.fixture.{key}", "authority": authority,
              "session_id": f"synthetic-{key}", "situation": case["task"],
-             "attempted_behavior": case["initial_mistake"], "feedback": case["correction"],
+             "attempted_behavior": case.get("initial_mistake", "Used the prior behavior in the synthetic exercise."),
+             "feedback": case["correction"],
              "corrected_behavior": case["correction"], "outcome": case["verification"]}
     lesson = v1_lesson(scope_type="repository")
     lesson.update(id=f"lesson.fixture.{key}", authority=authority, title=case["task"],
-                  statement=case["correction"], triggers=[DISTRACTOR_TRIGGERS[key]],
-                  safe_path=[case["correction"]], anti_pattern=[case["initial_mistake"]],
+                  statement=case["correction"], triggers=[trigger],
+                  safe_path=[case.get("safe_step", case["correction"])],
+                  anti_pattern=[proof["attempted_behavior"]],
                   schema_version=engine.LESSON_SCHEMA_VERSION, version=engine.SKILL_VERSION,
                   delivery={"mode": "dynamic", "host": None, "path": None,
                             "instruction_path": "AGENTS.md" if authority == "project" else None,
                             "enforcement_target": None},
                   provenance=[{"evidence_id": proof["id"], "signal": proof["signal"]}])
     return lesson, proof
+
+
+def fixture_distractor(case):
+    return synthetic_record(case, DISTRACTOR_TRIGGERS[case["id"]])
 
 
 def load(paths):

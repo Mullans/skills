@@ -1,0 +1,5 @@
+# Offline retrieval refinement
+
+Use the existing twelve topics as training material. Overlay the four independently captured records when available and materialize canonical fixture records for the other eight. Use twelve new topics as the test set, with a balanced authority split and independently scored direct requests, symptoms, paraphrases, close negatives, compound cases, and scope cases. Load only the selected split's targets into its catalog. Use the same four unrelated active distractors in both catalogs and verify their positive controls separately.
+
+Compare the packaged current matcher, BM25, BM25 with common words removed from the pre-tool safe-step signal, and BM25 with derived action cues contributing to ranking. Select lexical minimum and action bonus on training data, prioritizing correct recall before reducing extraneous emissions. Freeze the chosen settings and candidate source before test replay. Report one set of held-out scores and provide per-event outcomes for diagnosing misses. Run both handler and packaged-launcher timings with a rotating order and fresh per-event session IDs.
