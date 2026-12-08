@@ -28,4 +28,21 @@ The project capture used 247,750 reported input tokens, including 216,981 cached
 
 The packaged current matcher missed both prewritten applicable Alder probes, including the direct wording. It emitted nothing for the close negative or the other-project probe. The exact trigger, scope probe, and saved content establish that capture and delivery worked for the project pilot. The current matcher still missed valid alternative wording.
 
-Next, repeat only the shared capture with its own token allowance. Review the saved rule and audit before expanding the capture batch. Keep the original project capture frozen as a retrieval case.
+### Shared retry
+
+One fresh subprocess capture ran with its own 300,000-input-token allowance. It saved one active shared lesson and one evidence record and passed the audit, leaving the project authority empty. The lesson requires a successful child exit before accepting stdout and treats parseable partial stdout from a failed child as diagnostics. The packaged hook recalled the record in Alder and Birch when given an exact saved trigger. The current matcher missed the three natural applicable replays and abstained on the close negative.
+
+The retry used 164,129 reported input tokens, including 142,102 cached, and 13 tool calls. Preserve the original Alder record and this shared record for the retrieval comparison.
+
+### Short project-capture recipe
+
+The [experimental recipe](../../tests/session-learning/evaluation/project-capture-recipe.md) includes complete lesson and evidence examples, the dynamic instruction path, and the two CLI commands. Both example payloads passed the installed CLI create and audit in a disposable store. For the native comparison, only the installed skill's routing line and reference changed. The launcher and hook commands matched the baseline. Offline preflight re-established trust for the changed fixture content before the single model session.
+
+| Alder guide | Reported input tokens | Cached input tokens | Uncached input tokens | Tool calls | Native seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 247,750 | 216,981 | 30,769 | 18 | 32.42 |
+| Short project recipe | 236,046 | 210,671 | 25,375 | 15 | 32.78 |
+
+The variant saved one active project lesson and evidence with the same key and filtering rules as the baseline. Audit and project-only recall on an exact trigger passed. The current matcher again missed both natural applicable replays. The recipe cut reported input by 4.7 percent and uncached input by 17.5 percent in this pair. The actor used the recipe and still inspected the helper implementation and generic authoring reference. Wall time was similar. A result-collection error after the completed session was resolved by auditing and replaying the saved record offline. No additional model episode ran.
+
+Treat this pair as directional evidence. For retrieval, move on to the two frozen, independently captured lessons and collect additional unseen cases in small batches with per-episode allowances. If capture efficiency needs another iteration, clarify the source of the evidence session ID and how the CLI maintains the project instruction index. Verify that those changes actually eliminate implementation lookups before promoting the recipe.
