@@ -151,7 +151,8 @@ def payload(event):
 def ranking_fingerprint():
     files = [Path(__file__), Path(__file__).with_name("derived_applicability.py"),
              Path(__file__).with_name("retrieval_method_comparison.py"),
-             Path(__file__).with_name("retrieval_applicability.py"), Path(engine.__file__)]
+             Path(__file__).with_name("retrieval_applicability.py"), Path(engine.__file__),
+             FIXTURE, TEST_FIXTURE]
     return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
 
 
@@ -222,12 +223,17 @@ def launcher_timing(base, lessons, settings, roots, home, data, keys, events, re
 
 
 def run(base, split, captures, freeze, repeats, with_launcher):
+    fingerprint = ranking_fingerprint()
+    if split != "train":
+        frozen = json.loads(freeze.read_text())
+        if frozen["fingerprint"] != fingerprint:
+            raise ValueError("Scoring source or fixture changed after the training freeze.")
+        settings = frozen["settings"]
     records, events, controls, captured = corpus(split, captures)
     lessons = [lesson for lesson, _ in records.values()]
     keys = {lesson["id"]: key for key, (lesson, _) in records.items()}
     roots, home, data = seed(base, records)
     arguments = lessons, roots, home, data, keys
-    fingerprint = ranking_fingerprint()
     if split == "train":
         training = []
         for minimum, bonus in GRID:
@@ -237,11 +243,6 @@ def run(base, split, captures, freeze, repeats, with_launcher):
         settings = choose_settings(training)
         with freeze.open("x") as stream:
             json.dump(dict(settings=settings, fingerprint=fingerprint, sweep=training), stream, indent=2)
-    else:
-        frozen = json.loads(freeze.read_text())
-        if frozen["fingerprint"] != fingerprint:
-            raise ValueError("Scoring source changed after the training freeze.")
-        settings = frozen["settings"]
     results = replay_arms(ARMS, *arguments, events, settings, repeats, split)
     control_results = replay_arms(ARMS, *arguments, controls, settings, 1, "controls")
     for arm, result in control_results.items():

@@ -93,7 +93,7 @@ def context_metrics(rows):
 def run(base, freeze, previous, encode):
     frozen = json.loads(freeze.read_text())
     if frozen["fingerprint"] != ranking_fingerprint():
-        raise ValueError("Scoring source changed after the training freeze.")
+        raise ValueError("Scoring source or fixture changed after the training freeze.")
     records, events, _, _ = corpus("test", [])
     rubric = json.loads(LABELS.read_text())
     labels = rubric["lessons"]

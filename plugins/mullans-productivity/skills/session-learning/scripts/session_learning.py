@@ -3296,7 +3296,7 @@ def _string_values(value: Any) -> list[str]:
 
 def _event_scoring_view(
     root: Path, cwd: Path, tool_input: Any, text: str | None,
-) -> tuple[str, set[str], set[str], list[str]]:
+) -> tuple[str, tuple[str, set[str], set[str], list[str]]]:
     """Prepare shared lexical/path inputs without changing the host request.
 
     None text means a tool event; prompt prose otherwise remains verbatim.
@@ -3334,9 +3334,11 @@ def _event_scoring_view(
                     return [relative]
         return [value]
 
-    operation_text = _normalize_text(" ".join(strings(tool_input)))
-    normalized_text = operation_text if text is None else _normalize_text(text)
-    return normalized_text, _tokens(normalized_text), _tokens(operation_text), paths
+    operation = " ".join(strings(tool_input))
+    query = operation if text is None else text
+    operation_text = _normalize_text(operation)
+    normalized_text = operation_text if text is None else _normalize_text(query)
+    return query, (normalized_text, _tokens(normalized_text), _tokens(operation_text), paths)
 
 
 def _load_retrieval_catalog(
@@ -3680,13 +3682,14 @@ def _handle_hook_event_unlocked(
     text = ""
     event_paths: list[str] = []
     scoring_view = None
+    query = ""
     if bypass_cooldown:
         pass
     elif event_name in {"UserPromptSubmit", "PreToolUse"}:
         if event_name == "UserPromptSubmit":
             state["prompt_sequence"] += 1
             text = str(payload.get("prompt", ""))
-        scoring_view = _event_scoring_view(
+        query, scoring_view = _event_scoring_view(
             root, Path(cwd_value), payload.get("tool_input"),
             text if event_name == "UserPromptSubmit" else None,
         )
@@ -3759,10 +3762,8 @@ def _handle_hook_event_unlocked(
         visibility: dict[str, Any] = {"cache": {}, "bytes": 0}
         preview = None
         if active and config["retrieval_ranking"] != "legacy":
-            raw_text = (str(payload.get("prompt", "")) if event_name == "UserPromptSubmit"
-                        else " ".join(_string_values(payload.get("tool_input"))))
             preview = _script_module("session_learning_ranked").Preview(
-                active, raw_text, config["retrieval_ranking"],
+                active, query, config["retrieval_ranking"],
             )
         for lesson in active:
             identity = f"{lesson.get('authority')}:{lesson.get('id')}"

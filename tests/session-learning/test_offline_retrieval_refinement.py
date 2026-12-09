@@ -1,8 +1,11 @@
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/session-learning"))
+import offline_retrieval_refinement as refinement
 from offline_retrieval_refinement import (
     DISTRACTOR_TRIGGERS, choose_settings, corpus, operation_view, rank_weak_candidate,
 )
@@ -34,3 +37,15 @@ class OfflineRefinementTests(unittest.TestCase):
         self.assertEqual(train.keys() & test.keys(), DISTRACTOR_TRIGGERS.keys())
         self.assertEqual((41, 58), (len(train_events), len(test_events)))
         self.assertEqual(train_controls, test_controls)
+
+    def test_freeze_fingerprint_changes_when_either_fixture_changes(self):
+        with TemporaryDirectory() as directory:
+            for name in ("FIXTURE", "TEST_FIXTURE"):
+                with self.subTest(fixture=name):
+                    original = getattr(refinement, name)
+                    fixture = Path(directory) / original.name
+                    fixture.write_bytes(original.read_bytes())
+                    with patch.object(refinement, name, fixture):
+                        before = refinement.ranking_fingerprint()
+                        fixture.write_bytes(fixture.read_bytes() + b"\n")
+                        self.assertNotEqual(before, refinement.ranking_fingerprint())
