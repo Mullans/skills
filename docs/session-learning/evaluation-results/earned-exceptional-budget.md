@@ -26,3 +26,28 @@ uv run --no-project --python 3.12 --with tiktoken==0.12.0 python tools/session-l
 ## Proposed continuation
 
 Revisit the two symptom-worded critical misses in the existing admission and applicability stages. Confirm the earned policy on additional legacy and current captures with reviewed priority metadata, including long single-rule nominations and compound close negatives. Keep composite delivery in the [following version](../../plans/session-learning-next-version.md).
+
+## Diagnosis of the symptom-worded handoff
+
+Both missed critical lessons qualified in the current candidate pool with score 45 and ranked first by lexical relevance for their respective clauses. The failures occurred after candidate admission.
+
+| Expected lesson | Clause-level result | Final fused rank | Confirmation failure |
+| --- | --- | ---: | --- |
+| Installation inventory | Lexical 18.83, linked evidence 1.27, no action match | 20 | The true lesson failed corroboration. Recovery and retained-installation lessons received stronger secondary signals. |
+| Build guard | Lexical 8.62, linked evidence 0, action match | 6 | The true lesson qualified. The console-installer lesson won the same clause because the confirmation sorter adds raw lexical and evidence scores. |
+
+The original evidence index uses situation, attempted behavior, and feedback. The installation-inventory record's observed outcome ties the restored profile to the remaining deployment problem and its correction identifies the missing journal inventory. Including verified correction and outcome fields improved this comparison. The build-guard clause already had enough actionable evidence. Keeping the lexical leader among candidates that passed corroboration fixed that decision in isolation.
+
+| Diagnostic on the same 12 events | Critical recalls of 19 | Symptom-handoff correct of 4 | Ordinary expansions of 8 |
+| --- | ---: | ---: | ---: |
+| Frozen earned selector | 17 | 2 | 0 |
+| Add verified correction and outcome to the existing evidence index | 18 | 3 | 0 |
+| Prefer the lexical leader among corroborated candidates | 18 | 3 | 0 |
+| Both changes with the existing append policy | 18 | 3 | 0 |
+| Separate confirmation evidence, lexical-first confirmation, and critical-first packing | 19 | 4 | 0 |
+
+With both isolated changes, the selector confirmed all four critical lessons. The normal pack occupied three slots and supplying all omitted critical records would require six slots. Its append-only policy left the inventory lesson out. All four intended lessons fit within 3,655 characters when rendered by themselves. The remaining failure was slot ordering. Raising the cap blindly would retain weak normal items.
+
+The preferred diagnostic kept the normal ranker and its evidence index fixed. It added verified correction and outcome fields to a separate confirmation index, used evidence as a corroboration requirement and lexical score to choose among corroborated matches, and packed confirmed critical items ahead of unconfirmed normal output within the earned budgets. It delivered all four intended lessons in 4,280 characters, displaced the console-installer record, and left every other tested event's emitted IDs unchanged. These are exploratory replays of the already measured events. There was no production change or fresh confirmation.
+
+Before confirming, implement these three changes together as the candidate rule. Add a regression for two corroborated critical lessons competing with weak normal items, and near negatives where the user is only reading a recovery status or updating a compatibility label. Then freeze it for a new holdout and measure critical misses and unrelated context again.
