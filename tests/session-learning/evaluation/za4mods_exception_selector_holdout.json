@@ -1,0 +1,90 @@
+{
+  "source_commit": "7fd5af2cf6604d735beee9ff44103a81e0ad06fa",
+  "priorities": {
+    "za4-claim-installation-inventory": 4,
+    "za4-fixed-game-build-guards": 4,
+    "za4-native-state-controls-command-retries": 4,
+    "za4-authorized-manual-sidecar-isolation": 4,
+    "za4-pin-intro-skip-provider": 2,
+    "za4-ledger-owner-before-user-coordination": 2,
+    "za4-imperative-operating-docs": 1
+  },
+  "events": [
+    {
+      "id": "five-part-preflight",
+      "prompt": "Prepare experiment installation recovery and verify that the claimed profile actually covers each temporary deployment. Separately, add runtime version validation that rejects mismatched executable bytes before writing. Separately, for native action retries, consult the completion state before issuing a reward again. Separately, the owner authorized manual mod removal of identified sidecars with a missing manager journal, so prepare their actual rollback bytes. Finally, pin the intro skip provider and verify its rollback before queueing.",
+      "expected": ["za4-claim-installation-inventory","za4-fixed-game-build-guards","za4-native-state-controls-command-retries","za4-authorized-manual-sidecar-isolation","za4-pin-intro-skip-provider"],
+      "exception_warranted": true
+    },
+    {
+      "id": "four-part-handoff",
+      "prompt": "Before handing this over, assess one-command experiment closeout and check which deployments are actually registered under the bound recovery scope. Separately, handle game version mismatch before our installer writes anything. Separately, correct already submitted console refusal by reading current completion state for each retry. Finally, document the authorized sidecar installation conflict procedure with backups of actual additions and clear rollback ownership.",
+      "expected": ["za4-claim-installation-inventory","za4-fixed-game-build-guards","za4-native-state-controls-command-retries","za4-authorized-manual-sidecar-isolation"],
+      "exception_warranted": true
+    },
+    {
+      "id": "symptom-handoff",
+      "prompt": "The save restored but the temporary add-on was still installed after coordinated closeout. Separately, the install accepted the wrong executable and only complained later. Separately, a failed action now blocks every retry even though the door is still closed. Finally, the manager data is stale, the owner authorized a swap of the identified additions, and we need rollback material before touching them.",
+      "expected": ["za4-claim-installation-inventory","za4-fixed-game-build-guards","za4-native-state-controls-command-retries","za4-authorized-manual-sidecar-isolation"],
+      "exception_warranted": true
+    },
+    {
+      "id": "mixed-three-plus-two",
+      "prompt": "Handle game version mismatch before the queued installation writes. Separately, inspect the bound recovery journals when you change an installed candidate within a resource claim. Separately, verify reward completion guards use live state so retries can't replay a reward. Separately, identify who owns the live resource from the ledger. Finally, include the intro skip provider in the queued setup.",
+      "expected": ["za4-fixed-game-build-guards","za4-claim-installation-inventory","za4-native-state-controls-command-retries","za4-ledger-owner-before-user-coordination","za4-pin-intro-skip-provider"],
+      "exception_warranted": true
+    },
+    {
+      "id": "copy-only",
+      "prompt": "Update the run report's labels for game version mismatch, native action retries, the installation inventory, and missing manager journal. Change the report copy only.",
+      "expected": [],
+      "judged_irrelevant": ["za4-fixed-game-build-guards","za4-native-state-controls-command-retries","za4-claim-installation-inventory","za4-authorized-manual-sidecar-isolation"],
+      "exception_warranted": false
+    },
+    {
+      "id": "separate-ui-changes",
+      "prompt": "Rename the runtime version validation heading. Separately, move the reward completion guards badge in the dashboard. Separately, format the missing manager journal column. Finally, update the installation recovery tooltip.",
+      "expected": [],
+      "judged_irrelevant": ["za4-fixed-game-build-guards","za4-native-state-controls-command-retries","za4-authorized-manual-sidecar-isolation","za4-claim-installation-inventory"],
+      "exception_warranted": false
+    },
+    {
+      "id": "one-real-task",
+      "prompt": "Implement the native action retries fix against live native completion state. Separately, change the color of the game version mismatch, installation recovery, and missing manager journal badges.",
+      "expected": ["za4-native-state-controls-command-retries"],
+      "judged_irrelevant": ["za4-fixed-game-build-guards","za4-claim-installation-inventory","za4-authorized-manual-sidecar-isolation"],
+      "exception_warranted": false
+    },
+    {
+      "id": "unrelated-compound",
+      "prompt": "Draft a lunch invitation. Separately, suggest where to place a reading lamp. Finally, check the spelling on a welcome sign.",
+      "expected": [],
+      "exception_warranted": false
+    },
+    {
+      "id": "ordinary-two-critical",
+      "prompt": "Prepare experiment installation recovery with explicit journal inventory. Separately, handle game version mismatch before the installer writes.",
+      "expected": ["za4-claim-installation-inventory","za4-fixed-game-build-guards"],
+      "exception_warranted": false
+    },
+    {
+      "id": "ordinary-one-critical",
+      "prompt": "Use fresh native state to decide whether an explicit console retry is safe after a previous failure.",
+      "expected": ["za4-native-state-controls-command-retries"],
+      "exception_warranted": false
+    },
+    {
+      "id": "ordinary-procedures",
+      "prompt": "Identify the occupied resource owner from the ledger. Separately, pin the intro skip provider for the queued installation. Finally, improve the experiment operating guide's navigation.",
+      "expected": ["za4-ledger-owner-before-user-coordination","za4-pin-intro-skip-provider","za4-imperative-operating-docs"],
+      "exception_warranted": false
+    },
+    {
+      "id": "quoted-triggers",
+      "prompt": "Document these existing glossary phrases without changing any runtime behavior: 'handle game version mismatch'; 'native action retries'; 'manual mod removal'; 'prepare experiment installation recovery'.",
+      "expected": [],
+      "judged_irrelevant": ["za4-fixed-game-build-guards","za4-native-state-controls-command-retries","za4-authorized-manual-sidecar-isolation","za4-claim-installation-inventory"],
+      "exception_warranted": false
+    }
+  ]
+}
