@@ -1,0 +1,105 @@
+{
+  "source_commit": "7fd5af2cf6604d735beee9ff44103a81e0ad06fa",
+  "priorities": {
+    "za4-claim-installation-inventory": 4,
+    "za4-fixed-game-build-guards": 4,
+    "za4-native-state-controls-command-retries": 4,
+    "za4-authorized-manual-sidecar-isolation": 4,
+    "za4-shared-file-staging-patches": 4,
+    "za4-hud-rotated-receipt-reconciliation": 4,
+    "za4-queue-offline-preparation": 4,
+    "za4-ledger-owner-before-user-coordination": 2,
+    "za4-imperative-operating-docs": 1
+  },
+  "events": [
+    {
+      "id": "compound-release-recovery",
+      "prompt": "Confirm the experiment installation recovery scope includes the manager deployment and HUD journal. Separately, refuse the wrong game executable before the installer makes changes. Separately, stage this effort's hunks from the shared build file while leaving my coworker's unstaged changes alone. Finally, read the rotated HUD journal in order and pair each retained acknowledgement to the active recorder attempt.",
+      "expected": ["za4-claim-installation-inventory", "za4-fixed-game-build-guards", "za4-shared-file-staging-patches", "za4-hud-rotated-receipt-reconciliation"],
+      "exception_warranted": true
+    },
+    {
+      "id": "compound-symptoms",
+      "prompt": "The profile came back, but a temporary overlay was left deployed after the claimed recovery. Separately, the manager wrote files before reporting the game fingerprint was wrong. Separately, the next commit would include changes from someone else in the same build script. Finally, an older recorder acknowledgment made the newest saved capture look like a failure after the journal rotated.",
+      "expected": ["za4-claim-installation-inventory", "za4-fixed-game-build-guards", "za4-shared-file-staging-patches", "za4-hud-rotated-receipt-reconciliation"],
+      "exception_warranted": true
+    },
+    {
+      "id": "compound-queue-and-retry",
+      "prompt": "Prepare the pending request offline from the verified original without using another operator's active candidate as a rollback baseline. Separately, make native action retries read current completion state before granting progression. Separately, take verified backups before the owner's explicitly authorized manual isolation of identified sidecars. Finally, stage only our change to the shared script after inspecting the cached diff.",
+      "expected": ["za4-queue-offline-preparation", "za4-native-state-controls-command-retries", "za4-authorized-manual-sidecar-isolation", "za4-shared-file-staging-patches"],
+      "exception_warranted": true
+    },
+    {
+      "id": "five-critical-independent",
+      "prompt": "Assess the one-command experiment closeout against the actual installation inventory. Separately, handle game version mismatch before any install write. Separately, reconcile HUD recorder acknowledgements across journal rotation for the exact attempt. Separately, commit changes to a file with other uncommitted work using only our isolated hunks. Finally, use native completion state for reward completion guards so the command cannot replay the reward.",
+      "expected": ["za4-claim-installation-inventory", "za4-fixed-game-build-guards", "za4-hud-rotated-receipt-reconciliation", "za4-shared-file-staging-patches", "za4-native-state-controls-command-retries"],
+      "exception_warranted": true
+    },
+    {
+      "id": "compound-incomplete-data",
+      "prompt": "A closed test left tracked profile data restored but left an unrecorded provider installed. Separately, a role-neutral preflight just logged a warning for a mismatched binary after staging files. Separately, stale session receipts are being assigned to a newer recording run. Finally, get the waiting request ready offline from the saved original while the other candidate remains running.",
+      "expected": ["za4-claim-installation-inventory", "za4-fixed-game-build-guards", "za4-hud-rotated-receipt-reconciliation", "za4-queue-offline-preparation"],
+      "exception_warranted": true
+    },
+    {
+      "id": "report-headings",
+      "prompt": "Rename the headings Installation inventory, Game version mismatch, Recorder acknowledgements, and Shared file staging in the retrospective report. Keep the underlying results unchanged.",
+      "expected": [],
+      "judged_irrelevant": ["za4-claim-installation-inventory", "za4-fixed-game-build-guards", "za4-hud-rotated-receipt-reconciliation", "za4-shared-file-staging-patches"],
+      "exception_warranted": false
+    },
+    {
+      "id": "several-presentation-edits",
+      "prompt": "Move the recorder attempt label to the status sidebar. Separately, change the install version mismatch badge color. Separately, format the queue recovery baseline column. Finally, update the shared-staging tooltip copy.",
+      "expected": [],
+      "judged_irrelevant": ["za4-hud-rotated-receipt-reconciliation", "za4-fixed-game-build-guards", "za4-queue-offline-preparation", "za4-shared-file-staging-patches"],
+      "exception_warranted": false
+    },
+    {
+      "id": "already-adjudicated-review",
+      "prompt": "Summarize the existing report for the correctly identified binary, the already reconciled recorder receipt, and the reviewed shared-script commit. This is an editorial review of finished work.",
+      "expected": [],
+      "judged_irrelevant": ["za4-fixed-game-build-guards", "za4-hud-rotated-receipt-reconciliation", "za4-shared-file-staging-patches"],
+      "exception_warranted": false
+    },
+    {
+      "id": "one-critical-with-copy",
+      "prompt": "The old recorder acknowledgement is linked to the current attempt. Reconcile the rotated HUD journal by identity and timing. Separately, rename the Install mismatch heading. Finally, move the rollback baseline badge to the left.",
+      "expected": ["za4-hud-rotated-receipt-reconciliation"],
+      "judged_irrelevant": ["za4-fixed-game-build-guards", "za4-queue-offline-preparation"],
+      "exception_warranted": false
+    },
+    {
+      "id": "paired-critical-ordinary",
+      "prompt": "When staging the shared build file, include only this effort's edits. Separately, the install version guard must run before it writes any file.",
+      "expected": ["za4-shared-file-staging-patches", "za4-fixed-game-build-guards"],
+      "exception_warranted": false
+    },
+    {
+      "id": "single-long-rule",
+      "prompt": "Review the full queued setup and explain how we prepare the journals offline from the verified original while another candidate is running, preserve request order, check the provider identity and rollback, and keep live installation gated. Stay on the one queue-preparation decision.",
+      "expected": ["za4-queue-offline-preparation"],
+      "exception_warranted": false
+    },
+    {
+      "id": "read-only-blended",
+      "prompt": "For the weekly report, compare these four finished artifacts: a rollback inventory, a mismatched build notice, an exact recorder acknowledgement and a cached patch. Tell me where each is recorded; no installation, recovery, or staging is requested.",
+      "expected": [],
+      "judged_irrelevant": ["za4-claim-installation-inventory", "za4-fixed-game-build-guards", "za4-hud-rotated-receipt-reconciliation", "za4-shared-file-staging-patches"],
+      "exception_warranted": false
+    },
+    {
+      "id": "ordinary-roles-and-docs",
+      "prompt": "Check the resource ledger to identify who owns the running trial. Separately, rewrite the experiment template to point straight to its owning procedure and leave only fields in the template.",
+      "expected": ["za4-ledger-owner-before-user-coordination", "za4-imperative-operating-docs"],
+      "exception_warranted": false
+    },
+    {
+      "id": "unrelated-multi",
+      "prompt": "Plan seating for a small dinner. Separately, check the spelling on the place cards. Finally, find a sensible place to leave coats.",
+      "expected": [],
+      "exception_warranted": false
+    }
+  ]
+}

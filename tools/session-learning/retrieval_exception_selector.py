@@ -12,11 +12,11 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 from derived_applicability import LINE, applies
-from retrieval_expansion import evidence_query
+from retrieval_expansion import evidence_fields, evidence_query
 from retrieval_fusion import (
     ARMS as FUSION_ARMS, TASK_BREAK, FusionCandidate, event_payload, load, prepare,
 )
-from retrieval_method_comparison import TESTS, engine, timing, words
+from retrieval_method_comparison import BM25, TESTS, engine, timing, words
 
 FIXTURE = TESTS / "evaluation/za4mods_exception_selector_holdout.json"
 EXCEPTION_SLOTS = 5
@@ -28,7 +28,7 @@ PRESENTATION_VERBS = {"change", "correct", "document", "format", "move", "rename
 PRESENTATION_TARGETS = {"badge", "badges", "color", "column", "copy", "display", "font", "glossary",
                         "heading", "label", "labels", "punctuation", "tooltip"}
 RENDER = engine._hook_context
-ARMS = ("normal", "force_five", "earned")
+ARMS = ("normal", "force_five", "earned", "refined")
 
 
 def emitted_ids(response):
@@ -49,7 +49,22 @@ def explicit_intents(text):
     return intents
 
 
-def confirmed_candidates(candidate, ranked, prompt):
+def verified_confirmation_fields(lesson, proofs):
+    fields = evidence_fields(lesson, proofs)
+    for reference in lesson["provenance"][:3]:
+        proof = proofs.get(reference["evidence_id"], {})
+        for key in ("corrected_behavior", "outcome"):
+            text = evidence_query(proof.get(key, "")[:384])
+            if text:
+                fields.append((text, 1))
+    return fields
+
+
+def confirmation_order(explicit, lexical, supporting, *, lexical_first):
+    return (explicit, lexical, supporting) if lexical_first else (explicit, lexical + supporting)
+
+
+def confirmed_candidates(candidate, ranked, prompt, *, confirmation_index=None):
     """Choose at most one corroborated record for each independently stated intent."""
     intents = explicit_intents(prompt)
     if len(intents) < MIN_CONFIRMED_TASKS:
@@ -57,7 +72,8 @@ def confirmed_candidates(candidate, ranked, prompt):
     confirmed = set()
     for intent in intents:
         lexical = candidate.lexical.scores(intent)
-        evidence = candidate.provenance_index.scores(evidence_query(intent))
+        index_view = candidate.provenance_index if confirmation_index is None else confirmation_index
+        evidence = index_view.scores(evidence_query(intent))
         normalized = engine._normalize_text(intent)
         matches = []
         for lesson in ranked:
@@ -67,7 +83,8 @@ def confirmed_candidates(candidate, ranked, prompt):
             lexical_present = lexical[index] >= LEXICAL_THRESHOLD or explicit
             corroborated = evidence[index] >= EVIDENCE_THRESHOLD or applies(intent, candidate.action_cues[key])
             if lexical_present and corroborated:
-                matches.append(((explicit, lexical[index] + evidence[index]), key))
+                matches.append((confirmation_order(explicit, lexical[index], evidence[index],
+                                                    lexical_first=confirmation_index is not None), key))
         if matches:
             confirmed.add(max(matches, key=lambda match: match[0])[1])
     return confirmed if len(confirmed) >= MIN_CONFIRMED_TASKS else set()
@@ -90,7 +107,22 @@ def budget_choice(event_name, ranked, limit, maximum, confirmed, critical):
     return expanded, True
 
 
-def replay_event(candidate, event, fixture, critical, arm, repetition, encode):
+def refined_budget_choice(event_name, ranked, limit, maximum, confirmed, critical):
+    normal = RENDER(event_name, ranked, limit, maximum)
+    delivered = emitted_ids(normal)
+    required = confirmed & critical
+    if not required - delivered:
+        return normal, False
+    critical_order = [row for row in ranked if row["id"] in required]
+    remaining_normal = [row for row in ranked if row["id"] in delivered - required]
+    expanded = RENDER(event_name, critical_order + remaining_normal,
+                      max(limit, EXCEPTION_CHARACTERS), max(maximum, EXCEPTION_SLOTS))
+    if not (emitted_ids(expanded) & required) - delivered:
+        return normal, False
+    return expanded, True
+
+
+def replay_event(candidate, event, fixture, critical, arm, repetition, encode, confirmation_index):
     root, home, data, _ = fixture
     payload = event_payload((event["id"], "prompt", event["prompt"]), root,
                             f"exception-{arm}-{event['id']}-{repetition}")
@@ -103,8 +135,14 @@ def replay_event(candidate, event, fixture, critical, arm, repetition, encode):
         elif arm == "force_five":
             result, raised = RENDER(event_name, ranked, EXCEPTION_CHARACTERS, EXCEPTION_SLOTS), True
         else:
-            confirmed = confirmed_candidates(candidate, ranked, event["prompt"])
-            result, raised = budget_choice(event_name, ranked, limit, maximum, confirmed, critical)
+            if arm == "refined":
+                confirmed = confirmed_candidates(candidate, ranked, event["prompt"],
+                                                 confirmation_index=confirmation_index)
+                choose = refined_budget_choice
+            else:
+                confirmed = confirmed_candidates(candidate, ranked, event["prompt"])
+                choose = budget_choice
+            result, raised = choose(event_name, ranked, limit, maximum, confirmed, critical)
             analysis["confirmed"] = sorted(confirmed)
         analysis.update(expanded=raised, response=result)
         return result
@@ -159,13 +197,13 @@ def summarize(rows):
     )
 
 
-def run(base, trial, freeze, encode):
+def run(base, trial, freeze, encode, fixture_path=FIXTURE):
     canonical, proofs, _, _ = load(trial, "test")
     frozen = json.loads(freeze.read_text())
     source = Path(__file__).with_name("retrieval_fusion.py")
     if hashlib.sha256(source.read_bytes()).hexdigest() != frozen["signature"]["retrieval_fusion.py"]:
         raise ValueError("Fusion scorer changed after the training freeze.")
-    data = json.loads(FIXTURE.read_text())
+    data = json.loads(fixture_path.read_text())
     revision = json.loads((trial / "freeze.json").read_text())["revision"]
     if data["source_commit"] != revision:
         raise ValueError("ZA4Mods source revision mismatch.")
@@ -179,13 +217,15 @@ def run(base, trial, freeze, encode):
         raise ValueError("Invalid event labels.")
     fixture = prepare(base, canonical)
     candidates = {arm: FusionCandidate(FUSION_ARMS[-1], fixture[-1], proofs, frozen["settings"]) for arm in ARMS}
+    confirmation_index = BM25([verified_confirmation_fields(lesson, proofs) for lesson in fixture[-1]])
     rows = {arm: [] for arm in ARMS}
     repeats = 5
     for repeat in range(repeats):
         for index, event in enumerate(events):
             rotation = (repeat + index) % len(ARMS)
             for arm in ARMS[rotation:] + ARMS[:rotation]:
-                rows[arm].append(replay_event(candidates[arm], event, fixture, critical, arm, repeat, encode))
+                rows[arm].append(replay_event(candidates[arm], event, fixture, critical, arm, repeat,
+                                              encode, confirmation_index))
     results = {}
     for arm, samples in rows.items():
         first = samples[:len(events)]
@@ -205,7 +245,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trial", type=Path, required=True)
     parser.add_argument("--freeze", type=Path, required=True)
+    parser.add_argument("--events", type=Path, default=FIXTURE)
     args = parser.parse_args()
     tokenizer = tiktoken.get_encoding("o200k_base")
     with tempfile.TemporaryDirectory(prefix="exception-selector.", dir=args.trial) as directory:
-        print(json.dumps(run(Path(directory), args.trial, args.freeze, tokenizer.encode_ordinary), indent=2))
+        print(json.dumps(run(Path(directory), args.trial, args.freeze, tokenizer.encode_ordinary,
+                             fixture_path=args.events), indent=2))
