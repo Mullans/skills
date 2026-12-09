@@ -71,6 +71,9 @@ def read_json(path, *, limit=MAX_ACTIVITY_BYTES):
     return value
 
 
+RETRIEVAL_ALGORITHMS = {"legacy": 1, "lexical": 2, "fusion": 3}
+
+
 def configuration(e, root, home=None):
     root, home = Path(root).resolve(), home_path(home)
     values = dict(e.DEFAULT_CONFIG)
@@ -122,6 +125,9 @@ def configuration(e, root, home=None):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             issues.append({"path": sources[key], "error": f"{key} must be a nonnegative integer"})
             values[key] = e.DEFAULT_CONFIG[key]
+    if values["retrieval_ranking"] not in ("legacy", "lexical", "fusion"):
+        issues.append({"path": sources["retrieval_ranking"], "error": "invalid retrieval_ranking"})
+        values["retrieval_ranking"] = e.DEFAULT_CONFIG["retrieval_ranking"]
     executable = values.get("python_path")
     if not isinstance(executable, str) or not Path(executable).is_absolute() or not Path(executable).is_file():
         values["python_path"] = None
@@ -156,11 +162,11 @@ def exclude_private(root):
         raise ValueError("personal project configuration is not excluded from Git")
 
 
-def configure(e, root, *, home=None, scope="project", drafting=None, audit=None, diagnostics=None):
+def configure(e, root, *, home=None, scope="project", drafting=None, audit=None, diagnostics=None, ranking=None):
     root, home = Path(root).resolve(), home_path(home)
     if scope == "user" and drafting is not None:
         raise ValueError("drafting consent requires individual project configuration")
-    if drafting is None and audit is None and diagnostics is None:
+    if drafting is None and audit is None and diagnostics is None and ranking is None:
         return configuration(e, root, home)
     path = (home / ".agents/session-learning/config.json" if scope == "user"
             else e.store_path(root) / "config.local.json")
@@ -180,6 +186,8 @@ def configure(e, root, *, home=None, scope="project", drafting=None, audit=None,
             value["activity_audit_enabled"] = audit
         if diagnostics is not None:
             value["retrieval_diagnostics_enabled"] = diagnostics
+        if ranking is not None:
+            value["retrieval_ranking"] = ranking
         e._atomic_write_bytes(path, e._json_bytes(value))
     report = configuration(e, root, home)
     report["changed_file"] = str(path)
@@ -235,7 +243,7 @@ def record_retrieval_diagnostics(e, root, *, home, data_dir, host, event, mode, 
         catalog_sources = unknown_catalog_sources() if catalog_sources is None else catalog_sources
         if not valid_catalog_sources(catalog_sources):
             return
-        value = {"schema_version": 2, "algorithm_version": 1, "skill_version": e.SKILL_VERSION,
+        value = {"schema_version": 2, "algorithm_version": RETRIEVAL_ALGORITHMS[config["retrieval_ranking"]], "skill_version": e.SKILL_VERSION,
                  "catalog_sources": catalog_sources,
                  "created_at": now(), "host": host, "event": event, "selection_mode": mode,
                  "configuration": settings, "configuration_fingerprint": fingerprint(settings),
@@ -314,7 +322,7 @@ def retrieval_diagnostics(e, root, *, home=None, data_dir=None, limit=20):
                             "selection_mode", "configuration", "configuration_fingerprint", "catalog_fingerprint", "catalog_entries",
                             "counts", "decisions", "decisions_omitted"} | extra_fields
                         or (schema == 2 and not valid_catalog_sources(value["catalog_sources"]))
-                        or value["algorithm_version"] != 1
+                        or value["algorithm_version"] not in RETRIEVAL_ALGORITHMS.values()
                         or not e.SKILL_VERSION_PATTERN.fullmatch(value["skill_version"])
                         or value["host"] not in {"codex", "claude"}
                         or value["event"] not in {"UserPromptSubmit", "PreToolUse", "SessionStart"}
@@ -1287,6 +1295,7 @@ def add_parsers(subparsers):
             parser.add_argument("--drafting", choices=("on", "off"))
             parser.add_argument("--audit", choices=("on", "off"))
             parser.add_argument("--diagnostics", choices=("on", "off"))
+            parser.add_argument("--retrieval-ranking", choices=("legacy", "lexical", "fusion"))
         if name == "retrieval-diagnostics":
             parser.add_argument("--limit", type=int, default=20, help="Recent event details, 0..100; 0 gives summary only")
         if name in {"save-draft", "accept-draft"}:
@@ -1323,7 +1332,8 @@ def dispatch(e, args, root):
         return configure(e, root, home=args.home_dir, scope=args.scope,
                          drafting=None if args.drafting is None else args.drafting == "on",
                          audit=None if args.audit is None else args.audit == "on",
-                         diagnostics=None if args.diagnostics is None else args.diagnostics == "on")
+                         diagnostics=None if args.diagnostics is None else args.diagnostics == "on",
+                         ranking=args.retrieval_ranking)
     if args.command == "retrieval-diagnostics":
         return retrieval_diagnostics(e, root, limit=args.limit, **shared)
     if args.command == "pending-drafts":

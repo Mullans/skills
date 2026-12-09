@@ -2122,7 +2122,7 @@ class SessionLearningV2PackagingTests(unittest.TestCase):
         for manifest in manifests:
             version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
             self.assertEqual(session_learning.SKILL_VERSION, version)
-        self.assertEqual("0.8.4", session_learning.SKILL_VERSION)
+        self.assertEqual("0.8.5", session_learning.SKILL_VERSION)
 
     def test_current_local_store_guidance_documents_explicit_shared_readiness(self) -> None:
         for relative in ('references/authority-routing.md', 'references/catalog-lifecycle.md',
