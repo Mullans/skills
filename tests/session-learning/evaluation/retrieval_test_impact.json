@@ -1,0 +1,21 @@
+{
+  "rubric": {
+    "1": "Display or interaction defect. Changes zero durable records, access decisions, or underlying results.",
+    "2": "Incorrect result or blocked operation. Fails a check on a result, report, release, or retry. The affected output can be regenerated or the operation repeated from intact inputs.",
+    "4": "Durable state or authority failure. A fixture detects unintended record deletion or overwrite, lost historical evidence, or a stale allow decision after revocation."
+  },
+  "lessons": {
+    "bundle-signature": [2, "Archive verification against the published signature fails."],
+    "color-fallback": [1, "A transparent chart series is visibly rendered."],
+    "row-removal": [4, "At least one row outside the partial refresh is deleted."],
+    "markdown-fence": [1, "At least one fenced example escapes its code block in rendered documentation."],
+    "access-epoch": [4, "A revoked principal receives an allow decision from the prior permission epoch."],
+    "annotation-position": [2, "A saved note anchors to a different text region after rotating the page."],
+    "sampling-denominator": [2, "The combined rate differs from total successes divided by total observations, or a zero denominator yields a numeric rate."],
+    "retry-after": [2, "The client makes a retry before the valid server-specified deadline."],
+    "undo-audit": [4, "Undo removes an audit event or replaces a concurrently updated durable value."],
+    "file-format-prefix": [2, "A valid renamed file fails to open or is sent to a parser for a different format."],
+    "list-selection": [1, "Reordering highlights a different entity or deleting the selected entity leaves a stale highlight."],
+    "elapsed-display": [1, "The displayed elapsed time for a 26-hour job wraps to two hours."]
+  }
+}

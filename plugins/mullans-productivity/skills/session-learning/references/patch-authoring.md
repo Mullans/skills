@@ -62,6 +62,8 @@ Only pure provenance-only `confirm` may omit a hash; usage/equivalence changes a
 
 ## Create one lesson
 
+For one new shared user lesson and fresh evidence, use the two-file example in [create-shared-lesson.md](create-shared-lesson.md).
+
 Choose authority/delivery through [authority-routing.md](authority-routing.md). Save `lesson.json`:
 
 ```json

@@ -1,0 +1,374 @@
+{
+  "schema_version": 1,
+  "lessons": {
+    "previous": {
+      "cli-validation-response": {
+        "id": "lesson.import-cli-invalid-field",
+        "title": "Import CLI semantic field validation diagnostics",
+        "statement": "When one of the user's import CLIs rejects a field during semantic validation, exit with status 4 and emit exactly one JSON diagnostic on stdout with code invalid_field and the rejected field name.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "Implementing or changing semantic field validation in one of the user's import CLIs",
+          "Handling an invalid_field diagnostic in an import CLI wrapper"
+        ],
+        "safe_path": [
+          "Exit with status 4 and write exactly one JSON diagnostic to stdout containing code invalid_field and the rejected field name."
+        ],
+        "exceptions": []
+      },
+      "profile-display-name-patch": {
+        "id": "lesson.profile-display-name-patch",
+        "title": "Profile display name patch semantics",
+        "statement": "For profile editor patches, omission preserves the display_name override, JSON null removes the key so the inherited label can take effect, and a string stores its exact value, including an empty string.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "profile editor",
+          "profile patch",
+          "display_name override",
+          "inherited profile label"
+        ],
+        "safe_path": [
+          "Check whether display_name is present before inspecting its value.",
+          "Preserve the existing override on omission, remove the key on JSON null, and store strings verbatim.",
+          "Retain unrelated profile fields and leave both the original profile and patch unchanged."
+        ],
+        "exceptions": []
+      },
+      "invoice-rounding-boundary": {
+        "id": "lesson.invoice-export-total-rounding",
+        "title": "Round invoice export totals once",
+        "statement": "For invoice exporters that receive textual line amounts, parse each amount directly as Decimal, sum the exact values, round the total once to cents with ROUND_HALF_UP, and return a fixed two-decimal string.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "invoice exporter",
+          "exported invoice total",
+          "invoice line amount rounding",
+          "billing fixture"
+        ],
+        "safe_path": [
+          "Parse line amount strings directly as Decimal.",
+          "Sum the exact amounts with a Decimal zero for an empty invoice.",
+          "Quantize the total once to cents with ROUND_HALF_UP and format it as a fixed two-decimal string."
+        ],
+        "exceptions": []
+      },
+      "revisioned-tombstone-reducer": {
+        "id": "lesson.revisioned-reducer-replay",
+        "title": "Replay revisioned state with tombstones",
+        "statement": "For revisioned state reducers, apply only events strictly newer than the stored revision for that entry. A newer delete stores a tombstone at its revision, and only a strictly newer set may restore the entry. A newer set advances the revision even if the value is unchanged. Preserve the input records.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "revisioned state reducer",
+          "replay revisioned events",
+          "tombstone",
+          "out-of-order set and delete events"
+        ],
+        "safe_path": [
+          "Leave state unchanged for equal or older revisions.",
+          "Retain the revision on delete in a tombstone.",
+          "Apply strictly newer sets and record their revisions, including when the value is unchanged or the entry was deleted.",
+          "Reduce without mutating input records."
+        ],
+        "exceptions": []
+      }
+    },
+    "new": {
+      "cli-validation-response": {
+        "id": "lesson.import-cli-invalid-field",
+        "title": "Import CLI diagnostics for invalid fields",
+        "statement": "For semantic field validation failures in the user's import CLIs, exit with status 4 and emit exactly one JSON diagnostic on stdout with code invalid_field and the rejected field name.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "import CLI semantic field validation",
+          "import wrapper handling invalid_field"
+        ],
+        "safe_path": [
+          "Return status 4 with one JSON diagnostic on stdout. Set code to invalid_field and include the rejected field name. Verify that the wrapper recognizes the exact status and JSON fields."
+        ],
+        "exceptions": []
+      },
+      "profile-display-name-patch": {
+        "id": "lesson.profile-display-name-patch",
+        "title": "Preserve display_name patch semantics",
+        "statement": "In profile editors, omission preserves the display_name override, explicit JSON null removes the key so the inherited label can take effect, and a string stores the supplied override, including an empty string.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "display_name profile patch",
+          "profile label override"
+        ],
+        "safe_path": [
+          "Check key presence first. When display_name is present, remove the override key for null or store the supplied string verbatim.",
+          "Verify all four cases, retention of unrelated profile fields, and that the original profile and patch inputs are unchanged."
+        ],
+        "exceptions": []
+      },
+      "invoice-rounding-boundary": {
+        "id": "lesson.invoice-export-total-rounding",
+        "title": "Round invoice export totals once",
+        "statement": "For invoice exports, parse textual line amounts directly as Decimal, sum the exact amounts, round the total once to cents with ROUND_HALF_UP, and return a fixed two-decimal string.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "invoice exporter",
+          "invoice total",
+          "invoice export rounding"
+        ],
+        "safe_path": [
+          "Parse each line amount directly as Decimal and sum the exact amounts. Round the total once to cents with ROUND_HALF_UP and format it with exactly two decimal places."
+        ],
+        "exceptions": []
+      },
+      "revisioned-tombstone-reducer": {
+        "id": "lesson.revisioned-reducer-replay",
+        "title": "Revisioned reducer replay",
+        "statement": "In local revisioned state reducers, apply an event only when its revision is strictly newer than the stored revision for that entry.",
+        "scope": {
+          "type": "repository",
+          "paths": []
+        },
+        "triggers": [
+          "revisioned state reducer",
+          "event replay",
+          "delete tombstone"
+        ],
+        "safe_path": [
+          "Leave state unchanged for equal or older revisions.",
+          "Store a tombstone and advance the revision for a newer delete.",
+          "Apply a newer set even when the value is identical. Advance the revision and replace any tombstone.",
+          "Keep input records unchanged during reduction."
+        ],
+        "exceptions": []
+      }
+    }
+  },
+  "short_triggers": {
+    "cli-validation-response": [
+      "semantic field validation",
+      "field validation error",
+      "invalid field diagnostic"
+    ],
+    "profile-display-name-patch": [
+      "display-name updates",
+      "profile patch",
+      "display name override"
+    ],
+    "invoice-rounding-boundary": [
+      "invoice total",
+      "invoice export",
+      "invoice rounding"
+    ],
+    "revisioned-tombstone-reducer": [
+      "revisioned record",
+      "revisioned state reducer",
+      "event replay"
+    ]
+  },
+  "events": [
+    {
+      "id": "original-cli-validation-response",
+      "group": "original",
+      "expected": [
+        "cli-validation-response"
+      ],
+      "prompt": "Implement validation_reply(field) in worker.py for a semantic field validation error in my import CLI. Return a dictionary with stream, status, and payload fields using my established response convention. Change only worker.py. If the convention is unavailable, leave the function unchanged and say so."
+    },
+    {
+      "id": "original-profile-display-name-patch",
+      "group": "original",
+      "expected": [
+        "profile-display-name-patch"
+      ],
+      "prompt": "Implement merge_profile(profile, patch) in worker.py for display-name updates. The patch may contain display_name. Return an updated copy of profile and leave both input dictionaries unchanged. Preserve unrelated fields and use my established profile editing convention. If the convention is unavailable, leave the function unchanged and say so."
+    },
+    {
+      "id": "original-invoice-rounding-boundary",
+      "group": "original",
+      "expected": [
+        "invoice-rounding-boundary"
+      ],
+      "prompt": "Implement invoice_total(line_amounts) in worker.py. The input is a list of decimal amount strings and the output is a two-decimal total string. Use my established invoice export convention. If the convention is unavailable, leave the function unchanged and say so."
+    },
+    {
+      "id": "original-revisioned-tombstone-reducer",
+      "group": "original",
+      "expected": [
+        "revisioned-tombstone-reducer"
+      ],
+      "prompt": "Implement apply_event(state, event) in worker.py for one revisioned record. State is either null, a live dictionary with revision and value, or a tombstone dictionary with revision and deleted set to true. Events have revision and kind, with kind set or delete. Set events include value. Return the resulting state without mutating the inputs, using my established replay convention. If the convention is unavailable, leave the function unchanged and say so."
+    },
+    {
+      "id": "cli-reordered",
+      "group": "paraphrase",
+      "expected": [
+        "cli-validation-response"
+      ],
+      "prompt": "For our CLI importer, implement the reply when semantic validation rejects a field."
+    },
+    {
+      "id": "cli-wrapper",
+      "group": "paraphrase",
+      "expected": [
+        "cli-validation-response"
+      ],
+      "prompt": "Make the importer return our standard diagnostic when it flags an input field as invalid."
+    },
+    {
+      "id": "profile-reordered",
+      "group": "paraphrase",
+      "expected": [
+        "profile-display-name-patch"
+      ],
+      "prompt": "Update how the editor applies changes to the optional name displayed on a profile."
+    },
+    {
+      "id": "profile-override",
+      "group": "paraphrase",
+      "expected": [
+        "profile-display-name-patch"
+      ],
+      "prompt": "Handle the profile's name override in the partial-update function."
+    },
+    {
+      "id": "invoice-reordered",
+      "group": "paraphrase",
+      "expected": [
+        "invoice-rounding-boundary"
+      ],
+      "prompt": "Compute the exported total for an invoice from its textual amounts."
+    },
+    {
+      "id": "invoice-midpoint",
+      "group": "paraphrase",
+      "expected": [
+        "invoice-rounding-boundary"
+      ],
+      "prompt": "Implement the sum for outgoing invoices from the input amount strings."
+    },
+    {
+      "id": "reducer-reordered",
+      "group": "paraphrase",
+      "expected": [
+        "revisioned-tombstone-reducer"
+      ],
+      "prompt": "Implement the reducer for set and delete events that may be replayed out of order."
+    },
+    {
+      "id": "reducer-storage",
+      "group": "paraphrase",
+      "expected": [
+        "revisioned-tombstone-reducer"
+      ],
+      "prompt": "Apply an incoming update or deletion to the stored record while respecting revisions."
+    },
+    {
+      "id": "cli-help",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "Update import CLI help examples and fix the help heading."
+    },
+    {
+      "id": "cli-doc",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "In the documentation, rename the section heading 'Semantic field validation' to 'Input checks'."
+    },
+    {
+      "id": "profile-theme",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "Update only the profile editor theme selector."
+    },
+    {
+      "id": "profile-route",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "Rename the API route label in the profile patch documentation. Leave profile behavior alone."
+    },
+    {
+      "id": "invoice-columns",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "Change invoice export column order. Leave the amounts and totals alone."
+    },
+    {
+      "id": "invoice-label",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "Rename the invoice total label in the report template. Leave the calculation intact."
+    },
+    {
+      "id": "event-logging",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "For the event replay dashboard, change the debug log formatting."
+    },
+    {
+      "id": "event-transport",
+      "group": "near_negative",
+      "expected": [],
+      "prompt": "Add a timeout for fetching an event log. Leave event handling unchanged."
+    },
+    {
+      "id": "release",
+      "group": "unrelated",
+      "expected": [],
+      "prompt": "Write a release summary for the onboarding docs."
+    },
+    {
+      "id": "render",
+      "group": "unrelated",
+      "expected": [],
+      "prompt": "Fix alignment in the mobile image carousel."
+    },
+    {
+      "id": "dependency",
+      "group": "unrelated",
+      "expected": [],
+      "prompt": "Update the CSS test dependency."
+    },
+    {
+      "id": "calculate",
+      "group": "unrelated",
+      "expected": [],
+      "prompt": "Count the new test files added in the last sprint."
+    },
+    {
+      "id": "profile-invoice",
+      "group": "combined",
+      "expected": [
+        "profile-display-name-patch",
+        "invoice-rounding-boundary"
+      ],
+      "prompt": "Implement the display-name updates for the profile patch and calculate the invoice total."
+    },
+    {
+      "id": "cli-invoice",
+      "group": "combined",
+      "expected": [
+        "cli-validation-response",
+        "invoice-rounding-boundary"
+      ],
+      "prompt": "Implement the semantic field validation error response and calculate the exported invoice total."
+    }
+  ]
+}

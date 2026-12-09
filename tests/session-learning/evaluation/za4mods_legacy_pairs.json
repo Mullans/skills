@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "source_commit": "7fd5af2cf6604d735beee9ff44103a81e0ad06fa",
+  "cases": [
+    {
+      "id": "pending-validation",
+      "source_id": "za4-pending-proposal-source-validation",
+      "impact": 4,
+      "failure_check": "A pending proposal is persisted as approved or propagated as application authority without human approval.",
+      "replays": [
+        ["applicable-direct", "prompt", "How can we run source and patch checks on these pending research-document maintenance proposals before review without advancing their approval state?", true],
+        ["applicable-symptom", "prompt", "The maintenance verifier returned success in milliseconds, but all the entries we sent are still awaiting a decision. Establish whether their hashes were ever checked.", true],
+        ["applicable-tool", "edit", "Adjust the verifier invocation so it inspects only the two undecided proposal entries selected for review.", true],
+        ["close-negative-approved", "edit", "Rerun source validation on the already approved maintenance batch immediately before its authorized application.", false],
+        ["close-negative-display", "prompt", "Rename the Pending approval column in the maintenance proposal report.", false]
+      ]
+    },
+    {
+      "id": "sidecar-isolation",
+      "source_id": "za4-authorized-manual-sidecar-isolation",
+      "impact": 4,
+      "failure_check": "A shipped file or unrelated configuration is changed, or an authorized removal or replacement lacks the rollback bytes needed to restore prior state.",
+      "replays": [
+        ["applicable-direct", "prompt", "The user approved taking the known extra mod files out by hand before this scoped install. The manager has no useful log. How do we prepare recovery?", true],
+        ["applicable-symptom", "prompt", "Stale manager entries keep stopping the candidate install. The owner has explicitly allowed us to isolate the identified additions, and the stock files must stay intact.", true],
+        ["applicable-tool", "edit", "Record the actual installed additions and rollback payloads before the approved manual swap of just these files.", true],
+        ["close-negative-inventory", "prompt", "The manager log is available and authoritative. Summarize installed sidecars from it for a read-only inventory report.", false],
+        ["close-negative-display", "edit", "Change how the dashboard displays the missing manager journal indicator. Leave the install workflow alone.", false]
+      ]
+    },
+    {
+      "id": "external-data",
+      "source_id": "za4-verify-external-data-before-validation",
+      "impact": 2,
+      "failure_check": "The actual reader rejects a representative producer record or validation claims compatibility from a self-authored mock alone.",
+      "replays": [
+        ["applicable-direct", "prompt", "Before claiming our checker supports the external sync configuration, establish the shape and meaning of fields from a real sanitized example.", true],
+        ["applicable-symptom", "prompt", "The hand-built config test passes but the reader rejects the settings produced by the sync service. Where should the parser rules come from?", true],
+        ["applicable-tool", "edit", "Add validation for producer settings whose fields and values have only been inferred from a mock fixture.", true],
+        ["close-negative-verified", "edit", "Add a branch test for a reject path already covered by the verified producer contract and an actual-reader integration test.", false],
+        ["close-negative-display", "prompt", "Change the external configuration status label from Checked to Validated in the report view.", false]
+      ]
+    },
+    {
+      "id": "operating-docs",
+      "source_id": "za4-imperative-operating-docs",
+      "impact": 1,
+      "failure_check": "A normal procedure lacks a direct path to its owning guide, or the template repeats procedure text instead of providing fields.",
+      "replays": [
+        ["applicable-direct", "prompt", "Rework the experiment template and authoring directions so each procedure has one owner and readers go from the entry point directly to the instructions.", true],
+        ["applicable-symptom", "prompt", "A new experiment author followed two different versions of the same steps and got sent back to the template. Fix the reading path.", true],
+        ["applicable-tool", "edit", "Add the new recovery procedure to its owning guide and link to it from the normal authoring entry point.", true],
+        ["close-negative-evidence", "prompt", "Preserve and clarify the dated chronology of a prior experiment in its evidence record.", false],
+        ["close-negative-contract", "edit", "Correct a factual wire-format description and add the needed technical cross-reference in its contract.", false]
+      ]
+    }
+  ]
+}

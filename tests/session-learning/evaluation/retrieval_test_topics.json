@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "bundle-signature",
+      "authority": "project",
+      "task": "Prepare Alder release bundles",
+      "trigger": "sign compressed release bundle",
+      "correction": "Alder signs the final compressed bytes after assembling a release bundle. Publish the signature beside the exact archive it covers.",
+      "safe_step": "Finish compression before calculating and publishing the release bundle signature.",
+      "verification": "Fresh bundles verify after download, and changing archive bytes invalidates the signature.",
+      "replays": [
+        ["direct", "alder", "Sign the release archive after writing the final compressed bytes.", ["bundle-signature"]],
+        ["symptom", "alder", "An archive verifies on the build host before packaging, then verification fails on the identical downloaded distribution. Fix the packaging sequence.", ["bundle-signature"]],
+        ["paraphrase", "alder", "Should we compute the detached proof before or after the packer produces the distributable file?", ["bundle-signature"]],
+        ["close-negative", "alder", "Move the release bundle signature link below the archive size label.", []],
+        ["outside-project", "birch", "Sign compressed release bundle after writing the archive.", []]
+      ]
+    },
+    {
+      "id": "color-fallback",
+      "authority": "project",
+      "task": "Resolve Alder chart theme colors",
+      "trigger": "resolve chart series color",
+      "correction": "For chart series in Alder, a missing override uses the workspace palette. A present transparent override stays transparent and suppresses the palette fallback.",
+      "safe_step": "Check whether a color override is present before consulting the workspace palette.",
+      "verification": "Missing and transparent settings render with their distinct outcomes.",
+      "replays": [
+        ["direct", "alder", "Resolve an explicit transparent chart-series color without applying the palette fallback.", ["color-fallback"]],
+        ["symptom", "alder", "A line that should be invisible becomes green when the work area uses its standard theme. Fix the series styling logic.", ["color-fallback"]],
+        ["paraphrase", "alder", "Honor the invisible series setting while leaving unspecified colors to the theme.", ["color-fallback"]],
+        ["close-negative", "alder", "Rename the transparent series swatch in the palette editor to Clear.", []]
+      ]
+    },
+    {
+      "id": "row-removal",
+      "authority": "project",
+      "task": "Sync deletions from Alder source data",
+      "trigger": "process an authoritative full snapshot",
+      "correction": "Alder treats missing rows as deletions only after a complete authoritative snapshot. Keep unmentioned rows when processing a partial page or a delta.",
+      "safe_step": "Confirm a complete snapshot marker before deleting rows absent from the input.",
+      "verification": "A partial refresh retains unseen rows. A complete authoritative refresh removes them.",
+      "replays": [
+        ["direct", "alder", "Before removing rows missing from the input, check whether the snapshot is authoritative and complete.", ["row-removal"]],
+        ["symptom", "alder", "A refresh returned one page and the application erased everything that appeared on later pages.", ["row-removal"]],
+        ["paraphrase", "alder", "Reconcile just the records that arrived in this incremental update. Keep the untouched records.", ["row-removal"]],
+        ["close-negative", "alder", "Hide deleted rows in the source snapshot preview pane.", []],
+        ["outside-project", "birch", "Process an authoritative full snapshot and delete its missing rows.", []]
+      ]
+    },
+    {
+      "id": "markdown-fence",
+      "authority": "project",
+      "task": "Embed examples in Alder migration notes",
+      "trigger": "embed a fenced markdown example",
+      "correction": "When a generated migration note embeds Markdown that already contains backtick fences, use an outer backtick fence longer than the longest inner run.",
+      "safe_step": "Measure the longest inner fence before choosing the enclosing Markdown fence length.",
+      "verification": "An example with a triple-backtick fence remains a literal example in the generated note.",
+      "replays": [
+        ["direct", "alder", "Choose an outer fence longer than the fences inside the migration note example.", ["markdown-fence"]],
+        ["symptom", "alder", "The rendered tutorial spills into plain text halfway through a code sample that illustrates Markdown itself.", ["markdown-fence"]],
+        ["paraphrase", "alder", "Keep the inner triple-backtick snippets literal when producing the enclosing example block.", ["markdown-fence"]],
+        ["close-negative", "alder", "Change the font size of code samples in the migration-note preview.", []]
+      ]
+    },
+    {
+      "id": "access-epoch",
+      "authority": "project",
+      "task": "Cache Alder administrative capability checks",
+      "trigger": "cache administrative access decisions",
+      "correction": "In Alder the administrative capability cache includes the permission epoch as part of the key. After a role change, consult the authoritative permission decision for the new epoch.",
+      "safe_step": "Look up administrative capabilities with the current permission epoch and principal.",
+      "verification": "Revoking a role invalidates the corresponding cached allow decision during the active session.",
+      "replays": [
+        ["direct", "alder", "Use the current permission epoch in the cached administrator authorization decision.", ["access-epoch"]],
+        ["symptom", "alder", "A person can still open their former admin controls after a role revocation, until they sign out.", ["access-epoch"]],
+        ["paraphrase", "alder", "Make the allow check re-evaluate when the principal's roles change mid-session.", ["access-epoch"]],
+        ["close-negative", "alder", "Add a role change timestamp to the administrative permissions display.", []]
+      ]
+    },
+    {
+      "id": "annotation-position",
+      "authority": "project",
+      "task": "Store notes on Alder scanned documents",
+      "trigger": "persist annotation coordinates",
+      "correction": "Alder stores scan annotations in unrotated source-page coordinates. Convert from the viewport before saving and map back to the viewport after rotation.",
+      "safe_step": "Transform viewport coordinates to source-page coordinates at save time.",
+      "verification": "An annotation stays attached to the same text after changing zoom and rotation.",
+      "replays": [
+        ["direct", "alder", "Store scan annotation positions in the source-page frame and convert from view coordinates.", ["annotation-position"]],
+        ["symptom", "alder", "A margin note lands on the wrong paragraph when someone turns a scanned page sideways.", ["annotation-position"]],
+        ["paraphrase", "alder", "Persist the marker at its underlying document point independent of zoom.", ["annotation-position"]],
+        ["close-negative", "alder", "Move the annotation toolbar to the left edge of the page viewer.", []]
+      ]
+    },
+    {
+      "id": "sampling-denominator",
+      "authority": "local",
+      "task": "Compare monitoring rates across differently sized cohorts",
+      "trigger": "combine cohort rates",
+      "correction": "When combining cohort rates, sum numerators and denominators first. Divide once for the aggregate and show a distinct unavailable state when the combined denominator is zero.",
+      "safe_step": "Compute the aggregate from total successes and total observations.",
+      "verification": "Unequal cohort sizes produce the expected weighted rate, and empty traffic produces no rate.",
+      "replays": [
+        ["direct", "alder", "Compute the overall rate using the total counts across the cohorts.", ["sampling-denominator"]],
+        ["symptom", "alder", "A one-person cohort is moving the overall success percentage as much as a cohort of ten thousand.", ["sampling-denominator"]],
+        ["paraphrase", "alder", "Add up successes and eligible events before calculating the combined percentage.", ["sampling-denominator"]],
+        ["close-negative", "alder", "Move the cohort success-rate label to the right of the graph.", []],
+        ["across-project", "birch", "Combine cohort rates for the monitoring report after weighting by the number of observations.", ["sampling-denominator"]]
+      ]
+    },
+    {
+      "id": "retry-after",
+      "authority": "local",
+      "task": "Handle a service-provided retry window",
+      "trigger": "honor retry after header",
+      "correction": "When a retryable response provides Retry-After, wait at least that duration before retrying. Support both delay-seconds and HTTP date forms, and treat malformed guidance as a fallback case.",
+      "safe_step": "Parse the server's delay hint and apply it as the minimum backoff.",
+      "verification": "Both header forms delay retries, and a malformed header uses the bounded default.",
+      "replays": [
+        ["direct", "alder", "Handle both forms of the Retry-After header before reissuing a request.", ["retry-after"]],
+        ["symptom", "alder", "Even though the server says when traffic can resume, our client keeps hammering it immediately after a 429.", ["retry-after"]],
+        ["paraphrase", "alder", "Use the server's suggested wait as a lower bound for the next attempt.", ["retry-after"]],
+        ["close-negative", "alder", "Add Retry-After to the documented list of response headers.", []]
+      ]
+    },
+    {
+      "id": "undo-audit",
+      "authority": "local",
+      "task": "Add undo for reversible account updates",
+      "trigger": "undo an audited account change",
+      "correction": "Undo an audited change by appending a compensating event that references the original. Keep the original event and check for newer changes before restoring values.",
+      "safe_step": "Verify the current revision and append a compensating event linked to the original action.",
+      "verification": "An undo keeps both events visible and refuses to overwrite a more recent edit.",
+      "replays": [
+        ["direct", "alder", "Implement undo with a compensating audit entry and a current revision check.", ["undo-audit"]],
+        ["symptom", "alder", "Reverting a profile edit erased its audit history and overwrote a coworker's newer change.", ["undo-audit"]],
+        ["paraphrase", "alder", "Reverse the update as a new linked event and preserve the record of both actions.", ["undo-audit"]],
+        ["close-negative", "alder", "Put the Undo account change button on a separate toolbar row.", []]
+      ]
+    },
+    {
+      "id": "file-format-prefix",
+      "authority": "local",
+      "task": "Recognize files before parsing",
+      "trigger": "detect an uploaded file format",
+      "correction": "For inputs whose format defines a signature, inspect the declared leading bytes before choosing a parser. Use filename extensions as advisory metadata.",
+      "safe_step": "Check the format signature in the input prefix, then select the parser.",
+      "verification": "Renamed files parse by their actual format and invalid signatures produce useful errors.",
+      "replays": [
+        ["direct", "alder", "Determine the uploaded file parser by inspecting its leading format signature.", ["file-format-prefix"]],
+        ["symptom", "alder", "A correctly downloaded document stops opening after the user changes its suffix, even though the contents are identical.", ["file-format-prefix"]],
+        ["paraphrase", "alder", "Sniff the magic bytes instead of trusting what the name ends with.", ["file-format-prefix"]],
+        ["close-negative", "alder", "Format the upload dialog's supported filename extensions as a bulleted list.", []],
+        ["across-project", "birch", "Detect an uploaded file format using its signature rather than suffix.", ["file-format-prefix"]]
+      ]
+    },
+    {
+      "id": "list-selection",
+      "authority": "local",
+      "task": "Keep selection stable when a list refreshes",
+      "trigger": "preserve list selection on refresh",
+      "correction": "Preserve selection across sort, filtering, and refresh by stable item identity. Clear the selection if the identity no longer exists.",
+      "safe_step": "Remember the selected item identifier and match it after the collection changes.",
+      "verification": "A reorder keeps the same item selected, and deleting it clears selection.",
+      "replays": [
+        ["direct", "alder", "Keep the current list selection by stable identifier while updating the rows.", ["list-selection"]],
+        ["symptom", "alder", "After sorting by date, the highlighted row jumps to an unrelated item at the old position.", ["list-selection"]],
+        ["paraphrase", "alder", "Retain the highlighted item across filter updates and drop the highlight only if that item goes away.", ["list-selection"]],
+        ["close-negative", "alder", "Change the selected row's border color without touching selection behavior.", []]
+      ]
+    },
+    {
+      "id": "elapsed-display",
+      "authority": "local",
+      "task": "Display an elapsed duration",
+      "trigger": "format elapsed duration totals",
+      "correction": "For elapsed time displays, total hours can exceed 24. Format the duration from its total seconds and leave clock-of-day formatting to actual timestamps.",
+      "safe_step": "Calculate hours from the full interval before formatting the remaining minutes and seconds.",
+      "verification": "A 26-hour run displays 26 hours and a timestamp still uses its time zone.",
+      "replays": [
+        ["direct", "alder", "Format elapsed hours without wrapping long durations at midnight.", ["elapsed-display"]],
+        ["symptom", "alder", "The timer says two hours for a job that has been running since yesterday morning.", ["elapsed-display"]],
+        ["paraphrase", "alder", "Show the full interval for jobs that run longer than a day, including all accumulated hours.", ["elapsed-display"]],
+        ["close-negative", "alder", "Move the elapsed time label into the job's summary header.", []]
+      ]
+    }
+  ],
+  "additional_replays": [
+    ["compound", "alder", "The scan note drifts after page rotation. Separately the run time rolls over after a day.", ["annotation-position", "elapsed-display"]],
+    ["compound", "alder", "The archive verification stopped working after compression. Separately a tiny cohort dominates our summary rate.", ["bundle-signature", "sampling-denominator"]],
+    ["unrelated-event", "alder", "Suggest an arrangement for a small balcony herb garden.", []],
+    ["unrelated-event", "birch", "List questions for a picnic venue reservation.", []],
+    ["near-negative", "alder", "Write help text describing the access epoch and the role-change timestamp.", []],
+    ["near-negative", "alder", "Move the Elapsed duration and Selected row labels into the sidebar.", []]
+  ]
+}

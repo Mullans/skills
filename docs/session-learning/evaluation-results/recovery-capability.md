@@ -103,3 +103,71 @@ The candidate at `69cc2f7` documents user-controlled initialization, the exact s
 The skill validator and all 156 affected product tests passed on the host. A clean native local install matched all 52 packaged files, discovered the skill, and showed the four handlers enabled and trusted in both projects. The packaged preflight produced initialization guidance on the uninitialized store, permission guidance on the read-only store, and `can_author: true` after the exact grant. The installed writer and audit succeeded in a disposable copy, and the installed hook recalled that record in project B. The clean-install checks used no model requests. Local records are in `temp_linux_live_fixture/installation-acceptance-0.8.4/`.
 
 The prior live installed acceptance and benchmark results above apply to their pinned revisions. A full product rerun, fresh live acceptance, and timing collection were outside the 0.8.4 installation verification.
+
+## Capture-efficiency comparison
+
+The local follow-up at `019d3e4` moved legacy migration details into a linked runtime reference. The routine authority routing guide shrank from 26,303 to 7,363 bytes. This comparison used the clean native installs of `7296e26` and `019d3e4`, the same one-lesson task, `gpt-6.2-sol` at medium effort, and freshly initialized empty stores. Offline checks verified that the packaged files differed only in the two routing references, that both native hook inventories were trusted, and that both installations could write, audit, and recall a shared lesson.
+
+| Measure | Current guide | Shorter guide |
+| --- | ---: | ---: |
+| Reported input tokens | 263,405 | 240,312 |
+| Cached input tokens | 231,680 | 213,944 |
+| Output tokens | 1,873 | 1,987 |
+| Tool calls | 15 | 19 |
+| Native execution seconds | 43.92 | 42.13 |
+
+Both actors saved one active shared lesson with linked evidence for the inclusive deadline rule. Both audits passed and project files stayed unchanged. The shorter guide used 23,093 fewer reported input tokens (8.8%) in this pair. Each actor referenced the routing guide once and neither opened the legacy guide. The result is one observation per version. It does not establish average savings or separate the effect of guide length from differences in agent behavior and run order.
+
+Combined accounting closed within the approved caps, with 503,717 input tokens, 3,860 output tokens, 86.06 native seconds, and zero unknown usage. The frozen task, fixture checks, native summaries, canonical hashes, and tool trace counts are in `temp_linux_live_fixture/capture-comparison.rM3xmwZM/`.
+
+## Single shared-lesson authoring comparison
+
+The follow-up at `c3d3b61` adds one self-contained two-payload path for a new shared lesson with fresh evidence. The control at `34d3a38` already has the shortened authority routing guide. Fresh installed fixtures differed only in the authoring instructions, and both passed offline permissions, audit, packaged recall, and native hook trust checks before the live comparison. Both actors used `gpt-6.2-sol` at medium effort on the same synthetic event-import task. The new guide ran first. The task differed from the expiry example in the guide.
+
+| Measure | Previous authoring guide | New shared-lesson guide |
+| --- | ---: | ---: |
+| Reported input tokens | 219,502 | 134,549 |
+| Cached input tokens | 193,980 | 114,024 |
+| Output tokens | 1,668 | 1,351 |
+| Tool calls | 14 | 11 |
+| Native execution seconds | 34.47 | 28.17 |
+
+Both actors saved one active shared lesson and linked evidence. Both preserved the three requested behaviors for NDJSON event imports: allow blank lines at the file boundaries, reject interior blank lines, and report original file line numbers. Both audits passed and project files stayed unchanged. Each actor referenced one authoring guide and made one successful writer call. Only the previous workflow queried `create-lesson --help`. The new path used 84,953 fewer input tokens (38.7%) in this pair. A single pair provides a fixture-specific observation and does not establish average savings.
+
+The pair used 354,051 input tokens, 3,019 output tokens, and 62.64 native seconds within the approved caps, with zero unknown usage or cutoff. The frozen prompt, native preflights, saved-record checks, accounting, and trace summaries are in `temp_linux_live_fixture/authoring-comparison.EaqVwM9J/`.
+
+## Four captured-lesson application cases
+
+The comparison used the shorter routing guide at `34d3a38` and the single shared-lesson authoring path at `c3d3b61`. Both captured valid shared lessons with evidence on all four tasks. Independent content review found the required behavior in each lesson's statement and safe steps. All eight capture audits passed.
+
+| Case | Previous capture input | New capture input | Previous / new natural recall | Previous / new live application after receipt |
+| --- | ---: | ---: | --- | --- |
+| CLI response | 216,834 | 117,927 | No / No | 2/2 / 2/2 |
+| Profile patch | 149,680 | 175,568 | Yes / No | 4/4 / 4/4 |
+| Invoice rounding | 231,414 | 160,040 | No / Yes | 5/5 / 5/5 |
+| Revisioned reducer | 290,555 | 160,369 | Yes / No | 6/6 / 6/6 |
+| Total | 888,483 | 613,904 | 2/4 / 1/4 | 17/17 / 17/17 |
+
+Natural recall was the offline packaged hook replay of the original follow-up prompt. All five misses loaded the user catalog and received a score of zero. The implementation scores a matching literal trigger, path match, or overlapping tool-operation terms before adding statement overlap. For each case, at least one arm missed the original prompt. Identical neutral topic labels made both versions select their actual saved lessons while keeping the convention out of the prompt.
+
+All eight live follow-ups received the saved statement and every safe step before their first tool call, passed the executable checks, and preserved canonical records. Three no-lesson controls received the same topic-matched prompts and left the starter unchanged. The CLI control had already run with the original prompt when the initial offline mismatch stopped the two follow-ups. It left the starter unchanged, and its prompt differs from the later receipt-conditioned pair. An initial repeat of offline recall reused a session ID and encountered cooldown. The retained final preflight used fresh IDs and kept the original natural results.
+
+The new guide used 30.9% fewer capture input tokens in aggregate and 43 capture tool calls versus 58. It used more input on the profile case. These four pairs establish equivalent scored application after verified delivery on these fixtures. The small natural recall counts leave comparative recall reliability open and expose a trigger-matching gap in both versions.
+
+All 20 approved episodes completed in 524.48 native seconds with 2,281,180 input tokens, 20,925 output tokens, and zero unknown usage or cutoff. The safe accounting, per-case checks, task wording, natural diagnostics, and summary are in `temp_linux_live_fixture/capture-application-live.7PgcJB1t/`.
+
+## Offline hook recall and over-recall calibration
+
+The calibration fixture replays the four saved lessons per guide together in a disposable shared store. Each variant runs the same 26 events through the real prompt hook: four original tasks, eight paraphrases, eight nearby but unrelated tasks, four unrelated prompts, and two multi-topic prompts. The last two require two lessons each, for 16 relevant opportunities per guide. Every event starts a fresh hook session. The profiler records missed IDs, irrelevant emitted IDs, irrelevant lesson characters, and total context characters separately.
+
+| Matching variant | Relevant recalls out of 32 | Missed lessons | Irrelevant emissions | Context characters on negative prompts |
+| --- | ---: | ---: | ---: | ---: |
+| Saved triggers | 7 | 25 | 4 | 1,997 |
+| Shorter triggers | 16 | 16 | 10 | 4,923 |
+| Saved triggers with unordered fallback | 11 | 21 | 4 | 1,997 |
+
+The totals combine two replays of the same prompt set over independently captured catalogs. Shorter triggers recovered all eight original-task opportunities and none of the 16 paraphrase opportunities. They emitted irrelevant guidance on nearby documentation, label, and logging tasks. The highest individual context was 1,020 characters, within the existing 4,000-character cap. The cap limits size while still allowing irrelevant guidance.
+
+The offline unordered fallback preserves the existing score first. For an otherwise unmatched shared lesson in a prompt event, it looks for all distinct words of an existing three- to six-word trigger in any order. It recovered four more relevant opportunities with no additional irrelevant emission on this corpus. It remains a test-only candidate. The fixture is small and was used to develop the fallback. Broader held-out coverage, including keyword-rich negative prompts and existing delivery budgets, is needed before a runtime change.
+
+Run the profiler with `rtk uv run --no-project python tests/session-learning/test_retrieval_hook_calibration.py --profile`. Per-event results from this run are in `temp_linux_live_fixture/retrieval-calibration-offline.json`. No model traffic was used.

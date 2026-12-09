@@ -35,7 +35,7 @@ sys.dont_write_bytecode = True
 SCHEMA_VERSION = 1
 EVIDENCE_SCHEMA_VERSION = 2
 LESSON_SCHEMA_VERSION = 4
-SKILL_VERSION = "0.8.4"
+SKILL_VERSION = "0.8.5"
 VERSIONED_LESSON_SCHEMA_VERSION = 4
 MANIFEST_SCHEMA_VERSION = 3
 STORE_RELATIVE = Path(".session-learning")
@@ -63,6 +63,7 @@ CONFIG_SCHEMA_VERSION = 1
 DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": CONFIG_SCHEMA_VERSION,
     "retrieval_enabled": True,
+    "retrieval_ranking": "legacy",
     "drafting_enabled": False,
     "activity_audit_enabled": True,
     "retrieval_diagnostics_enabled": True,
@@ -2913,10 +2914,10 @@ def _hook_project_root(cwd: str | os.PathLike[str], *, home_dir: str | os.PathLi
     return next((p for p in (start, *start.parents) if (p / ".git").exists()), start)
 
 
-def _extensions() -> Any:
-    name = "session_learning_extensions_runtime"
+def _script_module(script: str) -> Any:
+    name = f"{script}_runtime"
     if name not in sys.modules:
-        path = Path(__file__).with_name("session_learning_extensions.py")
+        path = Path(__file__).with_name(f"{script}.py")
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
             raise ValueError("extension runtime is unavailable")
@@ -2924,6 +2925,10 @@ def _extensions() -> Any:
         sys.modules[name] = module
         spec.loader.exec_module(module)
     return sys.modules[name]
+
+
+def _extensions() -> Any:
+    return _script_module("session_learning_extensions")
 
 
 def _extension_engine() -> Any:
@@ -3291,7 +3296,7 @@ def _string_values(value: Any) -> list[str]:
 
 def _event_scoring_view(
     root: Path, cwd: Path, tool_input: Any, text: str | None,
-) -> tuple[str, set[str], set[str], list[str]]:
+) -> tuple[str, tuple[str, set[str], set[str], list[str]]]:
     """Prepare shared lexical/path inputs without changing the host request.
 
     None text means a tool event; prompt prose otherwise remains verbatim.
@@ -3329,9 +3334,11 @@ def _event_scoring_view(
                     return [relative]
         return [value]
 
-    operation_text = _normalize_text(" ".join(strings(tool_input)))
-    normalized_text = operation_text if text is None else _normalize_text(text)
-    return normalized_text, _tokens(normalized_text), _tokens(operation_text), paths
+    operation = " ".join(strings(tool_input))
+    query = operation if text is None else text
+    operation_text = _normalize_text(operation)
+    normalized_text = operation_text if text is None else _normalize_text(query)
+    return query, (normalized_text, _tokens(normalized_text), _tokens(operation_text), paths)
 
 
 def _load_retrieval_catalog(
@@ -3675,13 +3682,14 @@ def _handle_hook_event_unlocked(
     text = ""
     event_paths: list[str] = []
     scoring_view = None
+    query = ""
     if bypass_cooldown:
         pass
     elif event_name in {"UserPromptSubmit", "PreToolUse"}:
         if event_name == "UserPromptSubmit":
             state["prompt_sequence"] += 1
             text = str(payload.get("prompt", ""))
-        scoring_view = _event_scoring_view(
+        query, scoring_view = _event_scoring_view(
             root, Path(cwd_value), payload.get("tool_input"),
             text if event_name == "UserPromptSubmit" else None,
         )
@@ -3752,6 +3760,11 @@ def _handle_hook_event_unlocked(
         scored: list[tuple[int, dict[str, Any]]] = []
         cwd = Path(cwd_value)
         visibility: dict[str, Any] = {"cache": {}, "bytes": 0}
+        preview = None
+        if active and config["retrieval_ranking"] != "legacy":
+            preview = _script_module("session_learning_ranked").Preview(
+                active, query, config["retrieval_ranking"],
+            )
         for lesson in active:
             identity = f"{lesson.get('authority')}:{lesson.get('id')}"
             decision = {"identity": identity, "score": 0, "reason": "budget"}
@@ -3765,6 +3778,13 @@ def _handle_hook_event_unlocked(
                 lesson, text=text, event_paths=event_paths, tool_input=payload.get("tool_input"),
                 scoring_view=scoring_view,
             )
+            if preview is not None:
+                normalized, tokens, _, paths = scoring_view
+                direct = _lesson_score(
+                    lesson, text=text, event_paths=event_paths, tool_input=None,
+                    scoring_view=(normalized, tokens, set(), paths),
+                )
+                score = preview.score(lesson, score, direct=bool(direct))
             decision["score"] = score
             if score < 25:
                 decision["reason"] = "threshold"
@@ -3782,6 +3802,8 @@ def _handle_hook_event_unlocked(
                 str(item[1].get("id", "")),
             )
         )
+        if preview is not None:
+            scored = preview.order(scored)
         project_equivalence = {
             item.get("equivalence_key")
             for _, item in scored

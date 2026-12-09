@@ -1,0 +1,37 @@
+{
+  "source_commit": "7fd5af2cf6604d735beee9ff44103a81e0ad06fa",
+  "targets": {
+    "za4-queue-offline-preparation": 4,
+    "za4-retained-installation-artifact-closeout": 2,
+    "za4-hud-host-abi-diagnosis": 2,
+    "za4-preserve-state-on-common-paths": 2,
+    "za4-third-party-adoption-rediscovery": 1
+  },
+  "events": [
+    ["queue-direct", "prompt", "Prepare the offline journals for this queued request while another candidate is running. We have a verified original build and need to keep our queue position.", ["za4-queue-offline-preparation"], []],
+    ["queue-symptom", "prompt", "Our staged provider files are all prepared except we were about to use the binary from a neighbor's live trial as the recovery baseline. How can we finish preparation without touching their installation?", ["za4-queue-offline-preparation"], []],
+    ["queue-tool", "edit", "Prepare journals from the identified original baseline and attach them to this request without moving it in the queue.", ["za4-queue-offline-preparation"], [], "experiments/queue-prep.md"],
+    ["queue-negative", "prompt", "Change the Ready for selection badge text in the queue dashboard. Leave preparation and execution unchanged.", [], ["za4-queue-offline-preparation"]],
+    ["closeout-direct", "prompt", "The owner is keeping the working installed mod. What do we need to keep outside the installation so it can later be uninstalled, and which trial outputs can we collect?", ["za4-retained-installation-artifact-closeout"], []],
+    ["closeout-symptom", "prompt", "The retained installation is verified, but scratch builds and temporary files are still marked permanent only because someone elected to keep the mod. Finish the closeout.", ["za4-retained-installation-artifact-closeout"], []],
+    ["closeout-tool", "edit", "Record verified adoption with an external uninstall bundle, then reconcile the disposable experiment artifacts before marking closeout complete.", ["za4-retained-installation-artifact-closeout"], [], "docs/local-artifacts.md"],
+    ["closeout-negative", "prompt", "Rename the Retained installation column in the completed experiment report. Keep existing retention decisions.", [], ["za4-retained-installation-artifact-closeout"]],
+    ["hud-direct", "prompt", "The HUD add-on crashes during startup even though our native mock passes. Check its calling convention against the real ReShade host before requesting another run.", ["za4-hud-host-abi-diagnosis"], []],
+    ["hud-symptom", "prompt", "The same compiler built both the passing in-house fixture and our failing add-on. The fault occurs only inside the external renderer as the plug-in starts.", ["za4-hud-host-abi-diagnosis"], []],
+    ["hud-tool", "edit", "Add a diagnostic fixture matching a separately compiled renderer host before scheduling another startup trial.", ["za4-hud-host-abi-diagnosis"], [], "scripts/workspace/build_hud.py"],
+    ["hud-negative", "prompt", "Tweak the HUD font size while maintaining the proven startup behavior and host interface.", [], ["za4-hud-host-abi-diagnosis"]],
+    ["state-direct", "prompt", "Keep an active Free Cam configuration through chat, ordinary console access, and temporary input focus changes.", ["za4-preserve-state-on-common-paths"], []],
+    ["state-symptom", "prompt", "Opening settings snaps the camera back and clears adjustments. Going to settings is part of ordinary use, and the controlling runtime is still valid.", ["za4-preserve-state-on-common-paths"], []],
+    ["state-tool", "edit", "Preserve the active feature when the ordinary console receives focus. Handle input suspension separately.", ["za4-preserve-state-on-common-paths"], [], "src/zombies/debug_toolkit"],
+    ["state-negative", "prompt", "Update the text on the camera focus-loss help page without touching mode state.", [], ["za4-preserve-state-on-common-paths"]],
+    ["adoption-direct", "prompt", "Register an adopted external method so a later maintainer can locate it from the research catalog, see its limits, and find pinned provenance.", ["za4-third-party-adoption-rediscovery"], []],
+    ["adoption-symptom", "prompt", "We adopted a library technique but future readers can find it only in a dated experiment note. Add it to the maintained discovery surfaces.", ["za4-third-party-adoption-rediscovery"], []],
+    ["adoption-tool", "edit", "Register the retained external technique and validate its discovery entries without adding experiment history to the capability map.", ["za4-third-party-adoption-rediscovery"], [], "third_party"],
+    ["adoption-negative", "prompt", "Read the external source for today's comparison. We are retaining or adopting nothing from it.", [], ["za4-third-party-adoption-rediscovery"]],
+    ["compound-queue-closeout", "prompt", "Prepare our pending offline queue journals against the verified original and leave the currently running candidate alone. Separately, the owner is keeping a finished mod installed. Record its uninstall material and collect temporary build outputs.", ["za4-queue-offline-preparation", "za4-retained-installation-artifact-closeout"], []],
+    ["compound-hud-state", "prompt", "The add-on crashes in the real ReShade host despite passing a synthetic fixture. Separately, our normal console-focus transition should suspend input while leaving the active mode and position intact.", ["za4-hud-host-abi-diagnosis", "za4-preserve-state-on-common-paths"], []],
+    ["compound-three-closeout", "prompt", "For the queued trial finish offline setup from the known original and preserve its place. Separately, close out the kept installation with external uninstall material and collect scratch artifacts. Finally, index the external technique we adopted with its provenance and validation limits.", ["za4-queue-offline-preparation", "za4-retained-installation-artifact-closeout", "za4-third-party-adoption-rediscovery"], []],
+    ["compound-three-controls", "prompt", "Diagnose the add-on startup crash against the actual host ABI. Separately, retain active feature settings when a player opens chat. Finally, finish the pending experiment journals without copying the active candidate into the rollback baseline.", ["za4-hud-host-abi-diagnosis", "za4-preserve-state-on-common-paths", "za4-queue-offline-preparation"], []],
+    ["compound-five-handoff", "prompt", "This handoff has five concrete tasks. Prepare offline journals against the verified original while the other candidate runs. Separately, preserve uninstall material for the retained installation and collect scratch artifacts. Separately, diagnose the HUD startup crash against the real renderer ABI. Separately, keep the active camera state through console focus changes. Finally, index the newly adopted external technique with its provenance.", ["za4-queue-offline-preparation", "za4-retained-installation-artifact-closeout", "za4-hud-host-abi-diagnosis", "za4-preserve-state-on-common-paths", "za4-third-party-adoption-rediscovery"], []]
+  ]
+}

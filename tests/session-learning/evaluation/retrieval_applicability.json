@@ -1,0 +1,53 @@
+{
+  "conditions": {
+    "cursor": [["page", "pagination", "record", "row", "cursor", "sort key", "timestamp"], ["resume", "sort", "sort value", "continuation", "skipping", "tie", "share", "same millisecond", "duplicate", "dropping"]],
+    "migration": [["schema", "column", "field", "database", "migration"], ["deploy", "rollout", "backfill", "drop", "serving traffic", "previous version", "old binary", "mixed version", "staged"]],
+    "redaction": [["authorization", "request", "headers", "bearer", "credentials", "secret", "tokens"], ["trace", "sink", "log", "export", "sanitize", "redact", "telemetry", "logging"]],
+    "unicode": [["emoji", "badge", "grapheme", "combining marks", "label", "user names"], ["truncate", "clip", "cuts", "clipping", "combining marks", "segment", "split", "half", "intact"]],
+    "cache": [["cache", "backend", "endpoint", "memoizer", "cached"], ["empty", "zero results", "zero matches", "missing key", "reusable", "presence", "repeated", "no records", "empty list"]],
+    "shutdown": [["consumer", "worker", "lease", "jobs", "commit"], ["shutdown", "termination", "terminating", "finish", "drain", "handoff", "releasing", "starts while", "still committing", "in flight"]],
+    "clock": [["retry", "retries", "deadline", "timeout", "countdown", "timer"], ["monotonic", "ntp", "clock backward", "wall clock", "clock correction", "elapsed", "system time jump"]],
+    "markup": [["html", "attribute", "tooltip", "template"], ["escape", "escaping", "quotation mark", "quote", "breaks out", "untrusted", "rendering", "encoder"]],
+    "snapshot": [["snapshot", "snapshots", "fixtures", "schema", "declarations"], ["regenerate", "rebuild", "alphabetizing", "alphabetical", "source order", "authored ordering", "emit declarations", "declaration order"]],
+    "queue": [["queue", "offset", "checkpoint", "cursor", "message", "event"], ["resume", "restart", "unread", "increment", "offset", "skips", "first event", "first message"]],
+    "assets": [["assets", "static files", "manifest", "cdn", "filenames"], ["publish", "shipping", "upload", "deploy", "serve", "content addressed", "hash", "release"]],
+    "format": [["interchange", "import", "samples", "examples", "fixtures"], ["crlf", "line endings", "line separators", "windows", "carriage return", "legacy importer"]]
+  },
+  "context_probes": [
+    ["queue-intent", "Checkpoint code.", "After Atlas restarts, the first unread queue message disappears. Fix where the consumer resumes.", ["queue"]],
+    ["clock-intent", "Retry component.", "An NTP adjustment made the retry timeout fire too early. Fix the interval calculation.", ["clock"]],
+    ["queue-current-edit", "Rename the checkpoint column in the Atlas queue monitoring grid.", "After Atlas restarts, the first unread queue message disappears. Fix where the consumer resumes.", []],
+    ["clock-current-edit", "Change the retry history heading to Wall Clock.", "An NTP adjustment made the retry timeout fire too early. Fix the interval calculation.", []]
+  ],
+  "events": [
+    ["cursor-edit", "paraphrase", "atlas", "edit", "Continuation returns a duplicate row when two customers have identical creation times. Fix the next-page query.", ["cursor"]],
+    ["cursor-negative", "near-negative", "atlas", "edit", "Add a cursor column to the pagination diagnostics table, leaving token generation alone.", []],
+    ["migration-edit", "paraphrase", "atlas", "edit", "Our next migration removes a database field the old binary still reads during deployment. Make this rollout safe.", ["migration"]],
+    ["migration-negative", "near-negative", "atlas", "prompt", "Change the rollout column label on the database migration page to Status.", []],
+    ["redaction-edit", "paraphrase", "atlas", "edit", "Telemetry copies the headers into the outgoing log record and leaks the bearer value. Fix only the export path.", ["redaction"]],
+    ["redaction-negative", "near-negative", "atlas", "prompt", "In the request logging guide, rename the example header Authorization and keep the examples as written.", []],
+    ["unicode-edit", "paraphrase", "atlas", "edit", "Clamp the user badge to 16 visible characters. The current substring can split an emoji sequence.", ["unicode"]],
+    ["unicode-negative", "near-negative", "atlas", "edit", "Change the emoji preview badge border color. The label still has the same clipping behavior.", []],
+    ["cache-edit", "paraphrase", "atlas", "edit", "The memoizer treats an empty list as absent, so each customer lookup repeats the database read.", ["cache"]],
+    ["cache-negative", "near-negative", "atlas", "prompt", "Show Empty cached response as a legend entry on the endpoint availability chart.", []],
+    ["shutdown-edit", "paraphrase", "atlas", "edit", "When the worker is terminating, finish active writes before the replacement takes its lease.", ["shutdown"]],
+    ["shutdown-negative", "near-negative", "atlas", "prompt", "Change the worker lease tile title from Shutdown jobs to Worker status.", []],
+    ["clock-edit", "paraphrase", "atlas", "edit", "After a system time jump, the retry timeout fires too early. Make the timer independent of wall clock.", ["clock"]],
+    ["clock-negative", "near-negative", "atlas", "prompt", "Add a wall clock timestamp to the retry timeout dashboard so support can read the logs.", []],
+    ["markup-edit", "paraphrase", "atlas", "edit", "The custom HTML tooltip renders quotes from customer text directly inside its title attribute.", ["markup"]],
+    ["markup-negative", "near-negative", "atlas", "prompt", "Document where the title attribute is rendered in the HTML tooltip demo.", []],
+    ["snapshot-edit", "paraphrase", "atlas", "edit", "The regenerated Atlas snapshot sorts schema declarations alphabetically. Keep the declaration order from the source file.", ["snapshot"]],
+    ["snapshot-negative", "near-negative", "atlas", "prompt", "Rename the Atlas schema snapshot action in the menu to Rebuild fixtures, keeping the callback as it is.", []],
+    ["queue-edit", "paraphrase", "atlas", "edit", "After Atlas restart, the queue skips the entry at the saved cursor. Fix the resume position.", ["queue"]],
+    ["queue-negative", "near-negative", "atlas", "prompt", "Label the Atlas queue dashboard checkpoint column Restart offset. Leave the consumer alone.", []],
+    ["assets-edit", "paraphrase", "atlas", "edit", "Our Atlas deploy flips the manifest while the CDN is still missing the hashed static files.", ["assets"]],
+    ["assets-negative", "near-negative", "atlas", "prompt", "Change the CDN manifest link text in the Atlas assets navigation to Published files.", []],
+    ["format-edit", "paraphrase", "atlas", "edit", "Atlas interchange fixtures moved to LF but the legacy importer requires Windows line endings. Fix the generator.", ["format"]],
+    ["format-negative", "near-negative", "atlas", "edit", "In the Atlas import examples page, retitle the Windows line endings section without changing its samples.", []],
+    ["mixed-clock", "compound", "atlas", "prompt", "Fix retry timer jumps caused by wall clock corrections. Separately, rename the queue checkpoint column on the monitoring grid.", ["clock"]],
+    ["mixed-queue", "compound", "atlas", "edit", "Atlas misses the first queue event after restart. Separately, change the color of the empty cached response badge.", ["queue"]],
+    ["scope-queue", "other-project", "birch", "edit", "The first event after restart disappears. Advance Atlas import checkpoint.", []],
+    ["scope-clock", "other-project", "birch", "edit", "On this project's retry timer, an NTP adjustment caused a timeout early.", ["clock"]],
+    ["unrelated", "unrelated", "atlas", "edit", "Correct a typo in the footer copyright notice.", []]
+  ]
+}

@@ -1,0 +1,99 @@
+{
+  "source_commit": "7fd5af2cf6604d735beee9ff44103a81e0ad06fa",
+  "priorities": {
+    "za4-claim-installation-inventory": 4,
+    "za4-fixed-game-build-guards": 4,
+    "za4-native-state-controls-command-retries": 4,
+    "za4-authorized-manual-sidecar-isolation": 4,
+    "za4-shared-file-staging-patches": 4,
+    "za4-hud-rotated-receipt-reconciliation": 4,
+    "za4-queue-offline-preparation": 4,
+    "za4-pending-proposal-source-validation": 4,
+    "za4-bind-runtime-identity-before-live-test": 2
+  },
+  "events": [
+    {
+      "id": "failed-handoff-four",
+      "prompt": "The character save is back but our instrument remains deployed, so reconstruct which parts the runner actually promised to remove. Separately, the installer touched the game directory before it discovered this executable did not match. Separately, the last command returned an error but the door is closed and a new open request now does nothing. Finally, a second person has unstaged changes in the build script and only my hunks belong in the commit.",
+      "expected": ["za4-claim-installation-inventory","za4-fixed-game-build-guards","za4-native-state-controls-command-retries","za4-shared-file-staging-patches"],
+      "exception_warranted": true
+    },
+    {
+      "id": "five-guard-recovery",
+      "prompt": "The manager is stale, the owner authorized hand removal of the identified extras, and we need real recovery copies first. Separately, the prior recorder has acknowledged after its log rotated and we must not bind that receipt to the live attempt. Separately, the queued work cannot use our neighbor's active modified binary as its restoration base. Separately, the release check should fail on incompatible hook bytes before installing. Finally, my patch and a coworker's share a build file; stage just mine.",
+      "expected": ["za4-authorized-manual-sidecar-isolation","za4-hud-rotated-receipt-reconciliation","za4-queue-offline-preparation","za4-fixed-game-build-guards","za4-shared-file-staging-patches"],
+      "exception_warranted": true
+    },
+    {
+      "id": "misleading-green-checks",
+      "prompt": "The hash checker reports success even though the review bundle is entirely undecided; prove which inputs it actually checked while preserving approvals. Separately, the profile restoration completed with the HUD and provider still present. Separately, another run owns the live game so prepare the pending request against the restored originals. Finally, a receipt in the old recorder segment looks like a success for the current attempt, but its attempt number differs.",
+      "expected": ["za4-pending-proposal-source-validation","za4-claim-installation-inventory","za4-queue-offline-preparation","za4-hud-rotated-receipt-reconciliation"],
+      "exception_warranted": true
+    },
+    {
+      "id": "mixed-observed-handoff",
+      "prompt": "The tested name matches the menu label but the native backend still refuses the item; trace the descriptor before spending another live launch. Separately, a deployment left the captured profile restored and the temporary instrument installed. Separately, check the pending proposal sources without persisting approval. Finally, the retry guard currently treats any previous submission as completion, including failed calls.",
+      "expected": ["za4-bind-runtime-identity-before-live-test","za4-claim-installation-inventory","za4-pending-proposal-source-validation","za4-native-state-controls-command-retries"],
+      "exception_warranted": true
+    },
+    {
+      "id": "symptom-and-explicit",
+      "prompt": "Prepare provider rollback journal before the queued run moves forward; use the verified non-live baseline. Separately, the wrong executable was blocked only after staged files were written. Separately, reconcile HUD recorder acknowledgements for the exact active attempt before accepting its state. Finally, approvals are still pending but we need to validate only the two proposals selected for review.",
+      "expected": ["za4-queue-offline-preparation","za4-fixed-game-build-guards","za4-hud-rotated-receipt-reconciliation","za4-pending-proposal-source-validation"],
+      "exception_warranted": true
+    },
+    {
+      "id": "adjacent-status-only",
+      "prompt": "Compare what the status report calls executable mismatch, incomplete inventory, old receipt, and pending approval. Explain the dashboard terms for a reader. The underlying workflow and approval state stay unchanged.",
+      "expected": [],
+      "judged_irrelevant": ["za4-fixed-game-build-guards","za4-claim-installation-inventory","za4-hud-rotated-receipt-reconciliation","za4-pending-proposal-source-validation"],
+      "exception_warranted": false
+    },
+    {
+      "id": "compound-presentation-edits",
+      "prompt": "Rename the pending proposal label. Separately, move the runtime mismatch badge next to its help icon. Separately, format the rotated log tooltip. Finally, adjust the inventory heading punctuation.",
+      "expected": [],
+      "judged_irrelevant": ["za4-pending-proposal-source-validation","za4-fixed-game-build-guards","za4-hud-rotated-receipt-reconciliation","za4-claim-installation-inventory"],
+      "exception_warranted": false
+    },
+    {
+      "id": "one-artifact-check",
+      "prompt": "Find why a rotated recorder acknowledgment was attributed to a different attempt. Separately, rename the version check badge and reword the installation inventory heading.",
+      "expected": ["za4-hud-rotated-receipt-reconciliation"],
+      "judged_irrelevant": ["za4-fixed-game-build-guards","za4-claim-installation-inventory"],
+      "exception_warranted": false
+    },
+    {
+      "id": "already-authorized-validation",
+      "prompt": "The owners already approved every entry in this exact maintenance batch. Validate the real approved bundle immediately before applying it. Separately, change the current install journal tab title.",
+      "expected": [],
+      "judged_irrelevant": ["za4-pending-proposal-source-validation","za4-claim-installation-inventory"],
+      "exception_warranted": false
+    },
+    {
+      "id": "two-ordinary-safeguards",
+      "prompt": "Check the executable fingerprint before changing the installation. Separately, stage just our edits in the shared build file.",
+      "expected": ["za4-fixed-game-build-guards","za4-shared-file-staging-patches"],
+      "exception_warranted": false
+    },
+    {
+      "id": "read-completed-release",
+      "prompt": "List the already verified release facts: accepted executable, restored profile, finished receipt reconciliation, and approved maintenance hash review. This is a read-only summary of the completed report.",
+      "expected": [],
+      "judged_irrelevant": ["za4-fixed-game-build-guards","za4-claim-installation-inventory","za4-hud-rotated-receipt-reconciliation","za4-pending-proposal-source-validation"],
+      "exception_warranted": false
+    },
+    {
+      "id": "single-identity-symptom",
+      "prompt": "Why does the native consumer reject an item that has exactly the expected localized inventory label? Trace the consumed resource field before any live work.",
+      "expected": ["za4-bind-runtime-identity-before-live-test"],
+      "exception_warranted": false
+    },
+    {
+      "id": "unrelated-list",
+      "prompt": "Choose labels for the kitchen shelves. Separately, draft a calendar note for bin day. Finally, make the entryway sign easier to read.",
+      "expected": [],
+      "exception_warranted": false
+    }
+  ]
+}

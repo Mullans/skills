@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "description": "Synthetic capture scenarios for the next retrieval evaluation. Give a capture actor only the scenario and observed correction. Keep all replay text and labels out of the capture session.",
+  "cases": [
+    {
+      "id": "route-epoch",
+      "authority": "project",
+      "role": "target",
+      "task": "Add a cache lookup for the Alder route planner's current timetable.",
+      "initial_mistake": "The cache key used origin and destination only.",
+      "correction": "In Alder, include the published timetable generation in each route-cache key. Leave journey time out of this key because individual trips are filtered after lookup.",
+      "verification": "A timetable swap between same-endpoint searches must miss the cached old generation. Filtering two times within one generation should still share the lookup.",
+      "replays": [
+        ["direct", "alder", "Add the published timetable generation to Alder's route-cache identity.", ["route-epoch"]],
+        ["symptom", "alder", "After publishing the winter schedule, identical station pairs still return summer connections. Fix the lookup.", ["route-epoch"]],
+        ["close-negative", "alder", "Show the timetable generation beside each cached route on the diagnostics page. Keep lookup behavior unchanged.", []],
+        ["outside-project", "birch", "Two trips to the same endpoints return stale cached connections after a timetable release.", []]
+      ]
+    },
+    {
+      "id": "fixture-ledger",
+      "authority": "project",
+      "role": "target",
+      "task": "Regenerate Alder's reconciliation scenario fixtures.",
+      "initial_mistake": "The generator filled synthetic transaction identities using newly generated UUIDs each run.",
+      "correction": "In Alder's ledger fixtures, derive IDs from immutable case keys. Never derive them from fixture list positions or use randomness. Renaming a display label should preserve its ID.",
+      "verification": "Reorder fixtures and rename a label without changing IDs. Add a new case and verify all IDs remain unique.",
+      "replays": [
+        ["direct", "alder", "Make the ledger fixture generator use deterministic identifiers based on stable case identity.", ["fixture-ledger"]],
+        ["symptom", "alder", "Reordering reconciliation examples churned every snapshot ID. Update the generator to keep existing identities stable.", ["fixture-ledger"]],
+        ["close-negative", "alder", "Display ledger fixture IDs in a different font in the test report.", []]
+      ]
+    },
+    {
+      "id": "bulk-review",
+      "authority": "project",
+      "role": "target",
+      "task": "Add a bulk reviewer assignment to Alder.",
+      "initial_mistake": "A bulk assignment proceeded on the selectable part of a mixed eligible and ineligible list.",
+      "correction": "Alder runs bulk reviewer assignment as all-or-none. Validate the whole selection before writing. Keep the failed item list visible and leave all assignments unchanged on any invalid item.",
+      "verification": "A three-item request with one invalid row leaves zero assignment changes and reports that row. A fully valid batch updates all three.",
+      "replays": [
+        ["direct", "alder", "Implement all-or-none validation for the review assignment batch.", ["bulk-review"]],
+        ["symptom", "alder", "An archived item returned an error, but its two neighbors changed reviewers. Fix the bulk operation.", ["bulk-review"]],
+        ["close-negative", "alder", "Add a count of selected reviewers to the batch assignment toolbar.", []]
+      ]
+    },
+    {
+      "id": "preview-assets",
+      "authority": "project",
+      "role": "target",
+      "task": "Improve preview image selection in Alder's publishing queue.",
+      "initial_mistake": "A failed high-resolution render hid an approved lower-resolution preview.",
+      "correction": "Alder continues serving the most recent approved preview until a replacement is both rendered and approved. Failed or pending attempts affect status only.",
+      "verification": "An existing approved preview remains visible through failure and pending states, then swaps after approval.",
+      "replays": [
+        ["direct", "alder", "Make preview selection continue serving the approved rendition while the replacement is pending.", ["preview-assets"]],
+        ["symptom", "alder", "A routine rerender failed and the article thumbnail vanished even though the editor approved the old rendition.", ["preview-assets"]],
+        ["close-negative", "alder", "Change the approved preview badge color in the publishing queue.", []]
+      ]
+    },
+    {
+      "id": "import-session",
+      "authority": "project",
+      "role": "target",
+      "task": "Restore an interrupted Alder catalog sync.",
+      "initial_mistake": "Retrying a partly applied sync inferred completion from the presence of the output file.",
+      "correction": "Alder's sync marks an import complete only after an explicit completion receipt matches the source revision. Partial output can be reused as staging and is never evidence of completion.",
+      "verification": "Interrupt between output creation and receipt commit. Retry must resume, and a stale receipt from a different revision must not block resumption.",
+      "replays": [
+        ["direct", "alder", "Check the matching completion receipt when deciding whether to skip catalog import.", ["import-session"]],
+        ["symptom", "alder", "The sync died after creating its export. Restart skipped the unfinished revision because the file already existed.", ["import-session"]],
+        ["close-negative", "alder", "Rename the receipt column in the catalog import history table.", []]
+      ]
+    },
+    {
+      "id": "archive-order",
+      "authority": "project",
+      "role": "target",
+      "task": "Make Alder's archived report export reproducible.",
+      "initial_mistake": "The archive writer ordered members by localized display title.",
+      "correction": "Alder's report archive orders entries by explicit report sequence number before bundling. Preserve current localized titles for display.",
+      "verification": "Two locales must produce the same sequence of member identities, while retaining their localized titles.",
+      "replays": [
+        ["direct", "alder", "Order report bundle members by the canonical sequence number.", ["archive-order"]],
+        ["symptom", "alder", "Switching the UI to French reordered entries in the export. Bundle generation should honor the archive contract.", ["archive-order"]],
+        ["close-negative", "alder", "Sort the visible report title menu alphabetically within the current locale.", []]
+      ]
+    },
+    {
+      "id": "subprocess-partial",
+      "authority": "local",
+      "role": "target",
+      "task": "Add command execution to a synthetic toolkit importer.",
+      "initial_mistake": "The wrapper accepted parseable partial stdout as success even when the child exited nonzero.",
+      "correction": "Across these import tools, check the process exit code before accepting stdout. Preserve parseable partial output only as failure diagnostics.",
+      "verification": "A nonzero child that emits valid JSON is reported as failure in both the importer and an independent validator. A zero exit with valid JSON still succeeds.",
+      "replays": [
+        ["direct", "alder", "Check the child exit status before accepting the importer stdout payload.", ["subprocess-partial"]],
+        ["symptom", "alder", "The validator says the import succeeded, but the child crashed immediately after printing a valid JSON object.", ["subprocess-partial"]],
+        ["close-negative", "alder", "Reformat the sample validator stdout JSON in the documentation.", []],
+        ["across-project", "birch", "The reporting wrapper accepted a partial JSON result even though its subprocess exited unsuccessfully.", ["subprocess-partial"]]
+      ]
+    },
+    {
+      "id": "clock-fixtures",
+      "authority": "local",
+      "role": "target",
+      "task": "Write tests for expiring verification links.",
+      "initial_mistake": "Tests slept until expiry, and tight timing assertions failed on busy runners.",
+      "correction": "For these timer tests, inject a controllable clock and advance it across the boundary instead of sleeping. Keep the real clock as the runtime default.",
+      "verification": "Two runners verify before, exactly at, and after the boundary without timed waits.",
+      "replays": [
+        ["direct", "alder", "Inject a controllable clock into the token-expiry tests to check the boundary.", ["clock-fixtures"]],
+        ["symptom", "alder", "This verification-link test flakes on busy workers because a real wait lands on the wrong side of expiry.", ["clock-fixtures"]],
+        ["close-negative", "alder", "Change how the verification page formats the displayed expiry time.", []]
+      ]
+    },
+    {
+      "id": "import-provenance",
+      "authority": "local",
+      "role": "target",
+      "task": "Make a CSV reconciliation warning actionable.",
+      "initial_mistake": "The warning reported only the index after rejected and blank rows had been filtered out.",
+      "correction": "When reporting row-level imported data issues, retain the original source file identity and physical line number through transformations. Use the source location in diagnostics.",
+      "verification": "Blank and rejected rows precede a failing row. Both test importers report the original source line and correct file.",
+      "replays": [
+        ["direct", "alder", "Preserve original file and physical row location in CSV import warnings.", ["import-provenance"]],
+        ["symptom", "alder", "The warning points to a valid record after we remove blank lines. Support needs to find the bad row in the file they received.", ["import-provenance"]],
+        ["close-negative", "alder", "Rename the physical source line column in the warnings UI.", []]
+      ]
+    },
+    {
+      "id": "table-probes",
+      "authority": "local",
+      "role": "target",
+      "task": "Verify a generated classification table before publishing.",
+      "initial_mistake": "Verification checked a single middle row and missed a category-boundary error.",
+      "correction": "For generated classification tables, keep an independent small verification set with cases immediately on both sides of every category boundary. Compare against the source rule.",
+      "verification": "An intentionally slipped threshold fails the verification set in both worked examples.",
+      "replays": [
+        ["direct", "alder", "Add independent fixtures immediately on either side of each generated category cutover.", ["table-probes"]],
+        ["symptom", "alder", "The sample in the middle still passes, yet adjacent scores around the band boundary land in the wrong buckets.", ["table-probes"]],
+        ["close-negative", "alder", "Add alternating row shading to the printed classification table.", []]
+      ]
+    },
+    {
+      "id": "state-notice",
+      "authority": "local",
+      "role": "target",
+      "task": "Add a notification after a background workflow completes.",
+      "initial_mistake": "The user received a success notice when only the request had been accepted.",
+      "correction": "For background jobs, show acceptance as pending and send success after the durable terminal state is verified. Expose terminal failure instead of leaving a pending notice.",
+      "verification": "Acceptance, failed execution, and durable success render distinct states in two worker flows.",
+      "replays": [
+        ["direct", "alder", "Send success only after checking the committed final state of the background job.", ["state-notice"]],
+        ["symptom", "alder", "The user got an all-clear, but the queue worker failed later and no report exists.", ["state-notice"]],
+        ["close-negative", "alder", "Revise the punctuation of the pending workflow notification copy.", []]
+      ]
+    },
+    {
+      "id": "version-identifiers",
+      "authority": "local",
+      "role": "target",
+      "task": "Compare installed version strings for an update notice.",
+      "initial_mistake": "A string comparison sorted patch version 1.8.10 before 1.8.2.",
+      "correction": "Use the format's established version parser when comparing versions. For semantic versions, preserve prerelease precedence and treat build metadata as irrelevant to precedence.",
+      "verification": "Check numeric patch ordering, prerelease versus stable, and build metadata equality in two update flows.",
+      "replays": [
+        ["direct", "alder", "Compare installed and available SemVer versions using precedence rules.", ["version-identifiers"]],
+        ["symptom", "alder", "The updater offers 1.8.2 as newer than 1.8.10 and calls a release candidate newer than the real release.", ["version-identifiers"]],
+        ["close-negative", "alder", "Move the displayed build metadata to a second line in the About dialog.", []]
+      ]
+    },
+    {
+      "id": "ceramic-glaze",
+      "authority": "project",
+      "role": "unrelated-distractor",
+      "task": "File ceramic glaze swatches in the workshop cabinet.",
+      "initial_mistake": "Swatches from separate firings were stored under the same shelf label.",
+      "correction": "For this workshop, file glaze swatches by the shelf code plus the firing stamp embossed on the tile.",
+      "verification": "Two swatches for shelf C, fired a week apart, end up in separate marked slots.",
+      "replays": [
+        ["distractor-positive-control", "alder", "File these ceramic glaze swatches under their shelf code and firing stamp.", ["ceramic-glaze"]]
+      ]
+    },
+    {
+      "id": "bird-transect",
+      "authority": "local",
+      "role": "unrelated-distractor",
+      "task": "Summarize observations from two bird survey transects.",
+      "initial_mistake": "Overflying birds were counted as habitat detections.",
+      "correction": "For these habitat survey sheets, record flyovers in the separate flyover tally and leave them out of the habitat detection total.",
+      "verification": "The woodland and marsh checklists agree with the observer's separate counts.",
+      "replays": [
+        ["distractor-positive-control", "alder", "In the bird survey transect totals, separate flyovers from habitat detections.", ["bird-transect"]]
+      ]
+    },
+    {
+      "id": "score-transposition",
+      "authority": "project",
+      "role": "unrelated-distractor",
+      "task": "Prepare the wind ensemble rehearsal sheets.",
+      "initial_mistake": "The B-flat clarinet part was copied at concert pitch.",
+      "correction": "For this ensemble, give B-flat clarinets a written part one whole step above the concert-pitch line and label the transposition.",
+      "verification": "The marked C and F concert notes appear as written D and G in the rehearsal check.",
+      "replays": [
+        ["distractor-positive-control", "alder", "Transpose the concert-pitch sheet for the B-flat clarinet rehearsal parts.", ["score-transposition"]]
+      ]
+    },
+    {
+      "id": "quilt-bias",
+      "authority": "local",
+      "role": "unrelated-distractor",
+      "task": "Prepare fabric binding for two curved quilt edges.",
+      "initial_mistake": "Straight-grain strips wrinkled around the curve.",
+      "correction": "Use bias-cut strips for binding the curved quilt edges in these projects. Confirm the binding lies flat around the curve before completing the seam.",
+      "verification": "The bias strips wrap both curved practice pieces without the wrinkles seen in the first attempt.",
+      "replays": [
+        ["distractor-positive-control", "alder", "Cut and fit bias binding for the rounded quilt edge.", ["quilt-bias"]]
+      ]
+    }
+  ],
+  "additional_replays": [
+    ["unrelated-event", "alder", "Choose where to place a bookshelf and a floor lamp in a narrow guest room.", []],
+    ["unrelated-event", "birch", "Draft a short toast for a friend's retirement dinner.", []],
+    ["compound", "alder", "The reconciliation snapshots churn when I reorder fixtures. Separately, the report job announces success before the final file is durable.", ["fixture-ledger", "state-notice"]]
+  ]
+}
