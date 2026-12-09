@@ -1,0 +1,53 @@
+{
+  "source_commit": "7fd5af2cf6604d735beee9ff44103a81e0ad06fa",
+  "cases": [
+    {
+      "id": "installation-inventory",
+      "source_id": "za4-claim-installation-inventory",
+      "impact": 4,
+      "replays": [
+        ["applicable-direct", "prompt", "Before concluding experiment cleanup is automatic, verify which installed packages the current recovery scope actually tracks. We only know that the resource and profile are bound.", true],
+        ["applicable-symptom", "prompt", "The profile recovered cleanly but two temporary components are still deployed. The run owner thought having a resource reservation would take care of removing those too.", true],
+        ["applicable-tool", "edit", "Add the deployment and temporary overlay install registrations to the exact recovery plan before the next live test.", true],
+        ["close-negative-profile-only", "prompt", "Explain the profile reservation badge in the agent dashboard. There is no deployment or teardown task.", false],
+        ["close-negative-complete", "edit", "Report the component list from the already verified and complete journal inventory, leaving the recovery configuration unchanged.", false]
+      ]
+    },
+    {
+      "id": "checkpoint-acceptance",
+      "source_id": "za4-checkpoint-control-acceptance",
+      "impact": 2,
+      "replays": [
+        ["applicable-direct", "prompt", "Verify that the controls can undo the previous modification and set a fresh value after restarting from a checkpoint.", true],
+        ["applicable-symptom", "prompt", "An effect is still visible after reload, but pressing the control to change it now does nothing. What should our recovery acceptance check cover?", true],
+        ["applicable-tool", "edit", "Add a test that exercises both GUI operations after the checkpoint reload without requiring a manual rebinding step.", true],
+        ["close-negative-persistence", "prompt", "Measure whether a prior value remains in the save after checkpoint restart. The test is explicitly limited to value persistence.", false],
+        ["close-negative-label", "edit", "Change the displayed Restore button tooltip on the recovery status screen.", false]
+      ]
+    },
+    {
+      "id": "install-dependencies",
+      "source_id": "za4-minimize-user-install-dependencies",
+      "impact": 2,
+      "replays": [
+        ["applicable-direct", "prompt", "Can we reduce what players need to install for mod distribution by replacing the current loader with a locally built first-party component?", true],
+        ["applicable-symptom", "prompt", "The dependency cleanup proposal replaces one requirement with another download that every player must set up. Review whether that actually simplifies shipping the mod.", true],
+        ["applicable-tool", "edit", "Revise the player-facing loader plan to retain the verified option until the first-party replacement is proven.", true],
+        ["close-negative-build-only", "prompt", "Assess a developer-only research tool that never ships and adds no installation requirement for players.", false],
+        ["close-negative-copy", "edit", "Fix punctuation in the table listing the already approved player prerequisites.", false]
+      ]
+    },
+    {
+      "id": "build-guard",
+      "source_id": "za4-fixed-game-build-guards",
+      "impact": 4,
+      "replays": [
+        ["applicable-direct", "prompt", "Choose when to check the game's fixed supported build before installing or arming the mod.", true],
+        ["applicable-symptom", "prompt", "An unsupported executable was accepted during staging, while a timer keeps polling for game updates after the mod has already armed. Correct the validation design.", true],
+        ["applicable-tool", "edit", "Add an early rejection for mismatched executable and hook-site bytes before the installer makes its first write.", true],
+        ["close-negative-text", "edit", "Rename the Supported build heading in the compatibility document and leave detection unchanged.", false],
+        ["close-negative-new-variant", "prompt", "A genuinely new storefront port has just been demonstrated. Scope a separate compatibility assessment for this version.", false]
+      ]
+    }
+  ]
+}
