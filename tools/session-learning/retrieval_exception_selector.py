@@ -122,7 +122,8 @@ def refined_budget_choice(event_name, ranked, limit, maximum, confirmed, critica
     return expanded, True
 
 
-def replay_event(candidate, event, fixture, critical, arm, repetition, encode, confirmation_index):
+def replay_event(candidate, event, fixture, critical, arm, repetition, encode, confirmation_index, *,
+                 confirmation_rule=confirmed_candidates):
     root, home, data, _ = fixture
     payload = event_payload((event["id"], "prompt", event["prompt"]), root,
                             f"exception-{arm}-{event['id']}-{repetition}")
@@ -136,8 +137,8 @@ def replay_event(candidate, event, fixture, critical, arm, repetition, encode, c
             result, raised = RENDER(event_name, ranked, EXCEPTION_CHARACTERS, EXCEPTION_SLOTS), True
         else:
             if arm == "refined":
-                confirmed = confirmed_candidates(candidate, ranked, event["prompt"],
-                                                 confirmation_index=confirmation_index)
+                confirmed = confirmation_rule(candidate, ranked, event["prompt"],
+                                              confirmation_index=confirmation_index)
                 choose = refined_budget_choice
             else:
                 confirmed = confirmed_candidates(candidate, ranked, event["prompt"])
