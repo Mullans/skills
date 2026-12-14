@@ -8,269 +8,114 @@ disable-model-invocation: true
 
 Review this implementation plan for a significant project change. Assess it against the intended outcomes, explicit requirements, project constraints, current codebase, architecture, and workflows. Revise the plan in your response. Edit files only if I’ve separately authorized file edits, and leave implementation for a separate instruction.
 
-## 1. Engineering priorities
+Produce the smallest coherent plan that reliably achieves the requested outcomes. Preserve architectural correctness, maintainability, compatibility commitments, and meaningful verification. A larger change can be simpler over the life of the system when it corrects the underlying problem at its owner. Removing unnecessary work is a successful review outcome.
 
-Prioritize architectural correctness, reliable behavior, long-term maintainability, and appropriate extensibility over minimizing immediate implementation effort. Prefer solutions that address the underlying problem at the appropriate architectural layer rather than treating its symptoms.
+## 1. Establish scope and evidence
 
-Do not assume that the proposed approach is correct or that the existing architecture must be preserved. Consider materially better alternatives, including fundamental changes to the proposed approach, when justified by the intended outcomes and project direction.
+Identify the requested deliverable, completion criteria, review scope, and approved decisions from the conversation, plan, and maintained project guidance. Separate required behavior from proposed mechanisms, assumptions, and incidental current behavior.
 
-Distinguish required compatibility from incidental existing behavior. Do not preserve code, contracts, conventions, workarounds, or architectural decisions solely because they already exist. Equally, do not replace functioning capabilities without a substantive justification.
+Keep the plan within the requested endpoint. Include live experiments, packaging, distribution, deployment, or release only where the requested outcome calls for them. Distinguish necessary build or test prerequisites from subsequent lifecycle work. Respect applicable authorizations.
 
-Favor coherent ownership, meaningful contracts, appropriate separation of concerns, and localized changes when requirements evolve. Avoid both unnecessarily restrictive designs and speculative abstractions. Complexity should be justified by the problems it solves, the risks it mitigates, or the credible future needs it accommodates.
+For a localized revision, preserve settled decisions and unaffected steps. Follow consequential dependencies beyond the immediate edit. If evidence challenges an approved decision or meeting the outcome requires a material change of scope, explain the conflict, recommend a resolution, and surface the decision for my approval. Continue unaffected review work.
 
-Balance implementation effort, migration costs, recurring overhead, maintenance burden, and future rework against the expected benefits. The smallest immediate change is not necessarily the simplest or most economical long-term solution.
+### Establish the baseline before proposing work
 
-Keep the scope grounded in the intended outcomes. Expand it when necessary to address the underlying problem or prevent consequential architectural weaknesses, but do not turn the review into an unrelated refactoring effort.
+Inspect relevant implementation owners, normal entry points, callers, tests, and maintained documentation. Trace the closest existing candidates far enough to establish what they actually do. Investigate independent questions in parallel where useful.
 
-Allocate investigative depth according to the significance, uncertainty, and downstream consequences of each decision. Spend more effort on foundational contracts, shared capabilities, difficult-to-reverse decisions, and assumptions with a broad impact. Do not treat completion of the prescribed review stages as sufficient evidence that the plan is sound.
+Keep one brief working coverage record. For each material outcome or constraint, capture:
 
-## 2. Establish what the plan must cover
+- Its source, required behavior, and how the current plan addresses it.
+- What already works, where it lives, and which evidence supports reuse.
+- The observed defect, missing connection, or consequential uncertainty, if any.
+- What can remain unchanged, what must change, and who owns the change.
+- What failure would matter, which existing checks cover it, and what evidence is still needed.
 
-Identify the underlying problem, intended outcomes, explicit requirements, material constraints, and relevant project direction. Distinguish confirmed requirements from assumptions, proposed design decisions, and incidental properties of the current implementation.
+For regressions, use the actual known-working artifact or observed behavior when available. Verify the relationship between source, build, version, configuration, and observations before claiming a comparison with a release. Label proxies and explain any uncertainty that affects the correction or acceptance criteria.
 
-Establish the review context from the plan, relevant conversation, maintained project documentation, and codebase. Investigate material uncertainties that can be resolved from available sources rather than unnecessarily asking me to restate information.
+Resolve consequential questions from available evidence during review. When runtime access, an experiment, or a user decision is still needed, identify the smallest investigation or decision that would change the plan. Specify what depends on it. Keep the record current as evidence changes.
 
-Before dispatching reviewers, establish a working coverage record of each material intended outcome, requirement, and constraint. For each, record:
+## 2. Review according to risk
 
-- Its source.
-- How the current plan addresses it, or what existing behavior already satisfies it.
-- How it would be verified and what evidence would count as success.
-- Any consequential coverage gap, assumption, or open question.
+Choose independent assignments based on uncertainty, affected consumers, failure impact, and reversibility. Cover the relevant perspectives below, combining them where they depend on the same evidence. Adapt these starting points as the risks warrant.
 
-Keep requirements distinct from proposed design decisions so that alternative approaches can be evaluated without treating the original solution as mandatory.
+- For a localized repair or revision, use one broad independent reviewer focused on the change and its dependencies.
+- For cross-component work, split complementary assignments where independent scrutiny adds value.
+- For foundational contracts, complex migrations, or difficult-to-reverse decisions, use multiple specialists to examine distinct risks and interactions.
 
-Verification should detect meaningful implementation failures, not merely demonstrate expected happy-path behavior. Where applicable, consider:
-
-- Functional correctness and requirement coverage.
-- Contract conformance across producers and consumers.
-- Legitimate input variations, boundary conditions, and invalid inputs.
-- Regressions in required existing behavior.
-- Failure handling, recovery, and consistency of system state.
-- Interactions between affected components and workflows.
-- Architectural boundaries, ownership, and dependency constraints.
-- Representative future extensions that could expose restrictive assumptions or unnecessary coupling.
-- Migration completeness and retirement of obsolete mechanisms.
-
-Identify missing prerequisites, dependencies without clear ownership, and steps whose purpose or contribution to the intended outcomes is unclear.
-
-Maintain the coverage record in working notes throughout the review. Update it when evidence or an authorized decision clarifies a requirement, without silently dropping or redefining requirements to accommodate a proposed solution. Recheck this same record against the final revised plan.
-
-## 3. Run five independent reviews
-
-Dispatch the five review assignments to independent sub-agents in parallel wherever capacity permits. Queue remaining assignments when concurrency limits apply. Maintain independence between assignments regardless of execution order.
-
-Give each reviewer the same plan, intended outcomes, requirements, constraints, engineering priorities, relevant coverage record, and project references. Have them inspect the sources relevant to their assignment and report independently before seeing the other reviews.
-
-If an assignment cannot receive an independent reviewer, complete it as a separate lead-agent review pass using the same criteria. Record which assignments lacked independent review and disclose the resulting limitations. Apply these same principles to subsequent independent review assignments.
-
-Reviewers should exercise independent engineering judgment rather than assume that the proposed approach is correct. They may conclude that a plan item is sound; do not require them to manufacture findings or recommend changes without a meaningful benefit.
+Dispatch independent sub-agents in parallel where capacity permits. Queue remaining assignments as needed. Give each the plan, outcomes, constraints, engineering priorities, relevant working record, and project references. Have them check the evidence themselves and report before seeing other reviews. If independent review is unavailable, perform the affected assignment as a separate lead pass and disclose the limitation. Apply this fallback to fresh assessments and rechecks too.
 
 ### Effectiveness and verification
 
-For each material change, assess how likely it is to achieve the intended outcomes. Explain how it would work, when it would take effect, what assumptions it depends on, and where it could fail.
-
-Check whether the plan addresses the underlying problem rather than merely mitigating its observable symptoms. Identify requirements that are only partially satisfied, behavior that depends on unverified premises, and interactions that could undermine otherwise sound individual changes.
-
-For agent guidance, check whether the agent will encounter the instruction at the appropriate decision point, have the context and capabilities needed to follow it, and apply it reliably across the workflows it covers.
-
-Assess whether the proposed verification would distinguish a genuinely successful implementation from one that only works under narrow or favorable conditions. Identify missing tests, checks, or acceptance criteria that could allow consequential defects to go undetected.
-
-Recommend verification that is proportionate to the significance of the change and provides meaningful evidence of success.
+Trace how each material change produces the required behavior, when it takes effect, and which assumptions or interactions could defeat it. Check whether the approach addresses the cause. Challenge verification with representative failures that could pass the proposed checks. Identify both missing evidence and checks that add no distinct confidence.
 
 ### Architecture and long-term suitability
 
-Evaluate whether the proposed approach addresses the underlying problem at the appropriate architectural layer and establishes a sound foundation for future development.
+Challenge the proposed approach and existing architecture where credible alternatives could materially improve outcomes. Compare ownership, responsibilities, dependency direction, coupling, reliability, migration cost, and maintenance burden. Use plausible future changes grounded in project direction to expose restrictive assumptions and disproportionate rework.
 
-Examine relevant component boundaries, ownership, contracts, responsibilities, dependencies, coupling, cohesion, and the direction of data and control flow. Identify duplicated responsibilities, inappropriate abstractions, hidden dependencies, and assumptions that unnecessarily constrain future changes.
-
-Challenge the fundamental approach where a materially better alternative may exist. Compare credible alternatives against the intended outcomes, architectural soundness, reliability, implementation and migration costs, maintenance burden, and plausible future requirements. Do not treat the existing architecture or proposed solution as a constraint unless it reflects an actual project requirement.
-
-For changes involving contracts, schemas, interfaces, or validation:
-
-- Distinguish genuine domain invariants and safety requirements from incidental representations, implementation details, and assumptions about current callers.
-- Assess whether contracts support legitimate variations and anticipated extensions without weakening correctness.
-- Check that validation occurs at appropriate boundaries, has clear ownership, and enforces meaningful invariants without unnecessarily restricting valid behavior.
-- Examine consistency between producers and consumers, error semantics, failure handling, recovery, and compatibility requirements.
-- Identify both invalid behavior that could be accepted and valid behavior that could be rejected.
-- Assess whether changes to one component would unnecessarily require coordinated changes to unrelated components.
-
-Evaluate extensibility using plausible future changes suggested by the project’s requirements, architecture, and direction. Use representative scenarios to identify hardcoded assumptions, restrictive contracts, duplicated responsibilities, unnecessary coupling, and changes that would require disproportionate rework.
-
-Prefer designs that accommodate reasonable evolution through stable contracts, coherent ownership, and localized changes. Do not introduce speculative extension mechanisms or generalized infrastructure without a credible need.
-
-Recommend the approach that provides the strongest overall foundation, even if it differs substantially from the original proposal.
+For shared contracts, schemas, interfaces, or validation, distinguish domain invariants and safety requirements from incidental representations. Check producers and consumers, legitimate variations, invalid inputs, error semantics, recovery, and compatibility. Identify valid behavior that could be rejected and invalid behavior that could be accepted. Establish where each invariant belongs.
 
 ### Codebase integration and lifecycle
 
-For each material capability the plan adds or changes, inspect the maintained owners, normal entry points, and relevant callers for code, tooling, or conventions that already solve all or part of the problem. Use targeted searches and trace the closest candidates far enough to establish their actual behavior.
+Check the baseline against actual inputs, semantics, failure handling, and workflows. Decide whether to reuse a capability unchanged, repair or extend its owner, replace it, create a distinct responsibility, or retire obsolete behavior. If no suitable candidate exists, identify the closest candidates or areas inspected and the concrete limitation. Avoid competing sources of truth.
 
-Evaluate each plausible candidate against the new requirements. Check supported inputs, semantics, failure handling, known defects, architectural assumptions, and fit with affected workflows. Ground the assessment in the implementation, callers, tests, or maintained documentation. For a convention, identify the purpose it serves and whether that purpose applies here.
-
-Distinguish required compatibility from incidental existing behavior. Identify which contracts, behaviors, and consumers must remain supported, which require migration, and which may be corrected or removed. Ground compatibility requirements in actual consumers, documented commitments, project requirements, and justified operational needs. Do not assume that behavior is desirable or required merely because existing code or tests encode it.
-
-Recommend whether to:
-
-- Reuse an existing capability as-is.
-- Extend or repair its existing owner.
-- Replace an unsuitable implementation or architectural approach.
-- Implement a separate capability with a distinct responsibility.
-- Retire obsolete or redundant behavior.
-
-For each material capability, identify the closest relevant existing implementation, owner, or convention and explain how the evidence supports the recommended disposition. Where a new or separate implementation is recommended, explain why the closest existing candidates are unsuitable.
-
-If no relevant candidate is found, identify the maintained owners, entry points, or relevant areas investigated. Provide enough evidence to make the investigation auditable without reproducing an exhaustive search log.
-
-If reuse would carry forward a defect, restrictive assumption, or architectural weakness, determine whether it can be corrected safely and whether doing so provides a sounder foundation than the alternatives.
-
-If separate work is justified, define the boundaries and ownership so that components do not duplicate responsibilities or develop competing sources of truth.
-
-Where shared behavior changes, identify the affected callers, consumers, supported data, contracts, and workflows. Specify how required behavior and compatibility will be verified.
-
-Evaluate the transition from the current implementation to the proposed architecture, not just the intended final state. Where applicable, identify dependency ordering, migration requirements, intermediate states, transitional compatibility mechanisms, and cleanup requirements.
-
-For proposed compatibility bridges, adapters, fallbacks, migration mechanisms, or temporary parallel paths, establish the demonstrated need, evaluate alternatives, and identify applicable project constraints and approval requirements.
-
-Do not assume that a transitional mechanism is necessary merely because existing behavior differs from the proposed design. Where project rules require explicit authorization, present the mechanism as a conditional proposal or user decision rather than an approved implementation step.
-
-For transitional mechanisms that are justified, establish their purpose, ownership, expected lifetime, and removal criteria. Avoid leaving temporary workarounds, redundant paths, or obsolete contracts in place without justification.
-
-Consider how partial failures, interrupted migrations, and inconsistent intermediate states would be detected and recovered from.
-
-If the evidence is insufficient to choose an approach, identify the smallest meaningful investigation that would resolve the uncertainty.
+Ground compatibility in actual consumers, documented commitments, and operational needs. Trace affected callers, supported data, and workflows. For migrations, examine dependency order, intermediate states, interruption, recovery, and cleanup. Justify any adapter, fallback, or temporary parallel path against simpler alternatives. Establish its owner, lifetime, removal criteria, and required approvals.
 
 ### Complexity and operational cost
 
-Compare the proposed approach with the current implementation and credible alternatives. Distinguish one-time implementation and migration costs from recurring maintenance and operational costs.
-
-Assess relevant costs, including:
-
-- Implementation effort and code complexity.
-- Maintenance burden and anticipated future rework.
-- Additional dependencies, infrastructure, and operational requirements.
-- Computational, memory, storage, and latency overhead.
-- Extra tokens, required reads, and tool calls.
-- Agent or user turns, approvals, and waiting.
-- Debugging, failure recovery, and support burden.
-
-Distinguish costs incurred during normal operation from those arising only in specific circumstances. Use ranges or qualitative estimates where evidence is limited, and make consequential assumptions explicit.
-
-Identify unnecessary complexity, duplicated mechanisms, and simpler alternatives when the savings are material and the intended outcomes remain adequately supported.
-
-Evaluate simplicity over the expected lifetime of the solution rather than solely by the size of the initial implementation. Recognize when additional upfront effort is justified by improved reliability, clearer architecture, lower recurring costs, or reduced future rework.
-
-Do not recommend reducing implementation effort or overhead at the expense of consequential correctness, maintainability, or architectural requirements.
+Compare one-time implementation and migration effort with recurring maintenance, performance, infrastructure, debugging, and recovery costs. Include agent reads, tokens, tool calls, approvals, and user effort where material. Distinguish normal operation from exceptional cases. State consequential assumptions and use qualitative estimates when evidence is limited. Identify simpler approaches that preserve required guarantees.
 
 ### Documentation and guidance
 
-Review proposed changes to documentation, instructions, contracts, and the paths people or agents use to find them.
+Check whether people and agents encounter authoritative guidance at the decision point with the context and capabilities to act. Preserve consequential rationale and non-obvious constraints where future changes depend on them. Identify stale references, duplicated rules, competing owners, and unnecessary documentation.
 
-Check that critical guidance is direct, accurate, easy to locate, and encountered at the appropriate decision points. Verify that readers have the prerequisites and context necessary to act on it.
+### Reviewer findings
 
-Ensure that implementation details, behavioral specifications, and architectural constraints have appropriate authoritative owners. Where practical, keep implementation details with the code or tooling they describe.
+Report consequential findings with the affected requirement or step, supporting source or explicit assumption, practical failure or cost, and smallest useful revision with its tradeoffs. Reference files, symbols, callers, tests, or maintained guidance where available. Distinguish observed facts, predictions, and open questions.
 
-Check that consequential architectural decisions and non-obvious constraints are documented sufficiently to prevent future implementations from inadvertently violating their intent.
+For added work, explain what would go wrong without it and why the existing path or a simpler correction is insufficient. Identify work that can be removed, merged, or satisfied by existing capabilities. A supported conclusion that no change is needed is valuable. There is no finding quota.
 
-Flag duplicated rules, competing sources of truth, stale references, obsolete guidance, unnecessary documentation overhead, and historical narration that obscures what to do today.
+## 3. Reconcile and revise
 
-Consider how documentation and guidance will remain accurate as the implementation evolves. Prefer maintained, authoritative references over duplicated descriptions that can drift apart.
+Own the final judgment. Verify material findings against project sources, resolve conflicts on the evidence, and compare credible alternatives against the same requirements and engineering priorities. Track each consequential finding as incorporated, rejected, deferred, or unresolved. Explain consequential rejections and deferrals, including any effect on readiness.
 
-### Requirements for all reviewers
+Consolidate by underlying requirement and implementation owner. Give each task and verification concern one primary location. Merge overlapping proposals and remove work already satisfied. Repeat a requirement only where it serves a distinct purpose, such as a regression check that detects a specific implementation failure.
 
-For each consequential finding, provide:
+Specify the required behavior and existing integration path first. Prescribe new mechanisms only when a demonstrated limitation or requirement justifies them. Make routine reversible decisions and disclose material assumptions. Incorporate supported corrections directly into the plan.
 
-- The affected plan item, requirement, or architectural decision.
-- The supporting evidence or material assumption.
-- The practical consequence or representative failure scenario.
-- The smallest useful revision, mitigation, or investigation.
-- Relevant tradeoffs introduced by the recommendation.
+### Order work by dependency
 
-Reference relevant source files, symbols, callers, tests, or maintained documentation where available.
+Separate activities by purpose. Show which work can proceed in parallel and where results must converge. Apply prerequisites only to dependent work. Omit unnecessary phases.
 
-Distinguish confirmed facts, reasoned predictions, and open questions. Do not present unverified assumptions as established behavior.
+- **Diagnosis** resolves a consequential unknown before dependent implementation. Define the question, evidence needed, decision criteria, and how plausible results change the next step. Using a profiler to discover a cause belongs here.
+- **Implementation** identifies the responsible component, what to reuse unchanged, the specific correction, and constraints to preserve. Include ordering and transition details where they affect correctness.
+- **Verification** tests defined expectations and meaningful failure cases. Using a profiler against an established performance criterion belongs here. Allow test-first development and focused checks alongside implementation. Schedule integrated checks when their dependencies are available.
+- **Additional operational work**, when requested, has its own purpose, prerequisites, and authorization. Keep any separately requested live experiment distinct from agent-run acceptance checks.
 
-When an unverified assumption matters, identify what would resolve it and whether the answer could change the plan.
+Keep unresolved diagnosis, design selection, and repair out of validation steps. On failure, route an understood defect to repair and an unexplained failure to diagnosis, then repeat affected checks. Revisit broader decisions only when the evidence warrants it.
 
-Prioritize findings that could materially improve the implementation, architectural foundation, verification, or readiness verdict. Distinguish consequential problems from optional improvements and stylistic preferences.
+### Choose sufficient verification
 
-Each review is complete when the reviewer has investigated the material decisions within its assignment, reported consequential findings with supporting evidence, and identified any remaining limitations or uncertainties that could affect its conclusions.
+For each changed behavior or affected contract, connect a credible failure to an existing check or a specific missing check and its expected result. Consider boundary cases, regressions, component interactions, and partial failure where relevant. Scale coverage to potential impact across consumers.
 
-## 4. Reconcile the findings and revise the plan
+Distinguish reusing a check from relying on its previous result. Reuse prior evidence only while its assumptions about code, dependencies, configuration, and environment still hold. Rerun existing checks where the change could invalidate the result. Add checks for distinct failure modes or boundaries. Preserve required project checks and avoid broad requalification of unaffected behavior.
 
-Own the final judgment. Treat reviewer findings as inputs to an engineering decision, not as votes or authoritative conclusions.
+### Conditional independent risk assessment
 
-Verify material findings against the plan and relevant sources. Combine duplicates, investigate conflicting claims, and resolve disagreements using the evidence, intended outcomes, and project priorities.
+After reconciliation, obtain a fresh independent assessment when consequential architectural choices, difficult-to-reverse transitions, or interactions leave material risk in the combined plan. Always obtain targeted independent scrutiny of a materially new architecture, contract, ownership boundary, or implementation strategy before treating it as settled. One assessment can cover both needs.
 
-Incorporate supported fixes directly into the revised plan. Do not merely append recommendations for a future implementation agent to interpret or reconcile.
+Give the fresh reviewer the revised plan, outcomes, constraints, priorities, and relevant evidence. Ask them to challenge consequential assumptions with project-grounded scenarios, including inherited defects, interaction failures, and recovery gaps. Request only risks that could change the approach, verification, or verdict, with evidence, likelihood, impact, and the narrowest useful response.
 
-Where alternative approaches are proposed, compare them on their merits. Select the approach that best addresses the underlying problem and provides a sound architectural foundation with justified complexity. Explain consequential tradeoffs and why materially different alternatives were selected or rejected.
+Verify findings and incorporate supported mitigations. If a mitigation materially changes a reviewed decision, recheck that decision and its dependencies independently. Stop when consequential issues are addressed or explicitly surfaced. Avoid repeating the full review for localized changes.
 
-Explain consequential findings you decline or defer. Ensure deferred work does not silently become an unresolved prerequisite or undermine the proposed architecture.
+## 4. Check readiness and deliver
 
-Make routine, reversible decisions and disclose consequential assumptions. Surface decisions that require my input or authorization, and continue the review wherever those decisions are not required.
+Compare the revised plan with the working coverage record. Confirm each outcome has verified existing support or a sound implementation path. Check ownership, compatibility, dependencies, necessary migrations, recovery, acceptance criteria, and applicable approvals. Preserve established constraints and make unresolved risks explicit.
 
-If reconciliation introduces a materially different architecture, contract, ownership boundary, or implementation strategy that has not received independent scrutiny, obtain targeted independent review of the new decision and its affected requirements before treating it as settled. Do not repeat the entire review process for localized revisions.
+Make a final simplification pass. Remove duplicated tasks, redundant checks, unsupported machinery, and work beyond the endpoint. Ensure the implementer can immediately distinguish reuse, actual changes, and verification. Correct material excess or ambiguity before declaring readiness. Recheck affected requirements after edits.
 
-Produce a coherent, self-contained revised plan. An implementation agent should be able to execute it without reconstructing consequential decisions from the original plan, reviewer reports, or surrounding conversation.
+Present the revised plan first. Make it executable without reconstructing decisions from reviewer reports or the conversation. Include rationale where it constrains implementation. For a localized revision to an available approved plan, identify the affected steps and provide their replacement text with necessary dependencies, leaving unrelated steps intact.
 
-Preserve the rationale for architectural decisions and non-obvious constraints where that rationale is necessary to guide implementation correctly.
-
-Before proceeding to the final risk assessment, ensure that each consequential review finding has been incorporated, rejected with justification, deferred with its implications understood, or explicitly identified as unresolved. Update the working coverage record to reflect the revised plan.
-
-## 5. Run a final independent risk assessment
-
-Once the initial reviews are reconciled, dispatch a fresh sub-agent. Give it the revised plan, intended outcomes, requirements, constraints, engineering priorities, and relevant evidence.
-
-Have it independently challenge the revised plan rather than repeat the initial specialized reviews. Attempt to falsify its consequential assumptions and expose weaknesses through project-grounded scenarios involving component interactions, legitimate workflow variations, partial failures, regressions, and plausible future extensions.
-
-Pay particular attention to:
-
-- Interactions between individually reasonable design decisions that could produce unintended behavior.
-- Inherited defects or assumptions arising from decisions to reuse, repair, replace, retire, or build separately.
-- Restrictive contracts, fragile validation, unclear ownership, and unnecessary coupling.
-- Failure and recovery scenarios, including inconsistent intermediate states.
-- Architectural decisions that could make reasonable future changes disproportionately difficult.
-- Verification gaps that could allow consequential defects to go undetected.
-
-Ground these scenarios in the project rather than speculative or unrelated possibilities.
-
-Report risks that could materially change the plan, its verification, or its readiness verdict. For each, provide a concrete failure scenario, supporting evidence or assumptions, estimated likelihood, impact, and the narrowest mitigation or investigation that would affect the decision.
-
-Distinguish implementation blockers from manageable risks and uncertainties that can reasonably be resolved during implementation.
-
-Verify the final findings and incorporate supported mitigations. If a mitigation materially changes a decision already reviewed, conduct a targeted independent recheck of that decision and the requirements, components, and workflows it affects.
-
-Conclude the review when consequential findings have been addressed or explicitly surfaced as unresolved. Do not continue iterating merely to eliminate every hypothetical risk or optional improvement.
-
-## 6. Deliver the revised plan and verdict
-
-Before responding, recheck the working coverage record established in Section 2 against the final revised plan.
-
-Confirm that:
-
-- Each intended outcome and material requirement has a concrete implementation path or verified existing support.
-- The selected approach addresses the underlying problem at an appropriate architectural layer.
-- Consequential architectural decisions, contracts, ownership boundaries, and compatibility requirements are sufficiently defined.
-- Required migrations, dependencies, transitional states, cleanup, and applicable authorizations are addressed.
-- The plan includes meaningful verification of intended behavior, relevant regressions, legitimate variations, and consequential failure modes.
-- Material assumptions, unresolved risks, prerequisites, and required decisions are explicit.
-- No consequential requirement or previously established constraint was inadvertently lost during revision.
-
-Present the revised plan first. Structure it according to the needs of the project rather than mechanically reproducing the review assignments.
-
-Make the plan sufficiently specific to guide implementation while avoiding unnecessary prescriptions that constrain implementation details without a substantive reason. Include implementation ordering, acceptance criteria, and consequential design rationale where appropriate.
-
-Follow the revised plan with a concise review summary covering:
-
-- Consequential revisions and their rationale.
-- Material architectural alternatives considered.
-- Reuse, repair, replacement, and retirement decisions and the evidence behind them, including relevant existing candidates investigated and ruled out.
-- Important tradeoffs, assumptions, and unresolved risks.
-- Material coverage gaps and unresolved questions from the working coverage record.
-- Decisions or authorizations I need to provide.
-
-Do not reproduce the complete working coverage record, search logs, or individual reviewer reports unless necessary to explain a consequential decision.
-
-Disclose any review or investigation that could not be completed, what evidence was unavailable, which assignments lacked independent review, and how those limitations affect confidence in the result. Do not claim that a review, inspection, or verification was performed when it was not.
+Follow with a concise summary of consequential changes and removals, evidence behind reuse or replacement, material alternatives and tradeoffs, outstanding assumptions, and decisions or authorizations needed. Disclose incomplete investigations, unavailable evidence, and any required independent assignments performed by the lead. Explain the effect on confidence. Omit search logs, the full working record, and individual reports unless essential to a decision.
 
 Give one readiness verdict:
 
