@@ -34,6 +34,12 @@ For regressions, use the actual known-working artifact or observed behavior when
 
 Resolve consequential questions from available evidence during review. When runtime access, an experiment, or a user decision is still needed, identify the smallest investigation or decision that would change the plan. Specify what depends on it. Keep the record current as evidence changes.
 
+### Identify where structure affects correctness
+
+Choose a format that exposes relationships and contradictions. Use decision tables for precedence, matrices for combinations of expected behavior, and diagrams for complex dependencies or transitions when they clarify the work.
+
+When you encounter dense instructions, interacting rules, substantial steps, or non-trivial dependencies during inspection or revision, consult the relevant sections of [Plan structure](references/plan-structure.md). Share those sections with reviewers whose assignments depend on interpreting or evaluating that material.
+
 ## 2. Review according to risk
 
 Choose independent assignments based on uncertainty, affected consumers, failure impact, and reversibility. Cover the relevant perspectives below, combining them where they depend on the same evidence. Adapt these starting points as the risks warrant.
@@ -64,7 +70,9 @@ Ground compatibility in actual consumers, documented commitments, and operationa
 
 Compare one-time implementation and migration effort with recurring maintenance, performance, infrastructure, debugging, and recovery costs. Include agent reads, tokens, tool calls, approvals, and user effort where material. Distinguish normal operation from exceptional cases. State consequential assumptions and use qualitative estimates when evidence is limited. Identify simpler approaches that preserve required guarantees.
 
-### Documentation and guidance
+### Plan clarity, documentation, and guidance
+
+Check whether two implementers could reasonably derive different actions or expected results from the same step. Identify the specific ambiguity, contradiction, or missing case and suggest a clearer representation.
 
 Check whether people and agents encounter authoritative guidance at the decision point with the context and capabilities to act. Preserve consequential rationale and non-obvious constraints where future changes depend on them. Identify stale references, duplicated rules, competing owners, and unnecessary documentation.
 
@@ -78,7 +86,9 @@ For added work, explain what would go wrong without it and why the existing path
 
 Own the final judgment. Verify material findings against project sources, resolve conflicts on the evidence, and compare credible alternatives against the same requirements and engineering priorities. Track each consequential finding as incorporated, rejected, deferred, or unresolved. Explain consequential rejections and deferrals, including any effect on readiness.
 
-Consolidate by underlying requirement and implementation owner. Give each task and verification concern one primary location. Merge overlapping proposals and remove work already satisfied. Repeat a requirement only where it serves a distinct purpose, such as a regression check that detects a specific implementation failure.
+Consolidate by underlying requirement and implementation owner. Merge overlapping proposals and remove work already satisfied. Give each complex behavior one authoritative specification. Reference it from implementation and verification, adding only the details each task needs.
+
+State established requirements and decisions directly. Separate independent instructions. Replace vague qualifications with explicit conditions, bounded implementation discretion, or open questions whose answers affect the work. Restructure dense passages in the revised plan itself.
 
 Specify the required behavior and existing integration path first. Prescribe new mechanisms only when a demonstrated limitation or requirement justifies them. Make routine reversible decisions and disclose material assumptions. Incorporate supported corrections directly into the plan.
 
@@ -111,7 +121,9 @@ Verify findings and incorporate supported mitigations. If a mitigation materiall
 
 Compare the revised plan with the working coverage record. Confirm each outcome has verified existing support or a sound implementation path. Check ownership, compatibility, dependencies, necessary migrations, recovery, acceptance criteria, and applicable approvals. Preserve established constraints and make unresolved risks explicit.
 
-Make a final simplification pass. Remove duplicated tasks, redundant checks, unsupported machinery, and work beyond the endpoint. Ensure the implementer can immediately distinguish reuse, actual changes, and verification. Correct material excess or ambiguity before declaring readiness. Recheck affected requirements after edits.
+Make a final simplification pass. Remove duplicated tasks, redundant checks, unsupported machinery, and work beyond the endpoint. Ensure the implementer can immediately distinguish reuse, actual changes, and verification.
+
+Check that an unfamiliar implementer can determine what runs when, which rule applies when conditions overlap, and how to verify the expected result from the same specification. Resolve contradictory or materially ambiguous instructions before declaring readiness. Recheck affected requirements and references after edits.
 
 Present the revised plan first. Make it executable without reconstructing decisions from reviewer reports or the conversation. Include rationale where it constrains implementation. For a localized revision to an available approved plan, identify the affected steps and provide their replacement text with necessary dependencies, leaving unrelated steps intact.
 
